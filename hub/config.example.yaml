@@ -1,0 +1,12 @@
+listen: 0.0.0.0:8787
+data_dir: /data
+retention:
+  window_days: 30
+  max_revisions_per_file: 50
+events:
+  retention_days: 7
+  max_events_per_vault: 100000
+auth:
+  pairing_ttl_seconds: 600
+limits:
+  max_blob_bytes: 536870912

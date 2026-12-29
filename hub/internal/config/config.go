@@ -1,0 +1,65 @@
+// Package config 负责 Hub 配置加载（YAML + 环境变量覆盖）。
+package config
+
+import (
+	"strings"
+
+	"github.com/spf13/viper"
+)
+
+type Retention struct {
+	WindowDays          int `mapstructure:"window_days"`
+	MaxRevisionsPerFile int `mapstructure:"max_revisions_per_file"`
+}
+
+type Events struct {
+	RetentionDays     int `mapstructure:"retention_days"`
+	MaxEventsPerVault int `mapstructure:"max_events_per_vault"`
+}
+
+type Auth struct {
+	PairingTTLSeconds int `mapstructure:"pairing_ttl_seconds"`
+}
+
+type Limits struct {
+	MaxBlobBytes int64 `mapstructure:"max_blob_bytes"`
+}
+
+type Config struct {
+	Listen    string    `mapstructure:"listen"`
+	DataDir   string    `mapstructure:"data_dir"`
+	Retention Retention `mapstructure:"retention"`
+	Events    Events    `mapstructure:"events"`
+	Auth      Auth      `mapstructure:"auth"`
+	Limits    Limits    `mapstructure:"limits"`
+}
+
+// Load 读取配置：空 path 时仅使用默认值 + OBSREMOTE_* 环境变量。
+func Load(path string) (*Config, error) {
+	v := viper.New()
+	v.SetDefault("listen", "0.0.0.0:8787")
+	v.SetDefault("data_dir", "./data")
+	v.SetDefault("retention.window_days", 30)
+	v.SetDefault("retention.max_revisions_per_file", 50)
+	v.SetDefault("events.retention_days", 7)
+	v.SetDefault("events.max_events_per_vault", 100000)
+	v.SetDefault("auth.pairing_ttl_seconds", 600)
+	v.SetDefault("limits.max_blob_bytes", 512*1024*1024)
+
+	v.SetEnvPrefix("OBSREMOTE")
+	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
+	v.AutomaticEnv()
+
+	if path != "" {
+		v.SetConfigFile(path)
+		if err := v.ReadInConfig(); err != nil {
+			return nil, err
+		}
+	}
+
+	var cfg Config
+	if err := v.Unmarshal(&cfg); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
