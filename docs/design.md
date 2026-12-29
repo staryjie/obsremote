@@ -1,0 +1,516 @@
+# obsremote 设计文档（v0.1，待评审）
+
+> 状态：草稿，等待用户确认 · 日期：2026-12-30
+> 决策来源：与用户的交互式问答（2026-12-29 ~ 2026-12-30），本文件是这些决策的固化记录。
+
+## 0. 一页纸概要
+
+**产品**：Obsidian 插件 `obsremote`（显示名 **Obsidian Remote Sync**）+ 自建 Hub 服务端（Go）。
+
+**目标**：多台**桌面**设备间秒级双向同步；端到端零知识加密（内容、文件名、路径全加密）；文件级三方合并 + 冲突副本；版本历史与回滚；同步 `.obsidian` 配置（排除设备相关文件）。
+
+**已确认技术选型**：
+
+| 项 | 决定 |
+|---|---|
+| 插件 | TypeScript + esbuild 打包成 `main.js`；`minAppVersion` 1.8.7；桌面 Electron 优先 |
+| 服务端 | Go + Gin + SQLite（WAL）+ 本地目录存密文 blob；部署 Docker Compose + Caddy 自动 HTTPS |
+| 加密 | `libsodium-wrappers-sumo` 0.9.0（ISC）：Argon2id 派生 KEK，XChaCha20-Poly1305 AEAD |
+| 分块 | 协议从 v0.1 就预留 chunk 列表字段；首版整文件 = 1 个块、不做分块 |
+| 合并 | 文件级三方合并 + 冲突副本；冲突副本命名 `<原名>.conflict-YYYYMMDD-HHmmss-<设备短名>.md` |
+| 触发 | 输入停歇 debounce 800ms + 保存事件立即上传 |
+| 客户端状态 | 插件目录下 JSON 快照（`state/<vault_id>.json`），不进同步 |
+| 租户 | 单用户，但数据模型从第一天带 `vault_id` |
+| 认证 | 一次性配对码兑换设备令牌（device token） |
+| 历史保留 | 时间 + 版本数双上限（默认 30 天 / 每文件 50 版，可配置） |
+| 仓库 | 本地 git：`main`（里程碑）+ `develop` + `feature/*`/`fix/*`，squash merge；托管以后再说 |
+| 命名 | 仓库目录 `obsremote`，插件 id `obsremote`，显示名 Obsidian Remote Sync |
+
+**依赖版本（已通过 npm registry 核实）**：`libsodium-wrappers-sumo` 0.9.0 (ISC)、`node-diff3` 4.0.0 (MIT)、`yjs` 13.6.33 (MIT，仅作为后续演进参考，v0.1 不使用)。
+**Obsidian 最新桌面版**：1.16.2（obsidian-releases/desktop-releases.json，2026-12-30 查询）。
+
+---
+
+## 1. 目标与非目标
+
+### 1.1 v0.1 目标
+1. 自托管 Hub，数据只走自己的服务器。
+2. 端到端零知识：服务端拿不到明文内容、文件名、路径。
+3. 在线设备秒级可见（WebSocket 推送）。
+4. 文件级三方合并 + 冲突副本，尽量不丢内容。
+5. 版本历史与回滚（历史在服务端，客户端解密查看/恢复）。
+6. 整个 vault 同步（笔记 + 附件 + `.obsidian` 配置），默认排除设备相关文件。
+7. 桌面端 Windows / macOS / Linux。
+
+### 1.2 非目标（v0.1）
+- 移动端（iOS/Android）——先用可移植 API，后续做。
+- 多用户/多租户、团队共享 vault。
+- 笔记级字符级协同编辑（CRDT/Yjs）——后续演进路线，v0.1 不做。
+- 公网分享、服务端全文搜索（零知识下服务端本就不可做）。
+- Obsidian 未运行时同步（插件只在 Obsidian 运行期间活动；下次启动时做对账补齐）。
+
+---
+
+## 2. 系统架构
+
+```
+Obsidian 插件 (obsremote)                     自建 Hub (Go + Gin)
+┌────────────────────────────┐  HTTPS REST   ┌──────────────────────────────┐
+│ Vault 事件监听              │ ◄───────────► │ /api/v1/...                  │
+│ Sync Engine（队列/合并/状态机）│               │ Auth（配对码→设备令牌）      │
+│ Crypto（libsodium）          │   WSS 推送    │ Event Hub（按 vault 广播）    │
+│ Local State（JSON 快照）     │ ◄──────────── │ MetadataStore（SQLite WAL）  │
+│ Vault Adapter（读写本地文件） │               │ BlobStore（本地目录，密文）   │
+└────────────────────────────┘               └──────────────────────────────┘
+        │                                              │
+        ▼                                              ▼
+  本地普通文件目录（Obsidian 照常读写）          Docker volume（db + blobs）
+```
+
+- **本地优先（local-first）**：vault 始终是普通本地文件夹；插件只做“本地 ↔ Hub”同步，停用插件后数据完好。
+- **零知识的必然推论**：Hub 不能解密，因此**合并/冲突判定只能在客户端做**；服务端只存密文与修订关系图（DAG）。
+
+---
+
+## 3. 威胁模型与加密设计
+
+### 3.1 服务端可见 / 不可见
+
+| 可见 | 不可见 |
+|---|---|
+| `vault_id`、`file_id`、`rev_id`、修订父子关系（DAG）、事件序号 | 文件名、路径、目录结构、内容明文 |
+| 设备 id、设备名称（可选明文，见下）、时间戳、密文大小 | 笔记长度（仅能由密文大小近似推断） |
+| blob 标识（若采用 keyed-hash 会泄露“同 vault 内重复块相等”） | 跨 vault 关联（每个 vault 密钥不同，无法关联） |
+
+> 设备名称是否随令牌上送并明文存库：**待确认**（冲突副本后缀用的是客户端本地设备短名，服务端其实不需要明文设备名）。
+
+### 3.2 密钥层次
+
+```
+用户口令 ──Argon2id(salt 16B, opslimit/memlimit 可配置)──► KEK (32B)
+                                                              │ wrap/unwrap (XChaCha20-Poly1305)
+                                                              ▼
+                                            VDK（Vault Data Key，32B 随机）
+                                              │ crypto_kdf_derive_from_key 派生子密钥
+                                              ▼
+                           contentKey / manifestKey / blobIdKey / indexKey
+```
+
+- **VDK** 每 vault 一把随机 256-bit；只存在客户端内存（解锁时输入口令临时派生 KEK 解封，**不落盘**）。
+- 服务端只存：Argon2id 参数 + salt + `wrapped_key`（KEK 包住 VDK 的密文）。**改口令只需重包 VDK，不用重加密全库**。
+- 新设备接入：输入配对码（换设备令牌）+ 输入口令 → 拉取 `wrapped_key` → 本地解封得到 VDK。
+- 设备令牌与加密密钥**解耦**：令牌只授权传输通道；没有口令/VDK 拿到密文也解不开。吊销设备 = 吊销令牌。
+- 派生密钥用途：`contentKey`（blob 加密）、`manifestKey`（manifest 加密）、`blobIdKey`（blob 标识 HMAC）、`indexKey`（如需本地索引 HMAC）。
+
+### 3.3 加密算法与格式
+
+- AEAD：`crypto_aead_xchacha20poly1305_ietf_encrypt/decrypt`，**每条消息随机 24 字节 nonce**（192-bit nonce，无计数器状态）。
+- **AAD 绑定**：协议版本 ‖ vault_id ‖ file_id ‖ rev_id ‖ blob_id ‖ 角色（manifest / blob）——防止密文被换到别的文件/修订/对象上（防替换、防跨文件拼接）。
+- 密文帧：`version(1B) ‖ alg(1B) ‖ nonce(24B) ‖ ciphertext+tag`。
+- Manifest 明文 JSON（加密后上传）：
+  ```json
+  {
+    "v": 1,
+    "path": "笔记/foo.md",
+    "kind": "text",            // text | binary
+    "size": 1234,               // 明文字节数（客户端用）
+    "contentHash": "<BLAKE2b hex>",  // 客户端判定“是否改动”用
+    "chunks": [{ "blobId": "...", "size": 1234 }],  // v0.1 恒为 1 个元素；预留
+    "deleted": false,
+    "mtime": 1735550000000
+  }
+  ```
+- `chunks` 字段从 v0.1 存在，未来升级 CDC 分块只换实现，**不改协议结构**。
+- 明文路径**只在客户端**出现；服务端永远看不到。
+
+### 3.4 服务端存储的元信息（不加密，属于协议元数据）
+`rev_id`（随机 UUID）、`file_id`（随机 UUID）、`parent_revs`、`device_id`、`vault_id`、`created_at`、`seq`、`ciphertext_bytes`。这是“谁在何时基于哪个版本提交了哪份密文”，**不含文件名/路径/内容**。
+
+### 3.5 blob 标识（待确认）
+- **方案 A（keyed-hash 去重）**：`blob_id = HMAC-BLAKE2b(blobIdKey, 明文)` 截断；可幂等上传 + 同 vault 内去重。泄露：服务端知道“同 vault 内哪些块内容相同”（跨 vault 无法关联）。
+- **方案 B（每修订随机 id）**：零元数据泄漏，但相同内容每次重传，首版整文件模式流量大。
+- 建议 A（去重收益明显，泄露面在单用户自托管下可接受）；**请确认**。
+
+---
+
+## 4. Hub 数据模型（SQLite + 本地目录）
+
+### 4.1 表结构（示意，迁移脚本落地）
+
+```sql
+-- vault 与密钥材料
+CREATE TABLE vaults (
+  vault_id       TEXT PRIMARY KEY,
+  created_at     INTEGER NOT NULL,
+  kdf_alg        TEXT NOT NULL,           -- 'argon2id13'
+  kdf_ops        INTEGER NOT NULL,
+  kdf_mem_kib    INTEGER NOT NULL,
+  kdf_salt       BLOB NOT NULL,
+  wrapped_key    BLOB NOT NULL,
+  wrapped_ver    INTEGER NOT NULL DEFAULT 1,
+  key_version    INTEGER NOT NULL DEFAULT 1
+);
+
+-- 设备与令牌（只存哈希）
+CREATE TABLE devices (
+  device_id      TEXT PRIMARY KEY,
+  vault_id       TEXT NOT NULL,
+  name           TEXT,
+  token_hash     BLOB NOT NULL,
+  created_at     INTEGER NOT NULL,
+  last_seen_at   INTEGER,
+  revoked_at     INTEGER
+);
+
+-- 一次性配对码（只存哈希）
+CREATE TABLE pairing_codes (
+  code_hash      BLOB PRIMARY KEY,
+  vault_id       TEXT NOT NULL,
+  created_at     INTEGER NOT NULL,
+  expires_at     INTEGER NOT NULL,
+  used_at        INTEGER
+);
+
+-- 文件（身份）
+CREATE TABLE files (
+  file_id        TEXT PRIMARY KEY,
+  vault_id       TEXT NOT NULL,
+  created_at     INTEGER NOT NULL
+);
+
+-- 修订（DAG）
+CREATE TABLE revisions (
+  rev_id          TEXT PRIMARY KEY,
+  vault_id        TEXT NOT NULL,
+  file_id         TEXT NOT NULL,
+  device_id       TEXT NOT NULL,
+  created_at      INTEGER NOT NULL,
+  seq             INTEGER NOT NULL,
+  blob_id         TEXT NOT NULL,          -- 整文件密文（v0.1）
+  manifest_blob_id TEXT NOT NULL,         -- 加密 manifest
+  ciphertext_bytes INTEGER NOT NULL
+);
+
+CREATE TABLE revision_parents (
+  rev_id        TEXT NOT NULL,
+  parent_rev_id TEXT NOT NULL,
+  PRIMARY KEY (rev_id, parent_rev_id)
+);
+
+-- 密文对象（引用计数）
+CREATE TABLE blobs (
+  blob_id     TEXT PRIMARY KEY,
+  vault_id    TEXT NOT NULL,
+  size        INTEGER NOT NULL,
+  created_at  INTEGER NOT NULL,
+  refcount    INTEGER NOT NULL DEFAULT 0
+);
+
+-- 事件日志（客户端游标）
+CREATE TABLE events (
+  seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+  vault_id   TEXT NOT NULL,
+  kind       TEXT NOT NULL,      -- 'revision'
+  file_id    TEXT NOT NULL,
+  rev_id     TEXT NOT NULL,
+  device_id  TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+-- 命令：admin 创建 vault 时生成首个配对码
+```
+
+说明：
+- **删除**与**回滚**都是“新修订”：删除 = manifest 内 `deleted:true`；回滚 = 用旧修订内容重新提交新修订（`parents=[当前 head]`）。服务端不理解语义，只存 DAG。
+- 多父节点（`revision_parents` 多行）表示一次合并提交。
+- `seq` 全局单调递增，作为客户端游标与事件顺序。
+
+### 4.2 Blob 存储布局
+```
+data/
+├─ db/obsremote.sqlite   (WAL: -wal / -shm)
+└─ blobs/<vault_id>/<xx>/<blob_id>   xx = blob_id 的前两位
+```
+- 写入：写临时文件 → fsync → rename（原子替换）；读取时由客户端校验 AEAD tag。
+- 不做服务端内容校验（看不到明文），只按大小做上限保护。
+
+---
+
+## 5. 同步协议（REST + WebSocket）
+
+### 5.1 接口（前缀 `/api/v1`，除 pair/redeem 外均需 `Authorization: Bearer <device token>`）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/pair/redeem` | {code, device_name} → {device_id, token, vault_id}
+| GET | `/vaults/{vault_id}/key` | 取 KDF 参数 + wrapped_key（新设备解锁用） |
+| PUT | `/vaults/{vault_id}/key` | 首个设备注册 wrapped_key（仅当为空） |
+| GET | `/vaults/{vault_id}/files` | 文件列表 + 各文件 head 修订（客户端据 manifest 解密还原路径/删除状态） |
+| GET | `/vaults/{vault_id}/revisions?file_id=&limit=&before=` | 修订历史（按 seq 倒序） |
+| GET | `/vaults/{vault_id}/blobs/{blob_id}` | 取密文（manifest 或文件块） |
+| HEAD/PUT | `/vaults/{vault_id}/blobs/{blob_id}` | 幂等上传密文（存在即 200，免重复上传） |
+| POST | `/vaults/{vault_id}/revisions` | 提交新修订 {file_id, parents[], blob_id, manifest_blob_id, ciphertext_bytes} → {rev_id, seq} |
+| GET | `/vaults/{vault_id}/events?since=&limit=` | 补事件（断线重连/落后补齐） |
+| POST | `/vaults/{vault_id}/ws-ticket` | 取一次性短期 WS ticket（避免 token 进 URL） |
+| WS | `/vaults/{vault_id}/events/ws?ticket=` | 实时推送 |
+
+### 5.2 事件推送（WS）
+- 连接成功服务端发 `{type:"hello", seq}`；之后推送 `{type:"revision", seq, file_id, rev_id, device_id}`（不含内容）。
+- 心跳：服务端按 30s 发 ping，确认客户端存活；客户端断线指数退避（1s→2s→4s…→60s + jitter）重连。
+- 重连带 `since=<本地 cursor>`：服务端回缺失事件；若游标已被清理 → 返回 `resync_required: true`，客户端走**全量对账**（拉 `/files` + 全部 head manifest 比对）。
+- 慢消费者：服务端发送缓冲区满 → 断开连接并标记，客户端重连后按游标补齐。
+- 事件保留：默认 7 天 / 每 vault 上限 100k 条，可配置；清理后旧游标触发全量对账。
+
+### 5.3 本地修改上传流程（无冲突快路径）
+
+1. Vault 事件（create/modify/rename/delete）→ 入队，按路径去重（coalesce），debounce 800ms；保存事件立即冲刷。
+2. 读文件（`vault.read` / `vault.readBinary`）→ 由明文算 `contentHash`。
+3. 与本地状态记录的已同步 hash 相同 → 忽略（**也用于过滤自己写入产生的回显事件**）。**本地有未同步改动**时才继续。
+4. `base` = 本地状态里该 file_id 已知的 head 修订。
+5. 加密 manifest + blob；`chunks` 就一个元素（整文件）。
+6. `PUT blob`（幂等）；`PUT manifest_blob`。
+7. `POST revisions`，`parents=[base]`。服务端接受即分配 `seq` 并广播。
+8. 更新本地状态：file_id/path/rev/hash/size + 祖先链。
+
+> 并发写入允许：服务端不拒绝“同 file 出现多个 head”。客户端收到新 head 后走冲突处理（§5.5）。
+
+### 5.4 远端变更落地流程（无冲突快路径）
+- 收到事件 → 拉 manifest 密文 → 解密 → 对照本地状态：
+  - 本地文件 hash == 本地状态里的已同步 hash（本地无改动）→ 直接落盘：`vault.modify` / `vault.modifyBinary` / `vault.createBinary` / `vault.rename` / `vault.delete`（或 `trash`），然后更新状态。
+  - 本地有未同步改动 或 base 不匹配 → 冲突处理（§5.5）。
+- **回显屏蔽**：落盘前登记 `applied[path] = {hash, expiresAt}`；Vault 事件到来时命中且 hash 相同 → 丢弃该事件。
+
+### 5.5 冲突处理（文件级三方合并）
+- 触发条件：a) 本地有未上传改动且远端来了另一 head；b) 两个 head 的公共祖先与双方都不相同。
+- 找 merge-base：沿 `parents` 回溯求最近公共祖先（LCA）。本地状态保存“最近同步点 rev + 祖先链”，必要时向服务端请求祖先。
+- **可合并类型（文本 `.md` 等）**：以 base 为共同祖先做 **diff3**（候选库 `node-diff3` 4.0.0，MIT，纯 JS）。
+  - 无冲突 → 写入合并内容 → 新修订 `parents=[local, remote]` 上传。
+  - 有冲突（**待确认策略**）：主文件保留“本地优先/自动合并可解部分”，远端内容另存冲突副本；还是主文件写冲突标记（`<<<<<<<`）。
+- **不可合并类型（二进制/图片/附件等）**：不合并。一份留在原路径，另一份落地为冲突副本 `<原名>.conflict-YYYYMMDD-HHmmss-<设备短名>.md`（**待确认：谁留主路径**）。
+- **删除 vs 修改**（**待确认**）：建议“修改优先”——保留修改内容，被删的一方如需保留则生成冲突副本。
+- **重命名 vs 修改**：文件身份是 `file_id`，重命名 = manifest.path 变化；并发“改名 + 改内容”合并为“新路径 + 新内容”。
+- 冲突副本落地后是**新 file_id 的新文件**，按正常同步流程参与同步。
+
+### 5.6 删除与重命名
+- 删除：不物理删历史；提交新修订 manifest `{deleted:true}`。其他设备收到后 `vault.trash/delete` 本地文件（是否进回收站可配置）。所有历史修订仍在（受保留策略约束）。
+- 重命名：`Vault.on('rename')` 给出 `(file, oldPath)`；用本地状态 `path → file_id` 找到身份；manifest.path 更新为新路径提交新修订；远端收到 path 变化 → `vault.rename`。客户端维护 `file_id ↔ path` 索引。
+
+### 5.7 版本历史与回滚
+- 历史列表：`/revisions?file_id=` → 客户端逐个解密 manifest 得到（时间、设备、大小、路径）；界面展示在 Modal 中。
+- 回滚：客户端解密旧修订 blob → 作为新修订提交（`parents=[当前 head]`）；服务端无需特殊接口。
+- 保留策略（服务端 GC）：每文件保留“最近 30 天内的修订”且“最多 50 个修订”，**至少保留最新 1 个 head**；GC 时删 revisions → 减 blobs.refcount → 删 0 引用的 blob 文件 → 清 events。每日跑一次（可手动 `admin gc`）。
+
+---
+
+## 6. 客户端（插件）设计
+
+### 6.1 仓库目录结构
+
+```
+obsremote/
+├─ plugin/                     # Obsidian 插件（TypeScript）
+│  ├─ src/
+│  │  ├─ main.ts               # 插件入口：onload/onunload、命令、设置页、状态栏
+│  │  ├─ settings.ts
+│  │  ├─ sync/
+│  │  │  ├─ engine.ts          # 队列、状态机、防抖、回显屏蔽
+│  │  │  ├─ planner.ts         # 本地↔远端差异规划（谁该拉/该推/该合并）
+│  │  │  ├─ merger.ts          # diff3 合并 + 冲突副本生成
+│  │  │  ├─ state.ts           # JSON 快照读写（原子写）
+│  │  │  ├─ exclude.ts         # 排除规则
+│  │  │  └─ vaultIo.ts         # 经 vault API/adapter 的读写/建删/改名
+│  │  ├─ crypto/
+│  │  │  ├─ keys.ts            # Argon2id→KEK、wrap/unwrap VDK、子密钥派生
+│  │  │  └─ aead.ts            # XChaCha20-Poly1305 + AAD 绑定
+│  │  └─ remote/
+│  │     ├─ api.ts             # REST 封装（requestUrl）
+│  │     └─ ws.ts              # WebSocket 客户端（重连/游标）
+│  ├─ manifest.json            # id=obsremote, minAppVersion=1.8.7
+│  ├─ styles.css
+│  ├─ package.json / tsconfig.json / esbuild.config.mjs
+│  └─ tests/                   # Vitest
+├─ hub/                        # Go 服务端（golang-standards 风格）
+│  ├─ cmd/obsremote-hub/main.go
+│  ├─ internal/
+│  │  ├─ httpapi/              # Gin 路由与处理器
+│  │  ├─ auth/                 # 令牌、配对码、限速
+│  │  ├─ store/                # SQLite（schema、迁移、查询）
+│  │  ├─ blob/                 # 文件系统密文存储（原子写、GC）
+│  │  ├─ events/               # seq 分配 + 订阅广播
+│  │  └─ config/               # Viper + zap
+│  ├─ migrations/              # SQL 迁移
+│  └─ go.mod
+├─ deploy/                     # docker-compose.yml + Caddyfile + 卷说明
+├─ docs/                       # 设计文档（本文件）等
+├─ .gitignore                  # 含 .research/
+└─ README.md
+```
+
+### 6.2 客户端本地状态（JSON 快照）
+路径：`<vault>/.obsidian/plugins/obsremote/state/<vault_id>.json`（经 `vault.adapter` 写入，临时文件+重命名原子替换；**列入同步排除**）。
+
+```json
+{
+  "schema": 1,
+  "vaultId": "...",
+  "deviceId": "...",
+  "deviceShortName": "laptop",
+  "cursor": 12345,
+  "files": {
+    "<file_id>": {
+      "path": "笔记/foo.md",
+      "rev": "<rev_id>",
+      "baseRev": "<rev_id>",
+      "hash": "<BLAKE2b hex>",
+      "size": 1234,
+      "ancestors": ["..."]
+    }
+  },
+  "applied": []
+}
+```
+- **不存口令 / VDK**（VDK 仅内存）；设备令牌存 `data.json`（同样排除同步）。
+- 改动判定以 hash 为准（v0.1 每次事件读全文件算 hash；后续可加 mtime/size 快筛）。
+
+### 6.3 默认排除规则（可配置）
+- `.obsidian/workspace.json`、`.obsidian/workspace-mobile.json`
+- `.obsidian/cache`、`.trash/`、`.git/`、`node_modules/`
+- 本插件：`.obsidian/plugins/obsremote/data.json`、`state/`
+- 用户自定义 glob 排除列表
+
+### 6.4 事件与队列
+- 在 `Workspace.onLayoutReady` 之后注册 `Vault.on('create'|'modify'|'delete'|'rename')`——避免启动时对已有文件的 create 风暴被误判（官方 API 明确 create 在加载时对每个已存在文件触发）。
+- 队列按 path 去重合并（coalesce），debounce 800ms；`rename`/`delete` 立即处理以保序。
+- 单 worker 串行执行，避免同一文件并发。
+- 回显屏蔽见 §5.4。
+
+### 6.5 用户界面
+- 状态栏/Ribbon：状态（已连接/同步中/离线/错误）+ 待同步计数。
+- 命令：立即同步、重试、打开设置、查看当前文件的历史（Modal：时间/设备/大小/恢复）。
+- 冲突时 Notice 提示冲突副本路径。
+
+### 6.6 设置项
+- Hub 地址、配对码（一次性输入框）、vault_id（只读显示）
+- 口令（不持久化，仅解锁时输入，内存中保留 VDK 到 Obsidian 退出）
+- 设备名、排除规则、debounce 时长
+- 连接诊断（WS 状态、cursor、最近同步时间）
+
+---
+
+## 7. Hub 服务端设计
+
+- **HTTP**：Gin；中间件：鉴权（Bearer）、限速、请求体大小上限（blob 上传，如 512 MiB 可配）、结构化日志（zap，不打印敏感字段）。
+- **SQLite 驱动**：优先 `modernc.org/sqlite`（纯 Go，免 CGO，便于静态构建/Docker 小镜像）；如遇性能问题再评估 `mattn/go-sqlite3`。
+- **迁移**：`migrations/*.sql`，启动时检查版本并执行；`schema_migrations` 记录。
+- **管理 CLI**（同一二进制）：
+  - `obsremote-hub admin vault create --name` → 输出 vault_id + 一次性配对码（TTL）
+  - `obsremote-hub admin pairing create --vault` → 新配对码
+  - `obsremote-hub admin device revoke --device-id`
+  - `obsremote-hub admin gc`
+- **配置**：YAML（Viper）+ env 覆盖；关键项见 §7.3。
+- **日志**：zap JSON；禁止打印 token / 配对码 / 密文。
+
+### 7.1 认证与接入
+- 配对码：随机 8–10 位 base32（去易混字符），只存哈希，TTL 10 分钟、一次性、失败限速。
+- 设备令牌：32 字节随机，`Authorization: Bearer`，服务端存 SHA-256 哈希，可吊销。
+- WS：用一次性 ticket（30s TTL）换连接，避免 token 出现在 URL。
+- 强制 HTTPS（Caddy 自动签发）；内网自签 + 指纹固定作为后续可选项。
+
+### 7.2 保留与 GC
+- `retention.window_days=30`、`retention.max_revisions_per_file=50`；每个文件的 head 恒保留。
+- `events.retention_days=7`、`events.max_events_per_vault=100000`。
+- 每日 GC + 手动 `admin gc`。
+
+### 7.3 配置示意
+```yaml
+listen: 0.0.0.0:8787
+data_dir: /data
+retention:
+  window_days: 30
+  max_revisions_per_file: 50
+events:
+  retention_days: 7
+  max_events_per_vault: 100000
+auth:
+  pairing_ttl_seconds: 600
+limits:
+  max_blob_bytes: 536870912
+```
+
+---
+
+## 8. 部署（Docker Compose）
+
+- 服务：`hub`（单二进制 + SQLite 卷）+ `caddy`（反代 + 自动 HTTPS，`/api/*` → hub，WebSocket 透传）。
+- 卷：`/data/db`（SQLite）、`/data/blobs`（密文块）。
+- 备份：SQLite 在线备份（`sqlite3 .backup` 或 `VACUUM INTO`）+ rsync/快照 blobs 目录；文档写清恢复步骤。
+- 配置通过 compose env + YAML。
+
+---
+
+## 9. 版本与兼容
+
+- REST 前缀 `/api/v1`；协议版本放响应字段 `protocolVersion`。
+- manifest schema `v:1`；密文帧 `v1`。
+- 向前兼容：未知字段忽略；`chunks` 字段先行预留。
+
+---
+
+## 10. 安全注意事项
+
+- VDK 不落盘、不写日志；口令用后尽量清除内存引用。
+- 强制口令强度（建议 ≥10 字符）+ 明确显示 Argon2id 参数（**待确认**：`OPSLIMIT/MEMLIMIT` 档位）。
+- nonce 随机生成禁止复用；AAD 绑定必做。
+- **路径校验**：manifest.path 不接受绝对路径、`..`、盘符等（防目录穿越写到 vault 外）——服务端看不到路径，这道校验在客户端做。
+- 服务端不做解密，但要做：请求大小上限、速率限制、令牌哈希存储、HTTPS。
+
+---
+
+## 11. 测试策略（建议，待你确认是否沿用）
+
+- 插件：Vitest 单测（crypto / merge / state / 队列 / exclude），只 mock 外部依赖（网络/时间），用假 Vault 适配器做引擎级测试。
+- Hub：Go `go test ./...`，SQLite 临时库 + `httptest`；并发冲突场景表驱动。
+- 端到端：docker compose 起 Hub + 脚本模拟两台客户端（复用插件纯逻辑层）跑上传/下载/冲突/回滚。
+- 覆盖率门槛：整体 ≥80%，核心（crypto/merge/sync）≥90%。
+
+---
+
+## 12. 里程碑
+
+- **M0 骨架**：git init（main/develop）、目录结构、CI（lint/test/build）、插件空壳可在 Obsidian 加载、Hub `/healthz` + docker compose 能起。
+- **M1 密钥与接入**：Argon2id/VDK 封装、配对码→设备令牌、wrapped_key 存取、设置页与接入流程。
+- **M2 单设备同步**：上传/下载、SQLite/blob、路径索引、排除规则、手动同步命令。
+- **M3 实时事件**：WS 广播/重连/游标/全量对账、状态栏。
+- **M4 冲突处理**：三方合并 + 冲突副本 + rename/delete 冲突。
+- **M5 历史与回滚**：修订列表、恢复、保留策略 GC。
+- **M6 部署**：Docker Compose + Caddy + 文档 + 备份指南。
+- 后续：移动端、CDC 分块、笔记 CRDT 协同。
+
+---
+
+## 13. 待确认问题（需要你拍板）
+
+1. **冲突时主文件保留谁**：本地优先？按 seq 大者优先？自动合并可解部分先写入？
+2. **冲突形态**：只用“冲突副本”文件，还是主文件也写 `<<<<<<<` 冲突标记？
+3. **删除 vs 修改** 的优先级：修改优先（保留内容）？被删一方是否生成冲突副本？
+4. **blob 标识**：keyed-hash 去重（方案 A）还是每修订随机 id（方案 B，零泄漏）？
+5. **合并库**：`node-diff3` 4.0.0（MIT）是否可用？还是自写 diff3？
+6. **Argon2id 参数**：libsodium 的 INTERACTIVE 档（更轻）还是 MODERATE 档（更安全、更慢）？
+7. **设备名称**：是否明文上送服务端存库？（冲突副本后缀只用客户端本地短名）
+8. **管理 CLI 形态**：接受在服务器上跑 `obsremote-hub admin ...` 生成 vault 与配对码吗？
+9. **测试策略与覆盖率门槛**：是否按 §11 执行？
+
+---
+
+## 14. 信息来源
+
+- Obsidian API 类型定义：`obsidianmd/obsidian-api` → `obsidian.d.ts`（本地 `.research/obsidian.d.ts`）
+  - Vault 事件：10491–10516 行；`create` 加载时触发说明：10492–10494 行
+  - `FileSystemAdapter.getBasePath`：4492–4503 行；`Platform`：7078–7098 行
+  - `requestUrl`（无 CORS 限制）：7859–7887 行
+  - `registerEditorExtension`：7331–7345 行
+  - Vault 写接口：`createBinary` 10329、`createFolder` 10337、`readBinary` 10362、`delete` 10378、`trash` 10386、`rename` 10395、`modifyBinary` 10413、`process` 10447
+- obsidian-sample-plugin README（Node ≥18、build、发布文件要求、安装路径）
+- Self-hosted LiveSync README（CouchDB / 对象存储 / WebRTC P2P 三种后端；分块 + 修订、E2E；CouchDB 实时；对象存储周期/保存时；自建 CouchDB 移动端需 HTTPS）
+- Remotely Save README（S3/WebDAV 等；定时+手动；E2E；移动端 ≥50MB 性能问题）
+- 版本信息：`obsidian-releases/desktop-releases.json`（latestVersion 1.16.2）；npm registry（libsodium-wrappers-sumo 0.9.0、node-diff3 4.0.0、yjs 13.6.33）
