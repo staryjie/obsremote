@@ -2,12 +2,14 @@ import { Notice, Plugin } from 'obsidian';
 import { deriveSubkeys, wipeBytes, type VaultSubkeys } from './crypto/keys';
 import { HubClient } from './remote/api';
 import { obsidianBinaryTransport, obsidianTransport } from './remote/obsidianTransport';
+import { HubEventSocket, type WsState } from './remote/wsClient';
 import { connectVault } from './session';
 import { DEFAULT_SETTINGS, ObsremoteSettingTab, type ObsremoteSettings } from './settings';
 import { connectionState, type ConnectionState } from './status';
-import { allExcludes } from './sync/exclude';
+import { allExcludes, isExcluded } from './sync/exclude';
 import { SyncEngine, type SyncReport } from './sync/engine';
-import { deviceShortNameOf } from './sync/state';
+import { SyncScheduler, type SchedulerState } from './sync/scheduler';
+import { deviceShortNameOf, loadState, saveState } from './sync/state';
 import { createObsidianVaultIo } from './sync/vaultIo';
 import { confirmAction } from './ui/confirmModal';
 import { promptPassphrase } from './ui/passphraseModal';
@@ -40,8 +42,14 @@ export default class ObsremotePlugin extends Plugin {
   private vdk: Uint8Array | null = null;
   private subkeys: VaultSubkeys | null = null;
   private busy = false;
-  private syncing = false;
   private lastError: string | null = null;
+  private socket: HubEventSocket | null = null;
+  private scheduler: SyncScheduler | null = null;
+  private wsState: WsState = 'idle';
+  private schedulerState: SchedulerState = 'idle';
+  private lastSyncAt: number | null = null;
+  private syncError: string | null = null;
+  private manualSyncNotice = false;
 
   async onload(): Promise<void> {
     await this.loadSettings();
@@ -86,14 +94,30 @@ export default class ObsremotePlugin extends Plugin {
 
     this.app.workspace.onLayoutReady(() => {
       this.registerEvent(
-        this.app.vault.on('modify', () => {
-          // 事件接入与去抖上传在 M3 实现
+        this.app.vault.on('create', (file) => {
+          this.onVaultLocalChange(false, file.path);
+        }),
+      );
+      this.registerEvent(
+        this.app.vault.on('modify', (file) => {
+          this.onVaultLocalChange(false, file.path);
+        }),
+      );
+      this.registerEvent(
+        this.app.vault.on('delete', (file) => {
+          this.onVaultLocalChange(true, file.path);
+        }),
+      );
+      this.registerEvent(
+        this.app.vault.on('rename', (file) => {
+          this.onVaultLocalChange(true, file.path);
         }),
       );
     });
   }
 
   onunload(): void {
+    this.stopAutoSync();
     this.dropKeysSync();
   }
 
@@ -106,7 +130,7 @@ export default class ObsremotePlugin extends Plugin {
   }
 
   isSyncing(): boolean {
-    return this.syncing;
+    return this.schedulerState === 'syncing' || this.schedulerState === 'pending';
   }
 
   getConnectionState(): ConnectionState {
@@ -117,7 +141,11 @@ export default class ObsremotePlugin extends Plugin {
       vaultId: this.settings.vaultId,
       deviceId: this.settings.deviceId,
       busy: this.busy,
-      syncing: this.syncing,
+      schedulerState: this.schedulerState,
+      wsState: this.wsState,
+      syncError: this.syncError,
+      lastSyncAt: this.lastSyncAt,
+      nowMs: Date.now(),
       error: this.lastError,
     });
   }
@@ -182,6 +210,7 @@ export default class ObsremotePlugin extends Plugin {
   /** 锁定：擦除内存中的 VDK 与子密钥。 */
   async lock(): Promise<void> {
     if (!this.vdk) return;
+    this.stopAutoSync();
     await wipeBytes(this.vdk);
     this.vdk = null;
     this.dropSubkeys();
@@ -202,6 +231,7 @@ export default class ObsremotePlugin extends Plugin {
     });
     if (!ok) return;
 
+    this.stopAutoSync();
     this.dropKeysSync();
     this.settings.vaultId = '';
     this.settings.pairingCode = '';
@@ -215,14 +245,14 @@ export default class ObsremotePlugin extends Plugin {
     new Notice('obsremote: 已清除本机配对信息');
   }
 
-  /** 手动同步：构造一次性引擎执行一轮双向同步；锁定/未配对时给出提示。 */
+  /** 手动同步：自动同步开启时走调度器（单飞），关闭时按 M2 的方式跑一轮。 */
   async syncNow(): Promise<void> {
     if (!this.vdk || !this.subkeys) {
       new Notice('obsremote: 请先解锁 vault');
       await this.connectAndUnlock();
       return;
     }
-    if (this.syncing) return;
+    if (this.busy || this.isSyncing()) return;
     const hubUrl = normalizeServerUrl(this.settings.hubUrl);
     if (!hubUrl) {
       new Notice('obsremote: 请先在设置里填写合法的 Hub 地址');
@@ -233,39 +263,176 @@ export default class ObsremotePlugin extends Plugin {
       return;
     }
 
-    this.syncing = true;
+    if (this.scheduler) {
+      this.manualSyncNotice = true;
+      try {
+        await this.scheduler.flushNow();
+      } finally {
+        this.manualSyncNotice = false;
+      }
+      if (this.schedulerState === 'error') {
+        new Notice(`obsremote: 同步失败：${this.syncError ?? '未知原因'}`, 8000);
+      }
+      return;
+    }
+
+    this.schedulerState = 'syncing';
+    this.syncError = null;
     this.updateStatus();
     this.refreshSettings();
     try {
-      const api = new HubClient(
-        hubUrl,
-        obsidianTransport,
-        this.settings.deviceToken,
-        obsidianBinaryTransport,
-      );
-      const engine = new SyncEngine({
-        api,
-        vaultIo: createObsidianVaultIo(this.app),
-        vaultId: this.settings.vaultId,
-        deviceId: this.settings.deviceId,
-        deviceShortName: deviceShortNameOf(this.settings.deviceName, this.settings.deviceId),
-        vaultDir: this.manifest.dir ?? '.obsidian/plugins/obsremote',
-        subkeys: this.subkeys,
-        excludes: allExcludes(this.settings.excludePatterns),
-      });
-      const report = await engine.syncOnce();
+      const report = await this.buildEngine().syncOnce();
+      this.lastSyncAt = Date.now();
       new Notice(describeSyncReport(report), report.conflicts.length > 0 ? 10000 : 5000);
     } catch (e) {
-      new Notice(`obsremote: 同步失败：${describeError(e)}`, 8000);
+      this.syncError = describeError(e);
+      new Notice(`obsremote: 同步失败：${this.syncError}`, 8000);
     } finally {
-      this.syncing = false;
+      this.schedulerState = 'idle';
       this.updateStatus();
       this.refreshSettings();
     }
   }
 
+  /** 自动同步开关或周期对账设置变化后调用：解锁状态下重建连接与调度器。 */
+  applyAutoSyncSettings(): void {
+    if (!this.isUnlocked()) return;
+    this.startAutoSync();
+  }
+
+  private buildEngine(): SyncEngine {
+    if (!this.subkeys) throw new Error('vault 尚未解锁');
+    const hubUrl = normalizeServerUrl(this.settings.hubUrl) ?? this.settings.hubUrl;
+    const api = new HubClient(
+      hubUrl,
+      obsidianTransport,
+      this.settings.deviceToken,
+      obsidianBinaryTransport,
+    );
+    return new SyncEngine({
+      api,
+      vaultIo: createObsidianVaultIo(this.app),
+      vaultId: this.settings.vaultId,
+      deviceId: this.settings.deviceId,
+      deviceShortName: deviceShortNameOf(this.settings.deviceName, this.settings.deviceId),
+      vaultDir: this.manifest.dir ?? '.obsidian/plugins/obsremote',
+      subkeys: this.subkeys,
+      excludes: allExcludes(this.settings.excludePatterns),
+    });
+  }
+
+  /** 解锁后建立事件通道与同步调度器；自动同步关闭或未配对时不启动。 */
+  private startAutoSync(): void {
+    this.stopAutoSync();
+    if (!this.vdk || !this.subkeys) return;
+    if (!this.settings.autoSyncEnabled) return;
+    const hubUrl = normalizeServerUrl(this.settings.hubUrl);
+    if (!hubUrl || !this.settings.deviceToken || !this.settings.vaultId) return;
+
+    const vaultDir = this.manifest.dir ?? '.obsidian/plugins/obsremote';
+    const vaultId = this.settings.vaultId;
+    this.manualSyncNotice = false;
+    this.syncError = null;
+
+    this.socket = new HubEventSocket({
+      hubUrl,
+      vaultId,
+      token: this.settings.deviceToken,
+      transport: obsidianTransport,
+      handlers: {
+        onHello: (seq, resyncRequired) => {
+          void this.handleHello(seq, resyncRequired, vaultDir, vaultId);
+        },
+        onEvent: (ev) => {
+          this.scheduler?.notifyRemote(ev.seq);
+        },
+        onStateChange: (state, _retryInMs, error) => {
+          this.wsState = state;
+          if (error) {
+            this.lastError = error;
+            new Notice(`obsremote: ${error}`, 8000);
+          }
+          this.updateStatus();
+          this.refreshSettings();
+        },
+      },
+    });
+
+    this.scheduler = new SyncScheduler({
+      engine: this.buildEngine(),
+      debounceMs: this.settings.debounceMs,
+      remoteDebounceMs: 500,
+      reconcileMs: this.settings.reconcileSeconds * 1000,
+      saveCursor: async (seq) => {
+        const adapter = this.app.vault.adapter;
+        const state = await loadState(adapter, vaultDir, vaultId);
+        if (!state || seq <= state.cursor) return;
+        state.cursor = seq;
+        await saveState(adapter, vaultDir, vaultId, state);
+      },
+      onReport: (report) => {
+        this.lastSyncAt = Date.now();
+        this.syncError = null;
+        this.updateStatus();
+        this.refreshSettings();
+        if (this.manualSyncNotice) {
+          new Notice(describeSyncReport(report), report.conflicts.length > 0 ? 10000 : 5000);
+        }
+      },
+      onState: (state, error) => {
+        this.schedulerState = state;
+        this.syncError = state === 'error' ? (error ?? '未知原因') : null;
+        this.updateStatus();
+        this.refreshSettings();
+      },
+    });
+
+    this.socket.start();
+    this.scheduler.start();
+  }
+
+  private stopAutoSync(): void {
+    if (this.socket) {
+      this.socket.stop();
+      this.socket = null;
+    }
+    if (this.scheduler) {
+      this.scheduler.stop();
+      this.scheduler = null;
+    }
+    this.wsState = 'idle';
+    this.schedulerState = 'idle';
+  }
+
+  /** hello 帧：游标落后或服务端要求重同步时立即对账。 */
+  private async handleHello(
+    seq: number,
+    resyncRequired: boolean,
+    vaultDir: string,
+    vaultId: string,
+  ): Promise<void> {
+    let cursor = 0;
+    try {
+      const state = await loadState(this.app.vault.adapter, vaultDir, vaultId);
+      cursor = state?.cursor ?? 0;
+    } catch {
+      // 状态文件损坏时由引擎报错，这里直接触发对账
+      this.scheduler?.notifyRemote(seq, true);
+      return;
+    }
+    if (resyncRequired || seq > cursor) {
+      this.scheduler?.notifyRemote(seq, true);
+    }
+  }
+
+  private onVaultLocalChange(immediate: boolean, path?: string): void {
+    if (!this.scheduler) return;
+    if (path && isExcluded(path, allExcludes(this.settings.excludePatterns))) return;
+    this.scheduler.notifyLocal(immediate);
+  }
+
   private async onStatusClick(): Promise<void> {
-    if (this.busy || this.syncing) return;
+    if (this.busy || this.isSyncing()) return;
     if (!this.isUnlocked()) {
       await this.connectAndUnlock();
       return;
@@ -288,6 +455,7 @@ export default class ObsremotePlugin extends Plugin {
     this.vdk = vdk;
     this.subkeys = await deriveSubkeys(vdk);
     this.lastError = null;
+    this.startAutoSync();
     this.updateStatus();
     this.refreshSettings();
   }

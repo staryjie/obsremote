@@ -32,6 +32,29 @@ func TestPublishToSubscribers(t *testing.T) {
 	}
 }
 
+func TestPublishReachesEverySubscriberOfSameVault(t *testing.T) {
+	b := NewBroker()
+	defer b.Close()
+
+	subA, cancelA := b.Subscribe("v1")
+	defer cancelA()
+	subB, cancelB := b.Subscribe("v1")
+	defer cancelB()
+
+	b.Publish("v1", Event{Seq: 3, VaultID: "v1", Kind: "revision"})
+
+	for name, sub := range map[string]*Subscription{"A": subA, "B": subB} {
+		select {
+		case ev := <-sub.Ch:
+			if ev.Seq != 3 {
+				t.Fatalf("%s event = %+v", name, ev)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("%s did not receive event", name)
+		}
+	}
+}
+
 func TestSlowSubscriberIsClosedWithoutBlocking(t *testing.T) {
 	b := NewBroker()
 	defer b.Close()

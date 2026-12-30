@@ -261,3 +261,10 @@ export class SyncScheduler {
 | D8 | 状态文案：不新增 tone，新增「同步中…」「同步失败」「已同步」 | 采用（§3.4） | 新增色调 |
 | D9 | 设置新增 `autoSyncEnabled`（默认 true）与 `reconcileSeconds`（默认 300，0=关） | 采用（§3.4） | 只做固定策略不暴露设置 |
 | D10 | 解锁后立即一次对账 + 建 WS；每 5 分钟周期对账兜底 | 采用（§3.3/§3.4） | 只在事件时同步 |
+
+## 8. 实施记录（2026-12-30）
+
+- Hub 侧（`feature/m3-hub-events` → develop `947a49c`）：`internal/events` Broker、`internal/store` 的 `ListEvents` / 事件保留与 `resyncRequired`、`/events`、`/ws-ticket`、`/events/ws`；`go vet` 与 `go test ./...` 全绿。
+- 插件侧 S5–S8：`api.ts`（`listEvents`/`createWsTicket`）、`wsClient.ts`、`scheduler.ts`，以及 `main.ts` / `settings.ts` / `status.ts` 接线；`npm run typecheck`、`npm test`（128 用例）、`npm run build` 通过。
+- S9 端到端验收（`.dev/m3-acceptance.ts`，真实本地 Hub + Node 文件系统模拟两台设备）：验收项 1–7 全部通过——实时新增（约 1.2s）、实时修改、远端删除落地（进 `.trash`）、回显不产生空修订、冲突只报告且保留本地、锁定期间不同步 / 解锁后补齐、插件重启自动补齐、断线重连后补传与补齐。
+- 验收中发现并修复的 Bug：Broker 订阅 map 曾用零大小结构体指针 `*subscriptionKey` 作键，Go 对零大小对象可能返回相同地址，同一 vault 的第二个订阅者会覆盖第一个（只有后连接的设备能收到事件）。改为以 `*Subscription` 本身为 map 键；新增回归测试 `TestPublishReachesEverySubscriberOfSameVault`（events 包）与 `TestEventsWebSocketBroadcastsToAllDevices`（httpapi 包）。

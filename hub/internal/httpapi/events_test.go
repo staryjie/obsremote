@@ -270,6 +270,75 @@ func TestEventsWebSocketReceivesRevisionAndTicketIsOneTime(t *testing.T) {
 	}
 }
 
+func TestEventsWebSocketBroadcastsToAllDevices(t *testing.T) {
+	e := newEventsEnv(t)
+	tokenA := e.auth(t, syncVault)
+	codeB := e.issueCode(t, syncVault, time.Now().Add(time.Hour))
+	tokenB, _, _ := e.redeem(t, codeB)
+
+	now := time.Now().UnixMilli()
+	for _, blobID := range []string{blobA, blobB} {
+		if err := e.store.UpsertBlob(syncVault, blobID, 8, now); err != nil {
+			t.Fatalf("UpsertBlob: %v", err)
+		}
+	}
+
+	srv := httptest.NewServer(e.router)
+	defer srv.Close()
+	base := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	dial := func(token string) *websocket.Conn {
+		t.Helper()
+		w := e.doJSON(http.MethodPost, "/api/v1/vaults/"+syncVault+"/ws-ticket", token, nil)
+		if w.Code != http.StatusOK {
+			t.Fatalf("ws-ticket = %d %s", w.Code, w.Body.String())
+		}
+		var tk struct {
+			Ticket string `json:"ticket"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &tk); err != nil || tk.Ticket == "" {
+			t.Fatalf("ticket decode: %v %s", err, w.Body.String())
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn, _, err := websocket.Dial(ctx, base+"/api/v1/vaults/"+syncVault+"/events/ws?ticket="+url.QueryEscape(tk.Ticket), nil)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		var hello map[string]any
+		if err := wsjson.Read(ctx, conn, &hello); err != nil || hello["type"] != "hello" {
+			t.Fatalf("read hello: %v %+v", err, hello)
+		}
+		return conn
+	}
+
+	connA := dial(tokenA)
+	defer func() { _ = connA.CloseNow() }()
+	connB := dial(tokenB)
+	defer func() { _ = connB.CloseNow() }()
+
+	w := e.doJSON(http.MethodPost, "/api/v1/vaults/"+syncVault+"/revisions", tokenA, map[string]any{
+		"revId": revID1, "fileId": fileID1, "parents": []string{}, "blobId": blobA,
+		"manifestBlobId": blobB, "ciphertextBytes": 8,
+	})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("put revision = %d %s", w.Code, w.Body.String())
+	}
+
+	for name, conn := range map[string]*websocket.Conn{"A": connA, "B": connB} {
+		readCtx, cancelRead := context.WithTimeout(context.Background(), 3*time.Second)
+		var frame map[string]any
+		err := wsjson.Read(readCtx, conn, &frame)
+		cancelRead()
+		if err != nil {
+			t.Fatalf("%s read revision frame: %v", name, err)
+		}
+		if frame["type"] != "revision" || frame["revId"] != revID1 {
+			t.Fatalf("%s revision frame = %+v", name, frame)
+		}
+	}
+}
+
 func stringPtr(s string) *string { return &s }
 
 func itoa(n int64) string {

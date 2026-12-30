@@ -76,6 +76,65 @@ describe('connectionState', () => {
     expect(state.detail).toContain('口令至少需要 10 个字符');
     expect(state.tooltip).toContain('点击重试');
   });
+
+  it('调度器 syncing/pending 都显示同步中', () => {
+    const syncing = connectionState({ ...base, unlocked: true, schedulerState: 'syncing' });
+    const pending = connectionState({ ...base, unlocked: true, schedulerState: 'pending' });
+    expect(syncing.text).toBe('obsremote: 同步中…');
+    expect(pending.text).toBe('obsremote: 同步中…');
+    expect(syncing.tooltip).toContain('事件通道：未启用');
+  });
+
+  it('同步失败显示原因，优先于已同步与已解锁', () => {
+    const state = connectionState({
+      ...base,
+      unlocked: true,
+      schedulerState: 'error',
+      syncError: '无法连接 Hub：offline',
+      lastSyncAt: 1_000,
+      nowMs: 2_000,
+      wsState: 'reconnecting',
+    });
+    expect(state.tone).toBe('error');
+    expect(state.label).toBe('同步失败');
+    expect(state.text).toBe('obsremote: 同步失败');
+    expect(state.detail).toContain('无法连接 Hub：offline');
+    expect(state.tooltip).toContain('重连中');
+  });
+
+  it('5 分钟内成功同步过显示已同步，超时回落为已解锁', () => {
+    const baseInput = {
+      ...base,
+      unlocked: true,
+      paired: true,
+      hubUrl: 'https://sync.example.com',
+      vaultId: '41294db2-38ae-4d72-bcd6-abc3403bd4fa',
+      deviceId: 'd1e2f3a4-0000-0000-0000-000000000000',
+      wsState: 'connected' as const,
+      lastSyncAt: 1_000_000,
+    };
+    const synced = connectionState({ ...baseInput, nowMs: 1_000_000 + 4 * 60 * 1000 });
+    expect(synced.tone).toBe('unlocked');
+    expect(synced.label).toBe('已同步');
+    expect(synced.text).toBe('obsremote: 已同步');
+    expect(synced.detail).toContain('最近同步');
+    expect(synced.tooltip).toContain('事件通道：已连接');
+
+    const stale = connectionState({ ...baseInput, nowMs: 1_000_000 + 6 * 60 * 1000 });
+    expect(stale.label).toBe('已解锁');
+    expect(stale.text).toBe('obsremote: 已解锁');
+  });
+
+  it('已解锁的 tooltip 包含事件通道状态', () => {
+    const state = connectionState({
+      ...base,
+      unlocked: true,
+      paired: true,
+      wsState: 'connecting',
+      hubUrl: 'https://sync.example.com',
+    });
+    expect(state.tooltip).toContain('事件通道：连接中');
+  });
 });
 
 describe('shortId', () => {

@@ -16,6 +16,10 @@ export interface ObsremoteSettings {
   keyBundle: VaultKeyBundle | null;
   deviceName: string;
   debounceMs: number;
+  /** 解锁后自动同步：WebSocket 事件 + 本机事件去抖 + 周期对账。 */
+  autoSyncEnabled: boolean;
+  /** 周期对账间隔（秒）；0 = 关闭周期对账。 */
+  reconcileSeconds: number;
   excludePatterns: string;
 }
 
@@ -28,6 +32,8 @@ export const DEFAULT_SETTINGS: ObsremoteSettings = {
   keyBundle: null,
   deviceName: '',
   debounceMs: 800,
+  autoSyncEnabled: true,
+  reconcileSeconds: 300,
   excludePatterns: [
     '.obsidian/workspace*.json',
     '.obsidian/cache',
@@ -135,7 +141,7 @@ export class ObsremoteSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('同步')
-      .setDesc('手动触发一次双向同步（M2）；发现冲突只报告与跳过，不覆盖本地文件')
+      .setDesc('手动触发一次双向同步；开启自动同步时等待当前一轮完成。发现冲突只报告与跳过，不覆盖本地文件')
       .addButton((button) => {
         button
           .setButtonText('立即同步')
@@ -144,8 +150,32 @@ export class ObsremoteSettingTab extends PluginSettingTab {
           )
           .onClick(() => {
             void this.plugin.syncNow();
-          });
+        });
       });
+
+    new Setting(containerEl)
+      .setName('自动同步')
+      .setDesc('解锁后通过事件通道实时同步本机与远端改动；只在解锁期间生效')
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.autoSyncEnabled).onChange(async (value) => {
+          this.plugin.settings.autoSyncEnabled = value;
+          await this.plugin.saveSettings();
+          this.plugin.applyAutoSyncSettings();
+        }),
+      );
+
+    new Setting(containerEl)
+      .setName('周期对账（秒）')
+      .setDesc('兜底全量对账间隔，默认 300；填 0 关闭')
+      .addText((text) =>
+        text.setValue(String(this.plugin.settings.reconcileSeconds)).onChange(async (value) => {
+          const n = Number.parseInt(value, 10);
+          if (!Number.isFinite(n) || n < 0) return;
+          this.plugin.settings.reconcileSeconds = n;
+          await this.plugin.saveSettings();
+          this.plugin.applyAutoSyncSettings();
+        }),
+      );
 
     new Setting(containerEl)
       .setName('解除本机配对')

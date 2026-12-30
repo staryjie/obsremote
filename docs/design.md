@@ -494,7 +494,7 @@ limits:
 - **M0 骨架**：git init（main/develop，已完成）、目录结构、CI（lint/test/build）、插件空壳可在 Obsidian 加载、Hub `/healthz` + docker compose 能起。
 - **M1 密钥与接入**：Argon2id/VDK 封装、配对码→设备令牌、wrapped_key 存取、设置页与接入流程。
 - **M2 单设备同步（已完成）**：blob 存储 `HEAD`/`GET`/`PUT`、`/files` 与 `/revisions` 端点、路径索引、排除规则、状态引擎与手动同步命令。详细设计见 [docs/m2-design.md](./m2-design.md)，实施差异记录见该文档 §9。
-- **M3 实时事件（Hub 部分已完成，插件部分待做）**：Hub 已提供 `/events`、一次性 `ws-ticket` 与 `/events/ws` 推送；插件侧自动同步、重连/游标/全量对账与状态栏待实现。详细设计见 [docs/m3-design.md](./m3-design.md)。
+- **M3 实时事件与自动同步（已完成）**：Hub 提供 `/events`、一次性 `ws-ticket` 与 `/events/ws` 推送；插件侧自动同步（事件监听、去抖、指数退避重连、游标补齐、周期对账、状态栏与设置项）已实现并通过端到端验收。详细设计与实施记录见 [docs/m3-design.md](./m3-design.md)。
 - **M4 冲突处理**：三方合并 + 冲突副本 + rename/delete 冲突。
 - **M5 历史与回滚**：修订列表、恢复（保留策略 GC 已提前到 M1 收尾阶段实现）。
 - **M6 部署**：Docker Compose + Caddy + 文档 + 备份指南。

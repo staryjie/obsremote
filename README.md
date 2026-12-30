@@ -10,7 +10,7 @@ M1（密钥与接入）已完成：Hub 提供配对码兑换设备令牌、`wrap
 
 M2（单设备手动同步）已完成：Hub 提供 blob 存储（`HEAD`/`GET`/`PUT`）、`/files` 与 `/revisions` 端点、乐观并发（`409`）；插件实现基于状态的单向决策引擎，支持上传/下载/删除与远端删除落地，冲突只报告与跳过。
 
-M3 的 Hub 部分已完成：事件日志 `GET /api/v1/vaults/{vault_id}/events?since=&limit=`（游标失效时返回 `resyncRequired`）、一次性 `POST /api/v1/vaults/{vault_id}/ws-ticket`、WebSocket 推送 `GET /api/v1/vaults/{vault_id}/events/ws?ticket=&since=`（hello/revision/ping 帧）。插件侧自动同步（事件监听、去抖、重连与全量对账）将在 M3 插件部分实现；冲突处理在 M4。
+M3（自动同步与实时事件）已完成：Hub 提供事件日志 `GET /api/v1/vaults/{vault_id}/events?since=&limit=`（游标失效时返回 `resyncRequired`）、一次性 `POST /api/v1/vaults/{vault_id}/ws-ticket`、WebSocket 推送 `GET /api/v1/vaults/{vault_id}/events/ws?ticket=&since=`（hello/revision/ping 帧）。插件在解锁后自动建立事件通道与同步调度器：本机/远端事件去抖、断线指数退避重连、重连补齐与周期对账；冲突处理在 M4。
 
 ## 结构
 
@@ -49,7 +49,7 @@ docker compose -f deploy/docker-compose.yml up -d --build
 
 说明：`OBSREMOTE_DOMAIN=localhost` 仅用于本机调试（Caddy 本地证书）。
 
-## 插件接入与同步流程（M1 + M2）
+## 插件接入与同步流程（M1 + M2 + M3）
 
 1. 用 `admin vault create` 创建 vault，记下输出的 `vault_id` 与 `pairing_code`。
 2. Obsidian 设置 → Obsremote：填 Hub 地址与配对码，点「连接并解锁」，输入 vault 口令（≥10 字符）。
@@ -65,6 +65,13 @@ docker compose -f deploy/docker-compose.yml up -d --build
 - 排除规则：默认排除 `.obsidian/workspace*.json`、`.obsidian/cache`、`.trash/`、`.git/`、`node_modules/`；设置页可追加 glob（`*`、`**`、`?`、`dir/`）。
 - 同一文件两端都改了或路径被占用时，本轮跳过该文件并在提示/报告里列出冲突原因（不覆盖本地内容）；合并与冲突副本在 M4 实现。
 - 注意：M2 只支持单 blob 内容（分块上传尚未实现；遇到多块修订会跳过并提示）。
+
+### 自动同步与实时事件（M3）
+
+- 解锁且设置页「自动同步」开启（默认开启）时，插件建立 WebSocket 事件通道（一次性 ticket 握手、30 秒 ping、75 秒看门狗）：本机改动 800ms 去抖后触发上传，远端 revision 事件 500ms 去抖后触发一轮状态对账；另有每 300 秒的周期对账兜底（设置页「周期对账（秒）」，0 = 关闭）。
+- 断线自动重连（退避 1s→60s 含抖动）；重连后按 hello 帧的 `seq` / `resyncRequired` 与本地 `state.cursor` 决定是否立即全量对账，补齐离线期间两端的变化。
+- 锁定或关闭「自动同步」会断开事件通道并停止调度（仍可手动「立即同步」）；重新解锁后自动重连。
+- 限制：冲突仍只报告与跳过（M4 处理）；Hub 单实例（WS ticket 存在进程内存）；触发后做状态驱动的全量对账，不是逐条事件的增量下载。
 
 ### 本地界面调试
 

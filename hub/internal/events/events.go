@@ -21,31 +21,27 @@ type Subscription struct {
 
 	broker  *Broker
 	vaultID string
-	key     *subscriptionKey
 	closed  bool
 }
-
-type subscriptionKey struct{}
 
 const subscriberBuffer = 64
 
 // Broker 按 vault 维护订阅者集合；Publish 非阻塞，慢订阅者的通道会被关闭。
 type Broker struct {
 	mu     sync.Mutex
-	subs   map[string]map[*subscriptionKey]*Subscription
+	subs   map[string]map[*Subscription]struct{}
 	closed bool
 }
 
 // NewBroker 返回一个可用的 Broker。
 func NewBroker() *Broker {
-	return &Broker{subs: make(map[string]map[*subscriptionKey]*Subscription)}
+	return &Broker{subs: make(map[string]map[*Subscription]struct{})}
 }
 
 // Subscribe 订阅某个 vault 的事件。返回的 cancel 可多次调用。
 func (b *Broker) Subscribe(vaultID string) (*Subscription, func()) {
-	key := &subscriptionKey{}
 	ch := make(chan Event, subscriberBuffer)
-	sub := &Subscription{Ch: ch, ch: ch, broker: b, vaultID: vaultID, key: key}
+	sub := &Subscription{Ch: ch, ch: ch, broker: b, vaultID: vaultID}
 
 	b.mu.Lock()
 	if b.closed {
@@ -54,9 +50,9 @@ func (b *Broker) Subscribe(vaultID string) (*Subscription, func()) {
 		return sub, func() {}
 	}
 	if b.subs[vaultID] == nil {
-		b.subs[vaultID] = make(map[*subscriptionKey]*Subscription)
+		b.subs[vaultID] = make(map[*Subscription]struct{})
 	}
-	b.subs[vaultID][key] = sub
+	b.subs[vaultID][sub] = struct{}{}
 	b.mu.Unlock()
 
 	return sub, func() {
@@ -72,7 +68,7 @@ func (b *Broker) removeLocked(sub *Subscription) {
 	}
 	sub.closed = true
 	if m := b.subs[sub.vaultID]; m != nil {
-		delete(m, sub.key)
+		delete(m, sub)
 		if len(m) == 0 {
 			delete(b.subs, sub.vaultID)
 		}
@@ -87,7 +83,7 @@ func (b *Broker) Publish(vaultID string, ev Event) {
 	if b.closed {
 		return
 	}
-	for _, sub := range b.subs[vaultID] {
+	for sub := range b.subs[vaultID] {
 		select {
 		case sub.ch <- ev:
 		default:
@@ -106,7 +102,7 @@ func (b *Broker) Close() {
 	}
 	b.closed = true
 	for _, m := range b.subs {
-		for _, sub := range m {
+		for sub := range m {
 			b.removeLocked(sub)
 		}
 	}

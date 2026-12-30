@@ -83,6 +83,22 @@ export interface RevisionCreated {
   created: boolean;
 }
 
+export interface EventInfo {
+  seq: number;
+  kind: string;
+  fileId: string | null;
+  revId: string | null;
+  deviceId: string | null;
+  createdAt: number;
+}
+
+export interface EventsPage {
+  seq: number;
+  since: number;
+  resyncRequired: boolean;
+  events: EventInfo[];
+}
+
 export class HubApiError extends Error {
   constructor(
     public readonly status: number,
@@ -348,4 +364,59 @@ export class HubClient {
     }
     return { revId: body.revId, seq: body.seq, created: body.created };
   }
+
+  /** 拉取自 since 之后的事件页（游标失效时 resyncRequired=true）。 */
+  async listEvents(vaultId: string, since: number, limit = 100): Promise<EventsPage> {
+    const query = new URLSearchParams({ since: String(since), limit: String(limit) });
+    const parsed = await this.request('GET', `${this.vaultPath(vaultId)}/events?${query.toString()}`);
+    const body = parsed as { seq?: unknown; since?: unknown; resyncRequired?: unknown; events?: unknown } | null;
+    if (
+      !body ||
+      typeof body.seq !== 'number' ||
+      typeof body.since !== 'number' ||
+      typeof body.resyncRequired !== 'boolean' ||
+      !Array.isArray(body.events)
+    ) {
+      throw new HubApiError(200, 'bad_response', 'Hub 返回的事件列表不完整');
+    }
+    return {
+      seq: body.seq,
+      since: body.since,
+      resyncRequired: body.resyncRequired,
+      events: body.events.map(parseEvent),
+    };
+  }
+
+  /** 申请一次性 WebSocket ticket（60 秒内有效，绑定当前设备与 vault）。 */
+  async createWsTicket(vaultId: string): Promise<{ ticket: string; expiresAt: number }> {
+    const parsed = await this.request('POST', `${this.vaultPath(vaultId)}/ws-ticket`);
+    const body = parsed as { ticket?: unknown; expiresAt?: unknown } | null;
+    if (!body || typeof body.ticket !== 'string' || typeof body.expiresAt !== 'number') {
+      throw new HubApiError(200, 'bad_response', 'Hub 返回的 WebSocket ticket 不完整');
+    }
+    return { ticket: body.ticket, expiresAt: body.expiresAt };
+  }
+}
+
+function parseEvent(raw: unknown): EventInfo {
+  const body = raw as Partial<EventInfo> | null;
+  if (
+    !body ||
+    typeof body.seq !== 'number' ||
+    typeof body.kind !== 'string' ||
+    (body.fileId !== null && typeof body.fileId !== 'string') ||
+    (body.revId !== null && typeof body.revId !== 'string') ||
+    (body.deviceId !== null && typeof body.deviceId !== 'string') ||
+    typeof body.createdAt !== 'number'
+  ) {
+    throw new HubApiError(200, 'bad_response', 'Hub 返回的事件条目不完整');
+  }
+  return {
+    seq: body.seq,
+    kind: body.kind,
+    fileId: body.fileId ?? null,
+    revId: body.revId ?? null,
+    deviceId: body.deviceId ?? null,
+    createdAt: body.createdAt,
+  };
 }
