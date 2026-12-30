@@ -31,7 +31,7 @@
 | 仓库 | 本地 git：`main`（里程碑）+ `develop` + `feature/*`/`fix/*`，squash merge；托管以后再说 |
 | 命名 | 仓库目录 `obsremote`，插件 id `obsremote`，显示名 Obsidian Remote Sync |
 
-**依赖版本（已通过 npm registry 核实）**：`libsodium-wrappers-sumo` 0.9.0 (ISC)、`node-diff3` 4.0.0 (MIT)、`yjs` 13.6.33 (MIT，仅作为后续演进参考，v0.1 不使用)。
+**依赖版本（已通过 npm registry 核实）**：`libsodium-wrappers-sumo` 0.9.0 (ISC)、`node-diff3` 4.0.0 (MIT)、`yjs` 13.6.33 (MIT，M8 协同使用，见 [docs/crdt-design.md](./crdt-design.md))。
 **Obsidian 最新桌面版**：1.16.2（obsidian-releases/desktop-releases.json，2026-12-30 查询）。
 
 ---
@@ -50,7 +50,7 @@
 ### 1.2 非目标（v0.1）
 - 移动端（iOS/Android）——先用可移植 API，后续做。
 - 多用户/多租户、团队共享 vault。
-- 笔记级字符级协同编辑（CRDT/Yjs）——后续演进路线，v0.1 不做。
+- 笔记级字符级协同编辑（CRDT/Yjs）——v0.1 不做，已由 M8 支持（默认关闭），见 [docs/crdt-design.md](./crdt-design.md)。
 - 公网分享、服务端全文搜索（零知识下服务端本就不可做）。
 - Obsidian 未运行时同步（插件只在 Obsidian 运行期间活动；下次启动时做对账补齐）。
 
@@ -505,7 +505,8 @@ limits:
 - **M6 部署（已完成）**：Docker Compose + Caddy、绑定目录数据卷与可配端口、`admin backup/restore`、`docs/deploy.md` 运维文档。详细设计与实施记录见 [docs/m6-design.md](./m6-design.md)。
 - **M2 补充：CDC 分块（已完成）**：Gear-CDC 固定参数切块、`revision_chunks` 表、`PUT /revisions` 的 `chunkBlobIds`、插件分块上传与逐块校验下载；详细设计与实施记录见 [docs/cdc-design.md](./cdc-design.md)。
 - **M7 管理 Web 界面（已完成）**：Hub 同一二进制内嵌 `/admin/` 页面，用管理令牌登录后完成 vault 新建/删除、配对码生成、设备吊销、GC、备份创建/下载等原 CLI 功能；恢复仍需停 Hub 走 CLI。详细设计与实施记录见 [docs/webui-design.md](./webui-design.md)。
-- **后续**：移动端、笔记 CRDT 协同。
+- **M8 笔记级 CRDT 协同（设计中）**：vault 级开关下对 `.md` 启用 Yjs 文档层（文档级 Y.Text 字符合并、`doc_updates`/`doc_snapshots`、`doc_update` 事件、物化修订快照与历史/恢复联动），Hub 仍零知识。详细设计与决策点见 [docs/crdt-design.md](./crdt-design.md)。
+- **后续**：移动端（iOS/Android）。
 
 ---
 
