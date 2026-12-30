@@ -9,6 +9,8 @@
 
 **目标**：多台**桌面**设备间秒级双向同步；端到端零知识加密（内容、文件名、路径全加密）；文件级三方合并 + 冲突副本；版本历史与回滚；同步 `.obsidian` 配置（排除设备相关文件）。
 
+> M2（单设备同步）的详细设计见 [docs/m2-design.md](./m2-design.md)。
+
 **已确认技术选型**：
 
 | 项 | 决定 |
@@ -109,7 +111,7 @@ Obsidian 插件 (obsremote)                     自建 Hub (Go + Gin)
 ### 3.3 加密算法与格式
 
 - AEAD：`crypto_aead_xchacha20poly1305_ietf_encrypt/decrypt`，**每条消息随机 24 字节 nonce**（192-bit nonce，无计数器状态）。
-- **AAD 绑定**：协议版本 ‖ vault_id ‖ file_id ‖ rev_id ‖ blob_id ‖ 角色（manifest / blob）——防止密文被换到别的文件/修订/对象上（防替换、防跨文件拼接）。
+- **AAD 绑定**（M2 修正，详见 [m2-design.md §2.1](./m2-design.md)）：`obsremote:v1:<role>:<vault_id>:<blob_id>`，`role ∈ {blob, manifest}`，`blob_id = hex(crypto_generichash(16, 明文, blobIdKey))`。不再含 file_id/rev_id：blob 内容寻址去重会在不同修订/文件间复用同一密文，AAD 若含这些字段会导致解密失败。
 - 密文帧：`version(1B) ‖ alg(1B) ‖ nonce(24B) ‖ ciphertext+tag`。
 - Manifest 明文 JSON（加密后上传）：
   ```json
@@ -490,7 +492,7 @@ limits:
 
 - **M0 骨架**：git init（main/develop，已完成）、目录结构、CI（lint/test/build）、插件空壳可在 Obsidian 加载、Hub `/healthz` + docker compose 能起。
 - **M1 密钥与接入**：Argon2id/VDK 封装、配对码→设备令牌、wrapped_key 存取、设置页与接入流程。
-- **M2 单设备同步**：上传/下载、SQLite/blob、路径索引、排除规则、手动同步命令。
+- **M2 单设备同步**：上传/下载、SQLite/blob、路径索引、排除规则、手动同步命令。详细设计见 [docs/m2-design.md](./m2-design.md)。
 - **M3 实时事件**：WS 广播/重连/游标/全量对账、状态栏。
 - **M4 冲突处理**：三方合并 + 冲突副本 + rename/delete 冲突。
 - **M5 历史与回滚**：修订列表、恢复（保留策略 GC 已提前到 M1 收尾阶段实现）。
@@ -525,3 +527,4 @@ limits:
 - Self-hosted LiveSync README（CouchDB / 对象存储 / WebRTC P2P 三种后端；分块 + 修订、E2E；CouchDB 实时；对象存储周期/保存时；自建 CouchDB 移动端需 HTTPS）
 - Remotely Save README（S3/WebDAV 等；定时+手动；E2E；移动端 ≥50MB 性能问题）
 - 版本信息：`obsidian-releases/desktop-releases.json`（latestVersion 1.16.2）；npm registry（libsodium-wrappers-sumo 0.9.0、node-diff3 4.0.0、yjs 13.6.33）
+- M2 详细设计：`docs/m2-design.md`（AAD 修正、接口字段、store/blob 设计、插件模块拆分、测试与验收清单）
