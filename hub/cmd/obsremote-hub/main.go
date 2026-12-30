@@ -26,6 +26,7 @@ var version = "0.0.1-dev"
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "admin" {
+		admin.Version = version
 		os.Exit(admin.Run(os.Args[2:], os.Stdout, os.Stderr))
 	}
 

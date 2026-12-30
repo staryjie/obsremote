@@ -18,6 +18,8 @@ M2 补充（CDC 分块）已完成：内容按 Gear-CDC 确定性切块（min 25
 
 M5（版本历史与回滚）已完成：插件按文件查看修订历史（分页、只读文本预览、当前/删除/不可用标记），恢复时解密所选旧版本作为新修订提交（`parents` = 当前全部 heads，路径取当前 head），并支持列出已删除文件恢复到最后一个非删除版本；入口为命令面板、文件右键菜单与设置页。
 
+M6（部署与运维）已完成：`deploy/docker-compose.yml` 改为绑定目录数据卷、可配端口、`/readyz` 健康检查与日志轮转，新增 `deploy/.env.example`；Hub 新增 `admin backup`（`VACUUM INTO` 快照 + blobs 打成 tar.gz，含 sha256 manifest）与 `admin restore`（白名单/校验和/完整性检查，旧目录改名为 `*.pre-restore-<时间>` 保留，需 `-yes`）；运维步骤见 [docs/deploy.md](docs/deploy.md)。
+
 ## 结构
 
 - `plugin/`：Obsidian 插件（TypeScript）
@@ -47,13 +49,10 @@ go run ./cmd/obsremote-hub admin vault create
 #       admin pairing create -vault <id> [-ttl 秒]、admin pairing list [-vault <id>]、
 #       admin device list [-vault <id>]、admin device revoke -device-id <id>、
 #       admin gc [-window-days N] [-max-revisions-per-file N] [-events-retention-days N] [-max-events-per-vault N]
+#       admin backup -out <file.tar.gz>、admin restore -from <file.tar.gz> -yes
 
-# 部署（需要 Docker，设置域名后自动 HTTPS）
-$env:OBSREMOTE_DOMAIN = "sync.example.com"
-docker compose -f deploy/docker-compose.yml up -d --build
+# 部署：见 docs/deploy.md（Docker Compose + Caddy，自动 HTTPS，备份/恢复/升级/回滚步骤）
 ```
-
-说明：`OBSREMOTE_DOMAIN=localhost` 仅用于本机调试（Caddy 本地证书）。
 
 ## 插件接入与同步流程（M1 + M2 + M3 + M4）
 

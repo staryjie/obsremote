@@ -109,7 +109,7 @@ README：部署节改写为指向 `docs/deploy.md`；状态增加 M6。
 | S4 | `docs/deploy.md`、README、`design.md` §8/§12、`m6-design.md` 实施记录 | 文档评审 |
 | S5 | `.dev/m6-acceptance.ts` 端到端（起 Hub→同步→热备份→停→清空→恢复→再起→校验） | 本机可跑 |
 
-## 7. 决策点（待确认，均带推荐）
+## 7. 决策点（已确认：全部采用推荐）
 
 | 编号 | 问题 | 推荐 | 备选 |
 |---|---|---|---|
@@ -123,4 +123,11 @@ README：部署节改写为指向 `docs/deploy.md`；状态增加 M6。
 | D8 | 备份存放与保留 | 由 `-out` 指定路径；文档建议放 `/data/backups/`（不被打包），crontab 自行删旧备份；不内建保留策略 | 内建清理（容易误删） |
 | D9 | 是否提供升级脚本 | 不做 shell 脚本，文档给可复制命令（本机无 bash/Docker 无法真实验证脚本） | `deploy/upgrade.sh`（未验证的脚本风险高） |
 
-## 8. 实施记录（待 S1–S5 完成后填写）
+## 8. 实施记录（已完成）
+
+- S1 `hub/internal/backup/backup.go`：`Create(dataDir, out)` 以 `VACUUM INTO` 生成数据库快照（覆盖 `db`/`blobs` 目录），tar 包条目顺序为 `manifest.json`、`db/obsremote.sqlite`、`blobs/<vault>/<blob_id>`；`manifest.json` 含 `formatVersion=1`、`schemaVersion`（取 `db` 目录 `schema_migrations` 文件名版本号）、`files[]`（path/size/sha256）；`Validate(dataDir, archive)` 与 `Restore(dataDir, archive)`：先完整解压到临时目录并逐项校验（白名单条目、大小、sha、`PRAGMA integrity_check`），再把旧 `db`/`blobs` 改名为 `*.pre-restore-<时间>`（冲突时加序号）后替换，失败回滚。`admin restore` 未带 `-yes` 打印提示并以 exit 2 拒绝。
+- S2 `hub/internal/admin/backup.go`：`admin backup -out <file.tar.gz>`（输出 `out/size_bytes/files/schema/blobs/db_bytes`）、`admin restore -from <file.tar.gz> [-yes]`（输出 `restored_files/schema/bytes/previous_db/previous_blobs`），`usageText` 已补两条命令。
+- S3 部署：`deploy/docker-compose.yml` 改用绑定卷 `${OBSREMOTE_DATA_PATH:-./data}:/data`、发布 `${OBSREMOTE_HTTP_PORT:-80}`/`${OBSREMOTE_HTTPS_PORT:-443}`（含 udp）、Hub healthcheck 改用 `/readyz`、加 `logging` 轮转；新增 `deploy/.env.example`（域名/数据目录/端口/时区说明）；`hub/config.example.yaml` 补齐当前全部配置项（含 `limits.max_blob_bytes`、`observability.redeem_per_minute`、`gc.blob_grace_hours`）。CI `deploy` job 的 `docker compose config` + `docker build` 未变。
+- S4 文档：`docs/deploy.md`（13 章）、README 部署节与状态、`docs/design.md` §8/§12 已更新为实况并链接 `docs/m6-design.md` 与 `docs/deploy.md`。
+- S5 验收：`.dev/m6-acceptance.ts`（Node 文件系统模拟设备 + 真实 Hub 进程）实跑通过：`ALL M6 ACCEPTANCE PASSED`（热备份产出 `tar.gz` 3 文件 3838B；无 `-yes` 被拒且数据不变；清空后恢复 `restored_files=3 previous_db=- previous_blobs=-`；二次恢复保留 `db.pre-restore-*`/`blobs.pre-restore-*`；重起 Hub 后原设备令牌可上传/下载、内容一致；同步到不动点）。`go test ./...` 全绿。
+- 备注：本机无 Docker/bash，`docker compose config` 与 `docker build` 仅由 CI（`.github/workflows/ci.yml` 的 `deploy` job）验证；备份文件建议放 `/data/backups/`（不被打包、不参与恢复）。

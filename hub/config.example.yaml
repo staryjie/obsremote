@@ -1,12 +1,24 @@
+# 默认监听地址（容器内固定 8787，由 Caddy 反代，不要直接对外发布）。
 listen: 0.0.0.0:8787
+# Hub 数据目录：<data_dir>/db/obsremote.sqlite 与 <data_dir>/blobs。
 data_dir: /data
 retention:
+  # 修订保留窗口天数；超期修订由每日 GC 清理。
   window_days: 30
+  # 每个文件最多保留的历史修订数。
   max_revisions_per_file: 50
+  # 孤儿 blob（无引用）保护小时数：创建时间晚于 now-grace 的不删。
+  blob_grace_hours: 24
 events:
+  # 同步事件保留天数。
   retention_days: 7
+  # 每个 vault 最多保留的事件条数。
   max_events_per_vault: 100000
 auth:
+  # 配对码有效期（秒）。
   pairing_ttl_seconds: 600
+  # 每个 IP 每分钟最多兑换配对码次数（0 表示使用默认 10）。
+  redeem_per_minute: 10
 limits:
+  # 单个密文 blob 最大字节数（512 MiB）。
   max_blob_bytes: 536870912

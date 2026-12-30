@@ -14,10 +14,14 @@ import (
 	"github.com/google/uuid"
 
 	"obsremote/hub/internal/auth"
+	"obsremote/hub/internal/backup"
 	"obsremote/hub/internal/blob"
 	"obsremote/hub/internal/config"
 	"obsremote/hub/internal/store"
 )
+
+// Version 由 main 注入（当前二进制版本），写入备份 manifest。
+var Version = "0.0.1-dev"
 
 const usageText = `用法:
   obsremote-hub admin vault create   [-config path] [-ttl seconds]
@@ -29,6 +33,8 @@ const usageText = `用法:
   obsremote-hub admin device revoke  [-config path] -device-id <device_id>
   obsremote-hub admin gc             [-config path] [-window-days N] [-max-revisions-per-file N]
                                      [-events-retention-days N] [-max-events-per-vault N]
+  obsremote-hub admin backup         [-config path] -out <file.tar.gz>
+  obsremote-hub admin restore        [-config path] -from <file.tar.gz> -yes
 `
 
 // Run 执行 admin 子命令并返回进程退出码。
@@ -46,10 +52,83 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return runDevice(args[1:], stdout, stderr)
 	case "gc":
 		return runGC(args[1:], stdout, stderr)
+	case "backup":
+		return runBackup(args[1:], stdout, stderr)
+	case "restore":
+		return runRestore(args[1:], stdout, stderr)
 	default:
 		fmt.Fprint(stderr, usageText)
 		return 2
 	}
+}
+
+// runBackup 备份 data_dir 的数据库与 blobs 到单个 tar.gz。
+func runBackup(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("backup", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", "", "config yaml path")
+	out := fs.String("out", "", "backup file path (tar.gz)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *out == "" {
+		fmt.Fprintln(stderr, "backup: -out is required")
+		return 2
+	}
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "load config: %v\n", err)
+		return 1
+	}
+	sum, err := backup.Create(cfg.DataDir, *out, time.Now(), Version)
+	if err != nil {
+		fmt.Fprintf(stderr, "backup: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "out=%s\nsize_bytes=%d\nfiles=%d\ndb_bytes=%d\nschema=%d\nblobs=%d\n",
+		sum.OutPath, sum.SizeBytes, sum.Files, sum.DBBytes, sum.SchemaVer, sum.BlobFiles)
+	return 0
+}
+
+// runRestore 用备份包替换 data_dir 的数据库与 blobs（必须先停 Hub）。
+func runRestore(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("restore", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", "", "config yaml path")
+	from := fs.String("from", "", "backup file path (tar.gz)")
+	yes := fs.Bool("yes", false, "confirm replacing current data")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *from == "" {
+		fmt.Fprintln(stderr, "restore: -from is required")
+		return 2
+	}
+	if !*yes {
+		fmt.Fprintln(stderr, "restore: 拒绝执行：需要加 -yes 明确确认（会替换 data_dir 下的 db 与 blobs；旧目录改名为 *.pre-restore-<时间> 保留）")
+		return 2
+	}
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "load config: %v\n", err)
+		return 1
+	}
+	sum, err := backup.Restore(cfg.DataDir, *from, time.Now())
+	if err != nil {
+		fmt.Fprintf(stderr, "restore: %v\n", err)
+		return 1
+	}
+	previousDB := sum.PreviousDB
+	if previousDB == "" {
+		previousDB = "-"
+	}
+	previousBlobs := sum.PreviousBlobs
+	if previousBlobs == "" {
+		previousBlobs = "-"
+	}
+	fmt.Fprintf(stdout, "restored_files=%d\nschema=%d\nbytes=%d\nprevious_db=%s\nprevious_blobs=%s\n",
+		sum.RestoredFiles, sum.SchemaVersion, sum.TotalBytes, previousDB, previousBlobs)
+	return 0
 }
 
 // runGC 按保留策略清理过期修订、孤立 blob 元数据与过期事件。

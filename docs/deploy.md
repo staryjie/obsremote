@@ -1,0 +1,217 @@
+# 部署与运维指南（Docker Compose + Caddy）
+
+本文档覆盖自托管部署的完整流程：准备、配置、启动、创建 vault、备份、恢复、升级、回滚、日志与排错。  
+命令默认在仓库的 `deploy/` 目录执行（`docker compose` 会读取同目录的 `docker-compose.yml` 与 `.env`）。
+
+## 1. 准备
+
+- Linux 服务器（x86_64 或 arm64），已安装 Docker Engine 与 Docker Compose v2（`docker compose version` 可用）。
+- 一个域名（或其子域名），DNS 的 A（和/或 AAAA）记录指向服务器公网 IP。
+- 防火墙/安全组放行入站 **TCP 80、TCP 443**；如需要 HTTP/3，再放行 **UDP 443**。
+- 服务器上有 git（或把仓库内容拷过去）。
+
+## 2. 配置
+
+```bash
+git clone <仓库地址> obsremote
+cd obsremote/deploy
+cp .env.example .env
+# 编辑 .env
+```
+
+`.env` 变量：
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `OBSREMOTE_DOMAIN` | `localhost` | 对外域名；`localhost` 时 Caddy 用自签证书，仅本地调试，插件通常不信任自签证书 |
+| `OBSREMOTE_DATA_PATH` | `./data` | 宿主机数据目录（相对 `deploy/` 或绝对路径），挂载到容器 `/data` |
+| `OBSREMOTE_HTTP_PORT` | `80` | 宿主机发布的 HTTP 端口 |
+| `OBSREMOTE_HTTPS_PORT` | `443` | 宿主机发布的 HTTPS 端口（同时发布 UDP） |
+
+创建数据目录并授权（容器内以 uid 10001 运行；Linux 上必须做，否则 hub 无法写库与 blob）：
+
+```bash
+mkdir -p ./data
+sudo chown -R 10001:10001 ./data
+```
+
+> Docker Desktop（macOS/Windows）上的绑定挂载不需要 chown。
+
+## 3. 启动
+
+```bash
+docker compose up -d --build
+docker compose ps
+curl -fsS https://$OBSREMOTE_DOMAIN/healthz   # 期望 200，返回 {"status":"ok",...}
+curl -fsS https://$OBSREMOTE_DOMAIN/readyz    # 期望 200，数据库可连通
+```
+
+- `hub` 不发布宿主端口，只通过 `expose: 8787` 供 `caddy` 反向代理。
+- `caddy` 自动为域名申请证书。`localhost` 时是自签证书，`curl` 需加 `-k`。
+- 查看日志：`docker compose logs -f hub caddy`。
+- 停止/重启：`docker compose stop` / `docker compose start` / `docker compose down`（`down` 不删数据目录）。
+
+首次启动时 hub 会自动创建 `data/db/obsremote.sqlite` 并执行数据库迁移。
+
+## 4. 创建 vault 与配对
+
+admin 命令在 hub 容器内执行（命令名是 `obsremote-hub`，`admin` 是子命令）：
+
+```bash
+docker compose exec hub obsremote-hub admin vault create
+# 输出：
+# vault_id=<uuid>
+# pairing_code=XXXXX-XXXXX
+# pairing_expires_at=<RFC3339>
+```
+
+其他常用管理命令：
+
+```bash
+# 为已有 vault 再签一个一次性配对码（默认有效期来自配置，600 秒）
+docker compose exec hub obsremote-hub admin pairing create -vault <vault_id> [-ttl 秒]
+
+docker compose exec hub obsremote-hub admin vault list
+docker compose exec hub obsremote-hub admin pairing list [-vault <vault_id>]
+docker compose exec hub obsremote-hub admin device list  [-vault <vault_id>]
+docker compose exec hub obsremote-hub admin device revoke -device-id <device_id>
+docker compose exec hub obsremote-hub admin vault delete -vault <vault_id> -yes   # 只删数据库记录，blob 文件需另行清理
+docker compose exec hub obsremote-hub admin gc [-window-days N] [-max-revisions-per-file N] \
+    [-events-retention-days N] [-max-events-per-vault N]
+```
+
+- 配对码一次性使用；过期或已用后重新签发即可。
+- 除 `backup`/`restore` 外，admin 命令可直接操作在线数据库；`backup` 也可在线执行（见下），`restore` 必须先停 hub。
+
+## 5. 插件接入
+
+见 [README「插件接入与同步流程」](../README.md#插件接入与同步流程m1--m2--m3--m4)：
+
+1. 拿到 `vault_id`（确认已存在）与 `pairing_code`；
+2. Obsidian 设置 → Obsremote：填 Hub 地址（`https://你的域名`，不要带端口或路径）与配对码，点「连接并解锁」；
+3. 首台设备输入两次 vault 口令（≥10 字符）并创建 vault 数据密钥；其他设备输入同一口令解锁；
+4. 升级顺序：**先升级 Hub，再升级插件**（例如 CDC 分块要求 Hub 先支持 `chunkBlobIds`，旧 Hub 会丢弃未知字段并导致块被 GC）。
+
+## 6. 备份
+
+把数据库与 blobs 打成一个 `tar.gz`（恢复时只认这个格式）：
+
+```bash
+docker compose exec hub obsremote-hub admin backup -out /data/backups/obsremote-$(date -u +%Y%m%d-%H%M%S).tar.gz
+```
+
+- `/data/backups/...` 对应宿主机 `$OBSREMOTE_DATA_PATH/backups/...`。
+- stdout 输出：`out=`、`size_bytes=`、`files=`、`db_bytes=`、`schema=`、`blobs=`。
+- 内容：`db/obsremote.sqlite`（`VACUUM INTO` 一致性快照，无 `-wal/-shm`）、`blobs/`（密文块原样）、`manifest.json`（格式版本、创建时间、应用版本、schema 版本、每个文件的 sha256/size）。
+- 不包含：`.env`、配置文件、任何口令或设备令牌明文（口令从不落库；设备令牌只存哈希；`wrapped_key` 是密文）。备份仍含 vault 元数据与设备哈希，请按敏感数据保管、设 600 权限并异地存放。
+- **一致性**：在线备份得到的是某一时刻的一致 SQLite 快照；GC 删除 blob 与复制并发时存在极小窗口（备份可能缺一个刚被删的文件）。要求严格一致时先停服：
+
+```bash
+docker compose stop hub
+docker compose run --rm --no-deps hub obsremote-hub admin backup -out /data/backups/obsremote-$(date -u +%Y%m%d-%H%M%S).tar.gz
+docker compose start hub
+```
+
+- 自动备份示例（宿主机 crontab，每天 03:00 备份、04:00 删除 14 天前的本地备份；路径与 `%` 转义按实际调整）：
+
+```cron
+0 3 * * * cd /opt/obsremote/deploy && docker compose exec -T hub obsremote-hub admin backup -out /data/backups/obsremote-$(date -u +\%Y\%m\%d-\%H\%M\%S).tar.gz >> /var/log/obsremote-backup.log 2>&1
+0 4 * * * find /opt/obsremote/deploy/data/backups -name 'obsremote-*.tar.gz' -mtime +14 -delete
+```
+
+- 备份文件建议定期拷到另一台机器或对象存储（异地）。
+
+## 7. 恢复
+
+**先停 hub**，再执行恢复，最后启动：
+
+```bash
+docker compose stop hub
+docker compose run --rm --no-deps hub obsremote-hub admin restore -from /data/backups/obsremote-20261230-160000.tar.gz -yes
+docker compose start hub
+docker compose ps
+curl -fsS https://$OBSREMOTE_DOMAIN/readyz
+```
+
+- `-yes` 必填（缺省直接拒绝并返回退出码 2）；`-from` 路径在容器内解析，备份需放在数据目录内（如 `/data/backups/`）或额外挂载。
+- 恢复前会完整校验：tar 路径白名单（拒绝 `../`、绝对路径、非普通文件）、`manifest.json` 格式与 sha256/size、SQLite `PRAGMA integrity_check`、`schema_migrations` 存在且与 manifest 记录一致；全部通过前不改动现有数据。
+- 校验通过后，旧目录改名为 `db.pre-restore-<UTC时间>`、`blobs.pre-restore-<UTC时间>`（同名自动加 `-1`）保留，再替换；任一步失败会尽量把旧目录改回。
+- 恢复后检查：`docker compose exec hub obsremote-hub admin vault list`、`device list`，并让客户端解锁同步一次。
+- 需要额外磁盘空间：备份文件大小 + 旧数据一份（旧目录不会被自动删除；确认无误后手动清理 `data/db.pre-restore-*`、`data/blobs.pre-restore-*`）。
+
+## 8. 升级
+
+```bash
+cd obsremote && git fetch --tags && git checkout <版本 tag>
+cd deploy
+docker compose exec -T hub obsremote-hub admin backup -out /data/backups/pre-upgrade-$(date -u +%Y%m%d-%H%M%S).tar.gz
+docker compose up -d --build
+docker compose ps
+curl -fsS https://$OBSREMOTE_DOMAIN/readyz
+```
+
+- 升级前先备份；数据库迁移在 hub 启动时自动执行。
+- 顺序：先更新 Hub 并确认 `/readyz` 正常，再更新插件。
+- 验证通过后再删除旧备份；失败按下一节回滚。
+
+## 9. 回滚
+
+**完整回滚（推荐，避免新版迁移后的库被旧二进制打开）**：
+
+```bash
+cd /opt/obsremote/deploy
+docker compose stop hub
+docker compose run --rm --no-deps hub obsremote-hub admin restore -from /data/backups/pre-upgrade-XXXX.tar.gz -yes
+cd .. && git checkout <旧版本 tag> && cd deploy
+docker compose up -d --build
+curl -fsS https://$OBSREMOTE_DOMAIN/readyz
+```
+
+**仅回退代码**（仅在确认本次升级未改变数据库结构或迁移向后兼容时）：`git checkout <旧版本 tag>` 后 `docker compose up -d --build`。
+
+## 10. 日志、健康检查与日常
+
+- `/healthz`：进程存活；`/readyz`：数据库可连通（compose healthcheck 每 30 秒检查 `/readyz`，连续 3 次失败后 `caddy` 认为 hub 不健康）。
+- `docker compose logs -f hub`、`docker compose logs -f caddy`；日志用 `json-file` 轮转（`max-size 10m`、`max-file 3`）。
+- 每日自动 GC 在 hub 进程内运行（过期修订、孤儿 blob、过期事件）；也可以手动执行 `docker compose exec hub obsremote-hub admin gc`。
+- 定期做恢复演练：把备份恢复到一个临时数据目录/临时容器验证可读，再依赖它作为灾备依据。
+
+## 11. 从旧版命名卷（hub-data）迁移
+
+早期部署把数据放在命名卷 `hub-data:/data`。升级到绑定目录：
+
+```bash
+cd deploy
+docker compose down
+mkdir -p ./data
+docker volume ls | grep hub-data     # 确认卷名，通常为 deploy_hub-data
+docker run --rm --entrypoint sh -v deploy_hub-data:/from:ro alpine -c 'cd /from && tar cf - .' | tar xf - -C ./data
+sudo chown -R 10001:10001 ./data
+# 在 .env 里确认 OBSREMOTE_DATA_PATH=./data，然后：
+docker compose up -d --build
+docker compose exec hub obsremote-hub admin vault list   # 确认数据可见
+# 验证无误后删除旧卷（可选）：docker volume rm deploy_hub-data
+```
+
+## 12. 排错
+
+| 现象 | 检查与处理 |
+|---|---|
+| 80/443 被占用 | 先停掉占用服务。修改 `OBSREMOTE_HTTP_PORT/HTTPS_PORT` 只改变宿主端口映射，但 Caddy 申请 Let's Encrypt 证书仍需要公网 80/443，所以端口被占时优先腾出 80/443；或改用 DNS 验证（默认 Caddyfile 未配置） |
+| 证书申请失败 | 检查 DNS A/AAAA 是否生效（`dig +short 域名`）、安全组/防火墙是否放行 80/443、域名拼写；`docker compose logs caddy` |
+| hub 写入 `/data` 报 permission denied | Linux 上执行 `sudo chown -R 10001:10001 <数据目录>` |
+| hub healthcheck 一直不健康 | `docker compose logs hub`；检查数据目录权限、磁盘空间、`/readyz` 返回值 |
+| 插件连不上 Hub | 用 `curl -fsS https://域名/healthz` 确认；插件 Hub 地址填 `https://域名`（不带端口/路径）；再看 `docker compose logs caddy hub` |
+| 备份文件找不到 / 恢复报文件不存在 | 容器内路径：备份放 `$OBSREMOTE_DATA_PATH/backups/` 即容器 `/data/backups/`；或 `docker compose run --rm --no-deps -v <宿主机目录>:/backup hub ... -from /backup/xxx.tar.gz` |
+| admin 命令不存在 | 在 `deploy/` 目录执行，且 `docker compose exec hub obsremote-hub admin ...`（命令名 `obsremote-hub`） |
+| 恢复后客户端提示重同步 | 正常：设备列表与事件序列来自备份时刻，客户端重连后按事件补齐/对账即可 |
+
+## 13. 安全基线
+
+- 只对外发布 80/443（及 443/udp），不发布 8787；`hub` 只在 compose 内网用 `expose`。
+- 使用真实域名 + 受信任证书；`localhost` 自签只作本地调试。
+- 数据目录只给 uid 10001 写权限（`chown -R 10001:10001`，必要时 `chmod -R go-rwx`）。
+- 备份文件 `chmod 600`，异地保存；备份没有口令或令牌明文，但含 vault 元数据，按敏感数据管理。
+- 管理命令只在服务器上执行，不要对外暴露任何 admin API。
+- vault 口令 ≥10 字符，请离线保管；零知识设计下口令丢失无法恢复内容。
+- 定期升级基础镜像与镜像内系统包，升级前先备份。

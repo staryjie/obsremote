@@ -460,9 +460,10 @@ limits:
 ## 8. 部署（Docker Compose）
 
 - 服务：`hub`（单二进制 + SQLite 卷）+ `caddy`（反代 + 自动 HTTPS，`/api/*` → hub，WebSocket 透传）。
-- 卷：`/data/db`（SQLite）、`/data/blobs`（密文块）。
-- 备份：SQLite 在线备份（`sqlite3 .backup` 或 `VACUUM INTO`）+ rsync/快照 blobs 目录；文档写清恢复步骤。
-- 配置通过 compose env + YAML。
+- 数据目录：`${OBSREMOTE_DATA_PATH:-./data}` 绑定挂载到 `/data`，内含 `db/obsremote.sqlite`（SQLite）与 `blobs/`（密文块）；容器以 uid 10001 运行，Linux 宿主机需 `chown -R 10001:10001 ./data`。
+- 端口与健康检查：`caddy` 发布 `${OBSREMOTE_HTTP_PORT:-80}`、`${OBSREMOTE_HTTPS_PORT:-443}`（含 UDP）；`hub` 只 `expose: 8787` 不对外；compose healthcheck 用 `/readyz`。
+- 备份/恢复：Hub 内建 `admin backup -out <file.tar.gz>`（`VACUUM INTO` 一致性快照 + blobs + `manifest.json` sha256）与 `admin restore -from <file> -yes`（必须先停 hub；校验后旧目录改名 `*.pre-restore-<时间>` 保留）。细节与命令见 [docs/deploy.md](./deploy.md) 与 [docs/m6-design.md](./m6-design.md)。
+- 配置通过 compose env（`deploy/.env`，示例 `deploy/.env.example`）+ YAML（`hub/config.example.yaml`）。
 
 ---
 
@@ -501,7 +502,7 @@ limits:
 - **M3 实时事件与自动同步（已完成）**：Hub 提供 `/events`、一次性 `ws-ticket` 与 `/events/ws` 推送；插件侧自动同步（事件监听、去抖、指数退避重连、游标补齐、周期对账、状态栏与设置项）已实现并通过端到端验收。详细设计与实施记录见 [docs/m3-design.md](./m3-design.md)。
 - **M4 冲突处理**：三方合并 + 冲突副本 + rename/delete 冲突。已完成，详细设计见 [docs/m4-design.md](./m4-design.md)。
 - **M5 历史与回滚（已完成）**：修订列表、只读预览与恢复（以当前全部 heads 为 parents 提交新修订）、已删除文件入口；历史弹窗、命令/右键菜单与设置页入口已实现。详细设计与实施记录见 [docs/m5-design.md](./m5-design.md)。
-- **M6 部署**：Docker Compose + Caddy + 文档 + 备份指南。详细设计与决策点见 [docs/m6-design.md](./m6-design.md)。
+- **M6 部署（已完成）**：Docker Compose + Caddy、绑定目录数据卷与可配端口、`admin backup/restore`、`docs/deploy.md` 运维文档。详细设计与实施记录见 [docs/m6-design.md](./m6-design.md)。
 - **M2 补充：CDC 分块（已完成）**：Gear-CDC 固定参数切块、`revision_chunks` 表、`PUT /revisions` 的 `chunkBlobIds`、插件分块上传与逐块校验下载；详细设计与实施记录见 [docs/cdc-design.md](./cdc-design.md)。
 - **后续**：移动端、笔记 CRDT 协同。
 

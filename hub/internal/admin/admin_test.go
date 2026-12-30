@@ -359,3 +359,101 @@ func TestRunDeviceList(t *testing.T) {
 		t.Fatalf("revoked device list stdout = %q", text)
 	}
 }
+
+func TestRunBackupAndRestore(t *testing.T) {
+	cfgPath, dataDir := writeConfig(t)
+	st := openAdminStore(t, dataDir)
+	now := time.Now().UnixMilli()
+	if err := st.CreateVault("vault-b", now); err != nil {
+		t.Fatalf("create vault: %v", err)
+	}
+	_ = st.Close()
+	bl, err := blob.Open(filepath.Join(dataDir, "blobs"))
+	if err != nil {
+		t.Fatalf("open blob: %v", err)
+	}
+	if _, err := bl.Put("vault-b", "abcabcabcabcabcabcabcabcabcabcab", []byte("blob-data")); err != nil {
+		t.Fatalf("put blob: %v", err)
+	}
+
+	backupPath := filepath.Join(filepath.Dir(cfgPath), "backups", "snap.tar.gz")
+	var out, errBuf bytes.Buffer
+	if code := Run([]string{"backup", "-config", cfgPath, "-out", backupPath}, &out, &errBuf); code != 0 {
+		t.Fatalf("backup exit = %d stderr = %s", code, errBuf.String())
+	}
+	kv := parseKV(t, out.String())
+	if kv["out"] != backupPath {
+		t.Fatalf("out = %q", kv["out"])
+	}
+	if kv["files"] != "2" || kv["blobs"] != "1" || kv["schema"] != "2" {
+		t.Fatalf("unexpected backup summary: %v", kv)
+	}
+	if _, err := os.Stat(backupPath); err != nil {
+		t.Fatalf("backup file missing: %v", err)
+	}
+
+	// 缺 -out 为参数错误
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"backup", "-config", cfgPath}, &out, &errBuf); code != 2 {
+		t.Fatalf("backup without -out exit = %d", code)
+	}
+
+	// 恢复后数据仍可读
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"restore", "-config", cfgPath, "-from", backupPath, "-yes"}, &out, &errBuf); code != 0 {
+		t.Fatalf("restore exit = %d stderr = %s", code, errBuf.String())
+	}
+	kv = parseKV(t, out.String())
+	if kv["restored_files"] != "2" || kv["schema"] != "2" || kv["previous_db"] == "-" || !strings.Contains(kv["previous_db"], "db.pre-restore-") {
+		t.Fatalf("unexpected restore summary: %v", kv)
+	}
+	if !strings.Contains(kv["previous_blobs"], "blobs.pre-restore-") {
+		t.Fatalf("unexpected restore summary: %v", kv)
+	}
+
+	st = openAdminStore(t, dataDir)
+	defer func() { _ = st.Close() }()
+	if _, err := st.GetVault("vault-b"); err != nil {
+		t.Fatalf("vault missing after restore: %v", err)
+	}
+	data, err := bl.Get("vault-b", "abcabcabcabcabcabcabcabcabcabcab")
+	if err != nil || string(data) != "blob-data" {
+		t.Fatalf("blob after restore: %q err=%v", data, err)
+	}
+}
+
+func TestRunRestoreRequiresYes(t *testing.T) {
+	cfgPath, dataDir := writeConfig(t)
+	st := openAdminStore(t, dataDir)
+	if err := st.CreateVault("vault-k", time.Now().UnixMilli()); err != nil {
+		t.Fatalf("create vault: %v", err)
+	}
+	_ = st.Close()
+	backupPath := filepath.Join(filepath.Dir(cfgPath), "snap.tar.gz")
+	if code := Run([]string{"backup", "-config", cfgPath, "-out", backupPath}, &bytes.Buffer{}, &bytes.Buffer{}); code != 0 {
+		t.Fatalf("backup exit = %d", code)
+	}
+	var out, errBuf bytes.Buffer
+	if code := Run([]string{"restore", "-config", cfgPath, "-from", backupPath}, &out, &errBuf); code != 2 {
+		t.Fatalf("restore without -yes exit = %d stderr = %s", code, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "-yes") {
+		t.Fatalf("stderr = %q", errBuf.String())
+	}
+	entries, err := os.ReadDir(dataDir)
+	if err != nil {
+		t.Fatalf("read data dir: %v", err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), "pre-restore") {
+			t.Fatalf("restore without -yes must not touch data dir, found %s", e.Name())
+		}
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"restore", "-config", cfgPath, "-yes"}, &out, &errBuf); code != 2 {
+		t.Fatalf("restore without -from exit = %d", code)
+	}
+}
