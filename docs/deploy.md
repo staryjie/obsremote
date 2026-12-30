@@ -120,6 +120,22 @@ docker compose exec hub obsremote-hub admin gc [-window-days N] [-max-revisions-
 
 > 根证书与私钥一起生成在 `caddy-data` 卷里；Wi-Fi 与有线网卡可能不是同一个 IP，换 IP 后要同步改 `.env` 并重建 Caddy。
 
+## 4.3 局域网 HTTP 测试（不用 Caddy）
+
+只是内网测试时，可以完全不跑 Caddy，让 hub 直接监听宿主机端口（明文 HTTP）：
+
+```bash
+# 先停掉带 Caddy 的那一套（数据目录保留）
+docker compose down
+# 启动仅 hub 的测试栈
+docker compose -f docker-compose.lan.yml up -d --build
+curl -fsS http://192.168.0.114:8787/healthz   # 期望 200
+```
+
+- 插件 Hub 地址填 `http://<NAS_IP>:<端口>`；端口默认 8787，可在 `.env` 里用 `OBSREMOTE_LAN_PORT` 修改（宿主机防火墙需放行该端口）。
+- 与正式配置共用 `OBSREMOTE_DATA_PATH` 指向的数据目录，数据不丢；切回 Caddy：`docker compose -f docker-compose.lan.yml down` 再 `docker compose up -d`。
+- ⚠️ HTTP 不加密：设备令牌、配对码在局域网内明文传输，仅用于可信内网测试，用完即关；不要把该端口映射到公网。需要 HTTPS 请用 4.2（局域网 IP + 根证书）或正式域名部署。
+
 ## 5. 插件接入
 
 见 [README「插件接入与同步流程」](../README.md#插件接入与同步流程m1--m2--m3--m4)：
