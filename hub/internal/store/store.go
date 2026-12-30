@@ -350,6 +350,7 @@ type DeleteCounts struct {
 	Files           int64
 	Revisions       int64
 	RevisionParents int64
+	RevisionChunks  int64
 	Blobs           int64
 	Events          int64
 }
@@ -383,6 +384,7 @@ func (s *Store) DeleteVault(vaultID string) (DeleteCounts, error) {
 		q    string
 	}{
 		{&c.RevisionParents, `DELETE FROM revision_parents WHERE rev_id IN (SELECT rev_id FROM revisions WHERE vault_id = ?)`},
+		{&c.RevisionChunks, `DELETE FROM revision_chunks WHERE rev_id IN (SELECT rev_id FROM revisions WHERE vault_id = ?)`},
 		{&c.Events, `DELETE FROM events WHERE vault_id = ?`},
 		{&c.Blobs, `DELETE FROM blobs WHERE vault_id = ?`},
 		{&c.Revisions, `DELETE FROM revisions WHERE vault_id = ?`},
@@ -429,6 +431,7 @@ type EventsPolicy struct {
 type GCCounts struct {
 	Revisions       int64
 	RevisionParents int64
+	RevisionChunks  int64
 	Blobs           int64
 	Events          int64
 }

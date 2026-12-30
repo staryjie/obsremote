@@ -19,7 +19,7 @@
 | 插件 | TypeScript + esbuild 打包成 `main.js`；`minAppVersion` 1.8.7；桌面 Electron 优先 |
 | 服务端 | Go + Gin + SQLite（WAL）+ 本地目录存密文 blob；部署 Docker Compose + Caddy 自动 HTTPS |
 | 加密 | `libsodium-wrappers-sumo` 0.9.0（ISC）：Argon2id 派生 KEK，XChaCha20-Poly1305 AEAD |
-| 分块 | 协议从 v0.1 就预留 chunk 列表字段；首版整文件 = 1 个块、不做分块 |
+| 分块 | 协议从 v0.1 就预留 chunk 列表字段；首版整文件 = 1 个块；CDC 分块已在 M2 之后补上（见 [cdc-design.md](./cdc-design.md)） |
 | 合并 | 文件级三方合并 + 冲突副本；冲突副本命名 `<原名>.conflict-YYYYMMDD-HHmmss-<设备短名>.md` |
 | 触发 | 输入停歇 debounce 800ms + 保存事件立即上传 |
 | 客户端状态 | 插件目录下 JSON 快照（`state/<vault_id>.json`），不进同步 |
@@ -127,7 +127,7 @@ Obsidian 插件 (obsremote)                     自建 Hub (Go + Gin)
     "mtime": 1735550000000
   }
   ```
-- `chunks` 字段从 v0.1 存在，未来升级 CDC 分块只换实现，**不改协议结构**。
+- `chunks` 字段从 v0.1 存在；CDC 分块已落地（≥2 块时修订带 `chunkBlobIds`，manifest v1 结构不变）。
 - 明文路径**只在客户端**出现；服务端永远看不到。
 
 ### 3.4 服务端存储的元信息（不加密，属于协议元数据）
@@ -498,7 +498,8 @@ limits:
 - **M4 冲突处理**：三方合并 + 冲突副本 + rename/delete 冲突。已完成，详细设计见 [docs/m4-design.md](./m4-design.md)。
 - **M5 历史与回滚**：修订列表、恢复（保留策略 GC 已提前到 M1 收尾阶段实现）。
 - **M6 部署**：Docker Compose + Caddy + 文档 + 备份指南。
-- **后续：CDC 分块（详细设计见 [docs/cdc-design.md](./cdc-design.md)，待确认决策点后实施）**、移动端、笔记 CRDT 协同。
+- **M2 补充：CDC 分块（已完成）**：Gear-CDC 固定参数切块、`revision_chunks` 表、`PUT /revisions` 的 `chunkBlobIds`、插件分块上传与逐块校验下载；详细设计与实施记录见 [docs/cdc-design.md](./cdc-design.md)。
+- **后续**：移动端、笔记 CRDT 协同。
 
 ---
 
@@ -529,3 +530,4 @@ limits:
 - Remotely Save README（S3/WebDAV 等；定时+手动；E2E；移动端 ≥50MB 性能问题）
 - 版本信息：`obsidian-releases/desktop-releases.json`（latestVersion 1.16.2）；npm registry（libsodium-wrappers-sumo 0.9.0、node-diff3 4.0.0、yjs 13.6.33）
 - M2 详细设计：`docs/m2-design.md`（AAD 修正、接口字段、store/blob 设计、插件模块拆分、测试与验收清单）
+- CDC 分块详细设计：`docs/cdc-design.md`

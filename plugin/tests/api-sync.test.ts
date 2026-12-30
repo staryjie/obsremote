@@ -108,6 +108,27 @@ describe('HubClient sync endpoints (text)', () => {
     await expect(api.listFiles(V)).rejects.toMatchObject({ status: 200, code: 'bad_response' });
     await expect(api.putRevision(V, { revId: REV, fileId: FILE, parents: [], blobId: null, manifestBlobId: MNF, ciphertextBytes: 0 })).rejects.toMatchObject({ status: 200, code: 'bad_response' });
   });
+
+  it('putRevision forwards chunkBlobIds for CDC revisions', async () => {
+    let bodyText = '';
+    const transport: Transport = async (req) => {
+      bodyText = req.body ?? '';
+      return okText({ revId: REV, seq: 8, created: true }, 201);
+    };
+    const api = new HubClient('https://hub.example', transport, 'tok-1');
+    await api.putRevision(V, {
+      revId: REV,
+      fileId: FILE,
+      parents: [],
+      blobId: BLOB,
+      manifestBlobId: MNF,
+      ciphertextBytes: 12,
+      chunkBlobIds: ['c'.repeat(32), 'd'.repeat(32)],
+    });
+    expect(JSON.parse(bodyText)).toMatchObject({
+      chunkBlobIds: ['c'.repeat(32), 'd'.repeat(32)],
+    });
+  });
 });
 
 describe('HubClient binary blob transport', () => {

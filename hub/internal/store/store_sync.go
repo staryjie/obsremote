@@ -18,6 +18,8 @@ var (
 	ErrFileConflict = errors.New("file belongs to another vault")
 	// ErrRevConflict 表示 rev_id 已被别的 vault / 文件占用。
 	ErrRevConflict = errors.New("revision id already used")
+	// ErrChunkRefsInvalid 表示分块引用不合法（带了 chunkBlobIds 却没有内容 id）。
+	ErrChunkRefsInvalid = errors.New("invalid chunk blob references")
 )
 
 // Revision 是一条修订记录（含父修订列表）。
@@ -42,6 +44,9 @@ type RevisionInput struct {
 	BlobID          *string
 	ManifestBlobID  string
 	CiphertextBytes int64
+	// ChunkBlobIDs 非空表示分块修订：内容由这些 chunk blob 组成，BlobID 只是内容身份，
+	// 不要求在 blobs 表里存在。为空时沿用旧语义（BlobID 必须存在并计一次引用）。
+	ChunkBlobIDs []string
 }
 
 // FileHeads 是某个文件当前的全部 head 修订（正常 1 个，分支/并发时多个）。
@@ -178,7 +183,26 @@ func (s *Store) CreateRevision(vaultID string, in RevisionInput, deviceID string
 	if err := checkBlob(in.ManifestBlobID); err != nil {
 		return nil, false, err
 	}
-	if in.BlobID != nil {
+	chunkRefs := make([]string, 0, len(in.ChunkBlobIDs))
+	seenChunk := make(map[string]bool, len(in.ChunkBlobIDs))
+	for _, id := range in.ChunkBlobIDs {
+		if seenChunk[id] {
+			continue
+		}
+		seenChunk[id] = true
+		chunkRefs = append(chunkRefs, id)
+	}
+	if len(chunkRefs) > 0 {
+		// 分块修订：内容身份 id 必须带上（可为虚拟 id，不要求在 blobs 表）；每个 chunk 必须存在。
+		if in.BlobID == nil {
+			return nil, false, ErrChunkRefsInvalid
+		}
+		for _, id := range chunkRefs {
+			if err := checkBlob(id); err != nil {
+				return nil, false, err
+			}
+		}
+	} else if in.BlobID != nil {
 		if err := checkBlob(*in.BlobID); err != nil {
 			return nil, false, err
 		}
@@ -241,13 +265,28 @@ func (s *Store) CreateRevision(vaultID string, in RevisionInput, deviceID string
 		parents = append(parents, p)
 	}
 
-	if in.BlobID != nil {
-		if _, err := tx.Exec(`UPDATE blobs SET refcount = refcount + 1 WHERE blob_id = ?`, *in.BlobID); err != nil {
-			return nil, false, fmt.Errorf("increment content blob refcount: %w", err)
+	if len(chunkRefs) > 0 {
+		for _, id := range chunkRefs {
+			if _, err := tx.Exec(`INSERT INTO revision_chunks(rev_id, blob_id) VALUES (?, ?)`, in.RevID, id); err != nil {
+				return nil, false, fmt.Errorf("insert revision chunk: %w", err)
+			}
 		}
 	}
-	if _, err := tx.Exec(`UPDATE blobs SET refcount = refcount + 1 WHERE blob_id = ?`, in.ManifestBlobID); err != nil {
-		return nil, false, fmt.Errorf("increment manifest blob refcount: %w", err)
+	// 引用计数：manifest 恒计一次；分块修订对每个 chunk 各计一次（内容身份 id 不计）；
+	// 旧式修订对内容 blob 计一次。
+	refs := make(map[string]bool, len(chunkRefs)+2)
+	refs[in.ManifestBlobID] = true
+	if len(chunkRefs) > 0 {
+		for _, id := range chunkRefs {
+			refs[id] = true
+		}
+	} else if in.BlobID != nil {
+		refs[*in.BlobID] = true
+	}
+	for id := range refs {
+		if _, err := tx.Exec(`UPDATE blobs SET refcount = refcount + 1 WHERE blob_id = ?`, id); err != nil {
+			return nil, false, fmt.Errorf("increment blob refcount: %w", err)
+		}
 	}
 
 	if err := tx.Commit(); err != nil {

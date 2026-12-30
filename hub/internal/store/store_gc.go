@@ -110,9 +110,21 @@ func (s *Store) GC(nowMs int64, retention RetentionPolicy, events EventsPolicy) 
 		return c, nil, fmt.Errorf("gc delete revision parents: %w", err)
 	}
 
+	res, err = tx.Exec(`DELETE FROM revision_chunks
+		WHERE rev_id NOT IN (SELECT rev_id FROM revisions)`)
+	if err != nil {
+		return c, nil, fmt.Errorf("gc delete revision chunks: %w", err)
+	}
+	if c.RevisionChunks, err = res.RowsAffected(); err != nil {
+		return c, nil, fmt.Errorf("gc delete revision chunks: %w", err)
+	}
+
 	if _, err := tx.Exec(`UPDATE blobs SET refcount =
-		(SELECT COUNT(*) FROM revisions r WHERE r.blob_id = blobs.blob_id)
-		+ (SELECT COUNT(*) FROM revisions r2 WHERE r2.manifest_blob_id = blobs.blob_id)`); err != nil {
+		(SELECT COUNT(*) FROM revisions r
+		   WHERE r.blob_id = blobs.blob_id
+		     AND NOT EXISTS (SELECT 1 FROM revision_chunks rc WHERE rc.rev_id = r.rev_id))
+		+ (SELECT COUNT(*) FROM revisions r2 WHERE r2.manifest_blob_id = blobs.blob_id)
+		+ (SELECT COUNT(*) FROM revision_chunks c2 WHERE c2.blob_id = blobs.blob_id)`); err != nil {
 		return c, nil, fmt.Errorf("gc recompute refcount: %w", err)
 	}
 

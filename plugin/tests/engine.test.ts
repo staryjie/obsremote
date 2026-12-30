@@ -12,6 +12,7 @@ import {
   stateAdapterFromVaultIo,
 } from '../src/sync/engine';
 import { allExcludes } from '../src/sync/exclude';
+import { CHUNK_MAX } from '../src/sync/chunks';
 import { loadState } from '../src/sync/state';
 import type { DirEntry, VaultIo } from '../src/sync/vaultIo';
 
@@ -80,6 +81,7 @@ class FakeHubApi implements SyncHubApi {
   seq = 0;
   failNextPutRevision: Error | null = null;
   failListRevisions: Error | null = null;
+  inputs: RevisionInput[] = [];
 
   async listFiles(_vaultId: string): Promise<FileHeads[]> {
     return [...this.revisions.entries()].map(([fileId, revs]) => {
@@ -120,6 +122,7 @@ class FakeHubApi implements SyncHubApi {
       this.failNextPutRevision = null;
       throw err;
     }
+    this.inputs.push({ ...input, parents: [...input.parents], chunkBlobIds: input.chunkBlobIds ? [...input.chunkBlobIds] : undefined });
     const revs = this.revisions.get(input.fileId) ?? [];
     const existing = revs.find((r) => r.revId === input.revId);
     if (existing) return { revId: existing.revId, seq: existing.seq, created: false };
@@ -800,5 +803,155 @@ describe('manifest 解析', () => {
     expect(kindOfPath('a/b.json')).toBe('text');
     expect(kindOfPath('a/b.png')).toBe('binary');
     expect(kindOfPath('README')).toBe('binary');
+  });
+});
+
+describe('CDC 分块（大文件）', () => {
+  function bigBytes(size: number, seed = 0x1234567): Uint8Array {
+    const out = new Uint8Array(size);
+    let state = seed >>> 0;
+    for (let i = 0; i < size; i++) {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      out[i] = state >>> 24;
+    }
+    return out;
+  }
+
+  function concat(parts: Uint8Array[]): Uint8Array {
+    const total = parts.reduce((n, p) => n + p.length, 0);
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const part of parts) {
+      out.set(part, offset);
+      offset += part.length;
+    }
+    return out;
+  }
+
+  async function seedMultiChunkRemote(
+    api: FakeHubApi,
+    subkeys: VaultSubkeys,
+    opts: { fileId: string; revId: string; path: string; parts: Uint8Array[] },
+  ): Promise<{ chunkIds: string[] }> {
+    const content = concat(opts.parts);
+    const contentId = await blobIdFor(content, subkeys.blobIdKey);
+    const chunkIds: string[] = [];
+    const chunks: { blobId: string; size: number }[] = [];
+    for (const part of opts.parts) {
+      const id = await blobIdFor(part, subkeys.blobIdKey);
+      const frame = await encryptBlob(part, subkeys.contentKey, aadFor('blob', VAULT_ID, id));
+      api.blobs.set(id, frame);
+      chunkIds.push(id);
+      chunks.push({ blobId: id, size: part.length });
+    }
+    const manifest: Manifest = {
+      v: 1,
+      path: opts.path,
+      kind: kindOfPath(opts.path),
+      size: content.length,
+      contentHash: await contentHash(content),
+      chunks,
+      deleted: false,
+      mtime: 123,
+    };
+    const manifestBlobId = await blobIdFor(encodeManifest(manifest), subkeys.blobIdKey);
+    const mframe = await encryptBlob(
+      encodeManifest(manifest),
+      subkeys.manifestKey,
+      aadFor('manifest', VAULT_ID, manifestBlobId),
+    );
+    api.blobs.set(manifestBlobId, mframe);
+    await api.putRevision(VAULT_ID, {
+      revId: opts.revId,
+      fileId: opts.fileId,
+      parents: [],
+      blobId: contentId,
+      manifestBlobId,
+      ciphertextBytes: chunks.length,
+      chunkBlobIds: chunkIds,
+    });
+    return { chunkIds };
+  }
+
+  it('大文件上传走分块：manifest 多块、修订带 chunkBlobIds、内容身份 id 不落库', async () => {
+    const ctx = await makeCtx();
+    const bytes = bigBytes(CHUNK_MAX + 512 * 1024);
+    ctx.io.files.set('big.bin', { bytes, mtimeMs: 1 });
+
+    const report = await ctx.engine.syncOnce();
+    expect(report.uploaded).toBe(1);
+
+    const remote = await findRemote(ctx.api, ctx.subkeys, 'big.bin');
+    expect(remote.manifest.size).toBe(bytes.length);
+    expect(remote.manifest.chunks.length).toBeGreaterThan(1);
+    expect(remote.manifest.chunks.reduce((n, c) => n + c.size, 0)).toBe(bytes.length);
+
+    const verified: Uint8Array[] = [];
+    for (const chunk of remote.manifest.chunks) {
+      const frame = ctx.api.blobs.get(chunk.blobId);
+      expect(frame).toBeDefined();
+      const plain = await decryptBlob(frame!, ctx.subkeys.contentKey, aadFor('blob', VAULT_ID, chunk.blobId));
+      expect(plain.length).toBe(chunk.size);
+      expect(await blobIdFor(plain, ctx.subkeys.blobIdKey)).toBe(chunk.blobId);
+      verified.push(plain);
+    }
+    expect(concat(verified)).toEqual(bytes);
+    expect(remote.manifest.contentHash).toBe(await contentHash(bytes));
+
+    const contentId = await blobIdFor(bytes, ctx.subkeys.blobIdKey);
+    expect(remote.head.blobId).toBe(contentId);
+    expect(ctx.api.blobs.has(contentId)).toBe(false);
+
+    const last = ctx.api.inputs[ctx.api.inputs.length - 1];
+    expect(last.chunkBlobIds).toBeDefined();
+    expect(new Set(last.chunkBlobIds)).toEqual(new Set(remote.manifest.chunks.map((c) => c.blobId)));
+  });
+
+  it('远端分块文件下载并合并校验', async () => {
+    const ctx = await makeCtx();
+    await seedMultiChunkRemote(ctx.api, ctx.subkeys, {
+      fileId: 'f-multi',
+      revId: 'rev-multi',
+      path: 'notes/multi.bin',
+      parts: [encode('first part 中文内容'), encode('second part 另一种内容')],
+    });
+    const report = await ctx.engine.syncOnce();
+    expect(report.downloaded).toBe(1);
+    expect(decode(ctx.io.files.get('notes/multi.bin')!.bytes)).toBe('first part 中文内容second part 另一种内容');
+  });
+
+  it('缺一个 chunk → skipped chunk_missing，不写本地文件', async () => {
+    const ctx = await makeCtx();
+    const { chunkIds } = await seedMultiChunkRemote(ctx.api, ctx.subkeys, {
+      fileId: 'f-missing',
+      revId: 'rev-missing',
+      path: 'notes/missing.bin',
+      parts: [encode('chunk one'), encode('chunk two')],
+    });
+    ctx.api.blobs.delete(chunkIds[1]);
+    const report = await ctx.engine.syncOnce();
+    expect(report.downloaded).toBe(0);
+    expect(report.skipped).toEqual([{ path: 'notes/missing.bin', reason: 'chunk_missing' }]);
+    expect(ctx.io.files.has('notes/missing.bin')).toBe(false);
+  });
+
+  it('chunk 密文被替换 → skipped chunk_corrupt', async () => {
+    const ctx = await makeCtx();
+    const { chunkIds } = await seedMultiChunkRemote(ctx.api, ctx.subkeys, {
+      fileId: 'f-corrupt',
+      revId: 'rev-corrupt',
+      path: 'notes/corrupt.bin',
+      parts: [encode('original chunk one'), encode('original chunk two')],
+    });
+    const frame = await encryptBlob(
+      encode('tampered payload'),
+      ctx.subkeys.contentKey,
+      aadFor('blob', VAULT_ID, chunkIds[0]),
+    );
+    ctx.api.blobs.set(chunkIds[0], frame);
+    const report = await ctx.engine.syncOnce();
+    expect(report.downloaded).toBe(0);
+    expect(report.skipped).toEqual([{ path: 'notes/corrupt.bin', reason: 'chunk_corrupt' }]);
+    expect(ctx.io.files.has('notes/corrupt.bin')).toBe(false);
   });
 });

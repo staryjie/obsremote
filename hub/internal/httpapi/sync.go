@@ -16,10 +16,16 @@ import (
 )
 
 const (
-	maxRevisionBodyBytes = 64 * 1024
+	// maxRevisionBodyBytes 要容得下最多 maxChunkBlobIDs 个 chunk id 的 JSON（4096*37≈152KB）。
+	maxRevisionBodyBytes = 256 * 1024
 	defaultMaxBlobBytes  = 512 * 1024 * 1024
 	maxRevisionListLimit = 200
 	defaultRevisionLimit = 50
+	// maxChunkBlobIDs 是一条分块修订允许引用的 chunk 数上限（sanitiy bound）。
+	maxChunkBlobIDs = 4096
+	// maxChunkedCiphertextBytes 是分块修订 ciphertextBytes 的上限；大文件总密文可以超过
+	// 单个 blob 的 max_blob_bytes，所以分块路径放宽到 1 TiB 的合理性上限。
+	maxChunkedCiphertextBytes = int64(1) << 40
 )
 
 var (
@@ -77,6 +83,7 @@ func (d Deps) handlePutRevision(c *gin.Context) {
 		BlobID          *string  `json:"blobId"`
 		ManifestBlobID  string   `json:"manifestBlobId"`
 		CiphertextBytes int64    `json:"ciphertextBytes"`
+		ChunkBlobIDs    []string `json:"chunkBlobIds"`
 	}
 	dec := json.NewDecoder(c.Request.Body)
 	if err := dec.Decode(&req); err != nil {
@@ -96,7 +103,23 @@ func (d Deps) handlePutRevision(c *gin.Context) {
 		abortJSON(c, http.StatusBadRequest, "invalid_request")
 		return
 	}
-	if req.CiphertextBytes < 0 || req.CiphertextBytes > maxBlob {
+	if len(req.ChunkBlobIDs) > 0 {
+		if len(req.ChunkBlobIDs) > maxChunkBlobIDs || req.BlobID == nil {
+			abortJSON(c, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		for _, id := range req.ChunkBlobIDs {
+			if !blobIDRe.MatchString(id) {
+				abortJSON(c, http.StatusBadRequest, "invalid_request")
+				return
+			}
+		}
+	}
+	ciphertextLimit := maxBlob
+	if len(req.ChunkBlobIDs) > 0 {
+		ciphertextLimit = maxChunkedCiphertextBytes
+	}
+	if req.CiphertextBytes < 0 || req.CiphertextBytes > ciphertextLimit {
 		abortJSON(c, http.StatusBadRequest, "invalid_request")
 		return
 	}
@@ -114,6 +137,7 @@ func (d Deps) handlePutRevision(c *gin.Context) {
 		BlobID:          req.BlobID,
 		ManifestBlobID:  req.ManifestBlobID,
 		CiphertextBytes: req.CiphertextBytes,
+		ChunkBlobIDs:    req.ChunkBlobIDs,
 	}
 	rev, created, err := d.Store.CreateRevision(c.Param("vault_id"), in, c.GetString(ctxKeyDeviceID), d.Now().UnixMilli())
 	if err != nil {
@@ -122,6 +146,8 @@ func (d Deps) handlePutRevision(c *gin.Context) {
 			abortJSON(c, http.StatusBadRequest, "parent_missing")
 		case errors.Is(err, store.ErrBlobNotFound):
 			abortJSON(c, http.StatusBadRequest, "blob_missing")
+		case errors.Is(err, store.ErrChunkRefsInvalid):
+			abortJSON(c, http.StatusBadRequest, "invalid_request")
 		case errors.Is(err, store.ErrRevConflict), errors.Is(err, store.ErrFileConflict):
 			abortJSON(c, http.StatusConflict, "conflict")
 		default:

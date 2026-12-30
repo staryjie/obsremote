@@ -70,6 +70,8 @@ export interface RevisionInput {
   blobId: string | null;
   manifestBlobId: string;
   ciphertextBytes: number;
+  /** 分块修订的 chunk blob id 列表（CDC 大文件）；省略表示旧式单 blob 修订。 */
+  chunkBlobIds?: string[];
 }
 
 export interface FileHeads {

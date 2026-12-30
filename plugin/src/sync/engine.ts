@@ -1,6 +1,7 @@
 import { aadFor, blobIdFor, contentHash, decryptBlob, encryptBlob } from '../crypto/aead';
 import type { VaultSubkeys } from '../crypto/keys';
 import type { FileHeads, RevisionCreated, RevisionInfo, RevisionInput } from '../remote/api';
+import { splitChunks } from './chunks';
 import { conflictCopyPath } from './conflictNames';
 import { isExcluded } from './exclude';
 import { computeBase, findRevision } from './history';
@@ -1022,25 +1023,45 @@ export class SyncEngine {
 
   private async downloadContent(manifest: Manifest, head: RevisionInfo): Promise<DownloadedContent> {
     if (!head.blobId) return { ok: false, reason: 'blob_missing' };
-    if (manifest.chunks.length !== 1 || manifest.chunks[0].blobId !== head.blobId) {
-      return { ok: false, reason: 'unsupported_chunks' };
+    const chunks = manifest.chunks;
+    if (chunks.length === 0) return { ok: false, reason: 'blob_missing' };
+    // 单块且 chunk blobId 等于修订的内容身份 → 旧式单 blob 路径，保留原有失败原因名。
+    const legacy = chunks.length === 1 && chunks[0].blobId === head.blobId;
+    const parts: Uint8Array[] = [];
+    for (const chunk of chunks) {
+      const frame = await this.api.getBlob(this.vaultId, chunk.blobId);
+      if (frame === null) return { ok: false, reason: legacy ? 'blob_missing' : 'chunk_missing' };
+      let plain: Uint8Array;
+      try {
+        plain = await decryptBlob(frame, this.subkeys.contentKey, aadFor('blob', this.vaultId, chunk.blobId));
+      } catch {
+        return { ok: false, reason: legacy ? 'decrypt_failed' : 'chunk_corrupt' };
+      }
+      if (plain.length !== chunk.size) {
+        return { ok: false, reason: legacy ? 'integrity_mismatch' : 'chunk_corrupt' };
+      }
+      if ((await blobIdFor(plain, this.subkeys.blobIdKey)) !== chunk.blobId) {
+        return { ok: false, reason: legacy ? 'integrity_mismatch' : 'chunk_corrupt' };
+      }
+      parts.push(plain);
     }
-    const frame = await this.api.getBlob(this.vaultId, head.blobId);
-    if (frame === null) return { ok: false, reason: 'blob_missing' };
-    let plain: Uint8Array;
-    try {
-      plain = await decryptBlob(frame, this.subkeys.contentKey, aadFor('blob', this.vaultId, head.blobId));
-    } catch {
-      return { ok: false, reason: 'decrypt_failed' };
+    const total = parts.reduce((acc, part) => acc + part.length, 0);
+    if (total !== manifest.size) return { ok: false, reason: 'integrity_mismatch' };
+    let bytes: Uint8Array;
+    if (parts.length === 1) {
+      bytes = parts[0];
+    } else {
+      bytes = new Uint8Array(total);
+      let offset = 0;
+      for (const part of parts) {
+        bytes.set(part, offset);
+        offset += part.length;
+      }
     }
-    if ((await blobIdFor(plain, this.subkeys.blobIdKey)) !== head.blobId) {
+    if ((await contentHash(bytes)) !== manifest.contentHash) {
       return { ok: false, reason: 'integrity_mismatch' };
     }
-    if (plain.length !== manifest.size) return { ok: false, reason: 'integrity_mismatch' };
-    if ((await contentHash(plain)) !== manifest.contentHash) {
-      return { ok: false, reason: 'integrity_mismatch' };
-    }
-    return { ok: true, bytes: plain };
+    return { ok: true, bytes };
   }
 
   private async uploadRevision(input: {
@@ -1055,6 +1076,7 @@ export class SyncEngine {
     const { fileId, parents, path, deleted } = input;
     let blobId: string | null = null;
     let chunks: ManifestChunk[] = [];
+    let chunkBlobIds: string[] = [];
     let size = 0;
     let contentHashValue = await contentHash(new Uint8Array(0));
     let ciphertextBytes = 0;
@@ -1063,19 +1085,39 @@ export class SyncEngine {
       size = input.bytes.length;
       contentHashValue = input.hash;
       blobId = await blobIdFor(input.bytes, this.subkeys.blobIdKey);
-      const existing = await this.api.headBlob(this.vaultId, blobId);
-      if (existing.exists) {
-        ciphertextBytes = existing.size;
+      const slices = splitChunks(input.bytes);
+      if (slices.length <= 1) {
+        // 旧式路径：整个内容一个 blob（chunk 列表只有一项，blobId 即内容身份）。
+        const existing = await this.api.headBlob(this.vaultId, blobId);
+        if (existing.exists) {
+          ciphertextBytes = existing.size;
+        } else {
+          const frame = await encryptBlob(
+            input.bytes,
+            this.subkeys.contentKey,
+            aadFor('blob', this.vaultId, blobId),
+          );
+          await this.api.putBlob(this.vaultId, blobId, frame);
+          ciphertextBytes = frame.length;
+        }
+        chunks = [{ blobId, size }];
       } else {
-        const frame = await encryptBlob(
-          input.bytes,
-          this.subkeys.contentKey,
-          aadFor('blob', this.vaultId, blobId),
-        );
-        await this.api.putBlob(this.vaultId, blobId, frame);
-        ciphertextBytes = frame.length;
+        // CDC 路径：每块独立加密/按块 id 去重；内容身份 blobId 不落库，只作修订字段。
+        for (const slice of slices) {
+          const part = input.bytes.subarray(slice.offset, slice.offset + slice.length);
+          const id = await blobIdFor(part, this.subkeys.blobIdKey);
+          chunkBlobIds.push(id);
+          const existing = await this.api.headBlob(this.vaultId, id);
+          if (existing.exists) {
+            ciphertextBytes += existing.size;
+          } else {
+            const frame = await encryptBlob(part, this.subkeys.contentKey, aadFor('blob', this.vaultId, id));
+            await this.api.putBlob(this.vaultId, id, frame);
+            ciphertextBytes += frame.length;
+          }
+          chunks.push({ blobId: id, size: slice.length });
+        }
       }
-      chunks = [{ blobId, size }];
     }
 
     const manifest: Manifest = {
@@ -1108,6 +1150,7 @@ export class SyncEngine {
       blobId: deleted ? null : blobId,
       manifestBlobId,
       ciphertextBytes: deleted ? 0 : ciphertextBytes,
+      ...(chunkBlobIds.length > 0 ? { chunkBlobIds: dedupe(chunkBlobIds) } : {}),
     });
     return { revId, seq: created.seq };
   }

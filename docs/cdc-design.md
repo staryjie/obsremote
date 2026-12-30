@@ -155,4 +155,12 @@ UPDATE blobs SET refcount =
 | D7 | 下载失败处理 | 任何 chunk 缺失/校验失败 → 整个文件跳过（reason `chunk_missing` / `chunk_corrupt`），不写半截文件 | 重试若干次后跳过（增加重试状态） |
 | D8 | 下载并发 | 串行下载 chunk | 并发 4（复杂度高，收益有限） |
 
-## 9. 实施记录（待 S1–S5 完成后填写）
+## 9. 实施记录（S1–S5 已完成 2026-12-30）
+
+- 最终算法参数（S3 实际）：min 256 KiB / avg 1 MiB（mask `0xFFFFF`）/ max 4 MiB；`GEAR_TABLE` 由固定种子 `0x9e3779b1` 的 LCG 生成 256 项；切块规则：跳过前 `CHUNK_MIN` 字节后 `fp = ((fp << 1) + GEAR_TABLE[bytes[i]]) >>> 0`，`(fp & CHUNK_MASK) === 0` 为边界；空内容返回 0 块。
+- Hub（S1/S2）：迁移 `0002_revision_chunks.sql` 建 `revision_chunks(rev_id, blob_id REFERENCES blobs ON DELETE CASCADE, PRIMARY KEY(rev_id, blob_id))`；`RevisionInput.ChunkBlobIDs`；`PUT /revisions` 校验 `chunkBlobIds` 不得超过 4096 个、不得重复、须为合法 blobId，不满足 → `400 invalid_request`；任一引用的 blob 未登记 → `404 blob_missing`。分块修订的 `blobId` 仅作内容身份，不要求存在 blob 行、也不计入引用计数；manifest 与 chunk 各自计引用。
+- GC：三类来源（旧式 `revisions.blob_id`、`revisions.manifest_blob_id`、`revision_chunks.blob_id`）重算 `blobs.refcount`，孤儿 `revision_chunks` 行随修订删除；0 引用 blob 仍受 grace（`blob_grace_hours`，默认 24h）保护后删元数据与磁盘文件。
+- 引擎（S4）：CDC 产出 ≥2 块时走分块上传（每块先 `headBlob` 复用、否则加密 `putBlob`；`blobId = blobIdFor(完整内容)`；`putRevision` 带去重后的 `chunkBlobIds`），否则维持旧的单 blob 路径（不带 `chunkBlobIds`）；下载按 `manifest.chunks` 串行逐块，任一缺失 → `chunk_missing`、校验/解密失败 → `chunk_corrupt`，整个文件跳过不写半截文件。
+- 兼容（D6）：manifest v1 未改；升级顺序要求先升 Hub 再升插件（旧 Hub 会忽略未知字段导致块不被保护）。
+- 测试：Hub `go test ./...` 全绿（store_chunks_test.go 4 例、httpapi chunks_test.go 3 例）；插件 185 用例全过（chunks 7、engine 26 等），`plugin/main.js` 785918B。
+- 端到端验收：`.dev/cdc-acceptance.ts`（真实 Hub 进程 + 两台虚拟设备的 5 MiB 大文件上传/下载/还原校验）。

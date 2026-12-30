@@ -14,6 +14,8 @@ M3（自动同步与实时事件）已完成：Hub 提供事件日志 `GET /api/
 
 M4（冲突处理）已完成：客户端按修订图 LCA 取 base 做文件级三方合并（`node-diff3`），冲突段本地优先并把远端版本落成冲突副本（新 file_id）；多 head 归并收敛、本地重命名复用 file_id、远端删除+本地修改按修改优先复活、本地删除+远端修改恢复下载、路径被占用时远端文件挪副本；同步提示文案同步更新。
 
+M2 补充（CDC 分块）已完成：内容按 Gear-CDC 确定性切块（min 256 KiB / avg 1 MiB / max 4 MiB），≥2 块时修订带 `chunkBlobIds`、manifest 保留多块引用；Hub 新增 `revision_chunks` 表与分块引用计数、GC 重算覆盖三类来源；插件分块上传（相同块跨修订复用）与逐块下载校验，缺块/校验失败整个文件跳过（`chunk_missing`/`chunk_corrupt`）。升级顺序：先升 Hub 再升插件。
+
 ## 结构
 
 - `plugin/`：Obsidian 插件（TypeScript）
@@ -66,7 +68,7 @@ docker compose -f deploy/docker-compose.yml up -d --build
 - 一轮同步是双向的：本地修改/新增会上传为新修订；远端有新修订且本地未改会下载落地；远端删除会使本地文件移入 Obsidian 回收站；本地删除会上传删除修订。同步状态保存在 `<插件目录>/state/<vault_id>.json`（插件目录 `.obsidian/plugins/obsremote/` 默认被排除，不参与同步）。
 - 排除规则：默认排除 `.obsidian/workspace*.json`、`.obsidian/cache`、`.trash/`、`.git/`、`node_modules/`；设置页可追加 glob（`*`、`**`、`?`、`dir/`）。
 - 同一文件两端都改了或路径被占用时，按下方 M4 冲突规则处理（自动合并 / 本地优先 + 远端副本 / 远端文件挪副本）。
-- 注意：M2 只支持单 blob 内容（分块上传尚未实现；遇到多块修订会跳过并提示）。
+- 大文件按 CDC 切块上传（≥2 块走 `chunkBlobIds` 路径），下载逐块校验后合并；任一 chunk 缺失或校验失败时整个文件跳过并计入未同步提示。
 
 ### 自动同步与实时事件（M3）
 
