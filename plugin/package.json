@@ -2,7 +2,7 @@
   "name": "obsremote",
   "version": "0.0.1",
   "private": true,
-  "description": "Obsidian Remote Sync plugin skeleton",
+  "description": "Self-hosted, end-to-end encrypted realtime sync for Obsidian vaults",
   "scripts": {
     "dev": "node esbuild.config.mjs",
     "build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",

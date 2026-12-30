@@ -11,9 +11,10 @@ import {
   type KdfParams,
 } from './crypto/keys';
 import { HubApiError, HubClient, type Transport, type VaultKeyBundle } from './remote/api';
+import { MIN_PASSPHRASE_LENGTH } from './util/passphrase';
 import { normalizeServerUrl } from './util/url';
 
-export const MIN_PASSPHRASE_LENGTH = 10;
+export { MIN_PASSPHRASE_LENGTH };
 
 export interface ConnectOptions {
   hubUrl: string;

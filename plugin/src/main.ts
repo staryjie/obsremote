@@ -3,7 +3,10 @@ import { deriveSubkeys, wipeBytes, type VaultSubkeys } from './crypto/keys';
 import { obsidianTransport } from './remote/obsidianTransport';
 import { connectVault } from './session';
 import { DEFAULT_SETTINGS, ObsremoteSettingTab, type ObsremoteSettings } from './settings';
+import { connectionState, type ConnectionState } from './status';
+import { confirmAction } from './ui/confirmModal';
 import { promptPassphrase } from './ui/passphraseModal';
+import { normalizePairingCode } from './util/pairingCode';
 import { normalizeServerUrl } from './util/url';
 
 function describeError(error: unknown): string {
@@ -13,25 +16,34 @@ function describeError(error: unknown): string {
 export default class ObsremotePlugin extends Plugin {
   settings: ObsremoteSettings = { ...DEFAULT_SETTINGS };
   private statusBarEl: HTMLElement | null = null;
+  private settingTab: ObsremoteSettingTab | null = null;
   private vdk: Uint8Array | null = null;
   private subkeys: VaultSubkeys | null = null;
+  private busy = false;
+  private lastError: string | null = null;
 
   async onload(): Promise<void> {
     await this.loadSettings();
 
     this.statusBarEl = this.addStatusBarItem();
+    this.statusBarEl.addClass('obsremote-status');
+    this.registerDomEvent(this.statusBarEl, 'click', () => {
+      void this.onStatusClick();
+    });
     this.updateStatus();
-    this.addSettingTab(new ObsremoteSettingTab(this.app, this));
+
+    this.settingTab = new ObsremoteSettingTab(this.app, this);
+    this.addSettingTab(this.settingTab);
 
     this.addRibbonIcon('refresh-cw', 'obsremote: 立即同步', () => {
-      new Notice('obsremote: 同步引擎将在 M2 实现');
+      void this.syncNow();
     });
 
     this.addCommand({
       id: 'sync-now',
       name: '立即同步',
       callback: () => {
-        new Notice('obsremote: 同步引擎将在 M2 实现');
+        void this.syncNow();
       },
     });
 
@@ -64,20 +76,57 @@ export default class ObsremotePlugin extends Plugin {
     this.dropKeysSync();
   }
 
+  isUnlocked(): boolean {
+    return this.vdk !== null;
+  }
+
+  isBusy(): boolean {
+    return this.busy;
+  }
+
+  getConnectionState(): ConnectionState {
+    return connectionState({
+      unlocked: this.vdk !== null,
+      paired: Boolean(this.settings.deviceToken),
+      hubUrl: this.settings.hubUrl,
+      vaultId: this.settings.vaultId,
+      deviceId: this.settings.deviceId,
+      busy: this.busy,
+      error: this.lastError,
+    });
+  }
+
   /** 连接并解锁：校验 Hub 地址 → 弹口令框 → 配对/解封 → 保存设置。 */
   async connectAndUnlock(): Promise<void> {
-    if (!normalizeServerUrl(this.settings.hubUrl)) {
-      new Notice('obsremote: 请先填写合法的 Hub 地址');
+    if (this.busy) return;
+
+    const hubUrl = normalizeServerUrl(this.settings.hubUrl);
+    if (!hubUrl) {
+      this.lastError = 'Hub 地址不合法';
+      new Notice('obsremote: 请先在设置里填写合法的 Hub 地址');
+      this.updateStatus();
+      this.refreshSettings();
       return;
     }
-    const passphrase = await promptPassphrase(this.app);
+    if (!this.settings.deviceToken && !normalizePairingCode(this.settings.pairingCode)) {
+      new Notice('obsremote: 请先在设置里填写配对码');
+      return;
+    }
+
+    // 本机还没有密钥包裹时，口令会直接决定 vault 的数据密钥，必须输入两次确认。
+    const requireConfirm = !this.settings.keyBundle;
+    const passphrase = await promptPassphrase(this.app, { confirm: requireConfirm });
     if (passphrase === null) return;
 
+    this.busy = true;
+    this.lastError = null;
+    this.updateStatus();
+    this.refreshSettings();
+
     try {
-      this.setStatusText('obsremote: 连接中…');
       const result = await connectVault({
-        hubUrl: this.settings.hubUrl,
-        pairingCode: this.settings.pairingCode,
+        hubUrl,
+        pairingCode: normalizePairingCode(this.settings.pairingCode),
         passphrase,
         vaultId: this.settings.vaultId,
         deviceId: this.settings.deviceId,
@@ -95,20 +144,76 @@ export default class ObsremotePlugin extends Plugin {
         result.created ? 'obsremote: 已创建 vault 数据密钥并解锁' : 'obsremote: 已解锁',
       );
     } catch (e) {
-      new Notice(`obsremote: 连接失败：${describeError(e)}`);
+      this.lastError = describeError(e);
+      new Notice(`obsremote: 连接失败：${this.lastError}`, 8000);
+    } finally {
+      this.busy = false;
       this.updateStatus();
+      this.refreshSettings();
     }
   }
 
   /** 锁定：擦除内存中的 VDK 与子密钥。 */
   async lock(): Promise<void> {
-    if (this.vdk) {
-      await wipeBytes(this.vdk);
-      this.vdk = null;
-    }
+    if (!this.vdk) return;
+    await wipeBytes(this.vdk);
+    this.vdk = null;
     this.dropSubkeys();
+    this.lastError = null;
     this.updateStatus();
+    this.refreshSettings();
     new Notice('obsremote: 已锁定');
+  }
+
+  /** 解除本机配对：清除设备令牌与密钥包裹，Hub 上的 vault 与设备记录不受影响。 */
+  async unpair(): Promise<void> {
+    if (this.busy) return;
+    const ok = await confirmAction(this.app, {
+      title: '解除本机配对？',
+      body: '将清除本机保存的设备令牌、vault_id 与密钥包裹，之后需要用新的配对码重新连接。Hub 上的 vault 与设备记录不受影响（可用管理命令清理）。',
+      cta: '解除配对',
+      danger: true,
+    });
+    if (!ok) return;
+
+    this.dropKeysSync();
+    this.settings.vaultId = '';
+    this.settings.pairingCode = '';
+    this.settings.deviceId = '';
+    this.settings.deviceToken = '';
+    this.settings.keyBundle = null;
+    this.lastError = null;
+    await this.saveSettings();
+    this.updateStatus();
+    this.refreshSettings();
+    new Notice('obsremote: 已清除本机配对信息');
+  }
+
+  private async syncNow(): Promise<void> {
+    if (!this.isUnlocked()) {
+      new Notice('obsremote: 请先解锁 vault');
+      await this.connectAndUnlock();
+      return;
+    }
+    new Notice('obsremote: 同步引擎将在 M2 实现');
+  }
+
+  private async onStatusClick(): Promise<void> {
+    if (this.busy) return;
+    if (!this.isUnlocked()) {
+      await this.connectAndUnlock();
+      return;
+    }
+    this.openSettings();
+  }
+
+  private openSettings(): void {
+    const setting = (this.app as unknown as { setting?: { openTabById?: (id: string) => void } }).setting;
+    if (setting?.openTabById) {
+      setting.openTabById(this.manifest.id);
+      return;
+    }
+    new Notice(`obsremote: ${this.getConnectionState().detail}`);
   }
 
   private async adoptVdk(vdk: Uint8Array): Promise<void> {
@@ -116,7 +221,9 @@ export default class ObsremotePlugin extends Plugin {
     this.dropSubkeys();
     this.vdk = vdk;
     this.subkeys = await deriveSubkeys(vdk);
+    this.lastError = null;
     this.updateStatus();
+    this.refreshSettings();
   }
 
   private dropSubkeys(): void {
@@ -133,18 +240,18 @@ export default class ObsremotePlugin extends Plugin {
     this.dropSubkeys();
   }
 
-  private setStatusText(text: string): void {
-    this.statusBarEl?.setText(text);
+  /** 设置面板打开时重新渲染，刷新状态与按钮可用性。 */
+  private refreshSettings(): void {
+    const tab = this.settingTab;
+    if (tab && tab.containerEl?.isConnected) tab.display();
   }
 
   private updateStatus(): void {
     if (!this.statusBarEl) return;
-    const text = this.vdk
-      ? 'obsremote: 已解锁'
-      : this.settings.deviceToken
-        ? 'obsremote: 已锁定'
-        : 'obsremote: 未连接';
-    this.statusBarEl.setText(text);
+    const state = this.getConnectionState();
+    this.statusBarEl.setText(state.text);
+    this.statusBarEl.setAttribute('aria-label', state.tooltip);
+    this.statusBarEl.dataset.tone = state.tone;
   }
 
   async loadSettings(): Promise<void> {

@@ -49,5 +49,13 @@ docker compose -f deploy/docker-compose.yml up -d --build
 
 1. 用 `admin vault create` 创建 vault，记下输出的 `vault_id` 与 `pairing_code`。
 2. Obsidian 设置 → Obsremote：填 Hub 地址与配对码，点「连接并解锁」，输入 vault 口令（≥10 字符）。
-   首台设备会生成 VDK 并上传包裹密钥；之后每台设备输入同一口令即可解锁同一把 VDK。
-3. 设置页显示「已解锁 / 已锁定 / 未连接」状态；口令与 VDK 均不写入磁盘，重开需再次解锁。
+   首台设备（本机尚无密钥包裹）会要求输入两次口令，随后生成 VDK 并上传包裹密钥；之后每台设备输入同一口令即可解锁同一把 VDK。
+3. 设置页顶部是连接状态卡片（未连接 / 已锁定 / 已解锁 / 连接中… / 连接失败），列出 Hub、vault 与设备短 ID；
+   下方有「解锁 / 重新解锁」「锁定」「解除配对」按钮。右下角状态栏带彩色圆点，点击可在未解锁时弹出解锁流程、已解锁时打开设置。
+4. 口令与 VDK 均不写入磁盘，重开或锁定后需再次解锁；「立即同步」按钮与命令当前为占位（M2 实现同步引擎）。
+
+### 本地界面调试
+
+`npm run build` 后，`main.js`、`manifest.json`、`styles.css` 需要放进 `<vault>/.obsidian/plugins/obsremote/`，
+并在 `.obsidian/community-plugins.json` 中列入 `"obsremote"`、在 Obsidian 设置 → 第三方插件中启用。
+仓库自带一个已被 `.gitignore` 忽略的临时测试库 `.dev/test-vault/`（打开 Obsidian「打开其他仓库」选择该目录即可看到界面）。

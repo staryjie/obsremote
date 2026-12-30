@@ -9,3 +9,4 @@ plugin/main.js
 .env
 data/
 *.log
+.dev/

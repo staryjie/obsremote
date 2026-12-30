@@ -1,6 +1,9 @@
 import { App, PluginSettingTab, Setting } from 'obsidian';
 import type { VaultKeyBundle } from './remote/api';
+import { shortId, type ConnectionState } from './status';
 import type ObsremotePlugin from './main';
+import { formatPairingCodeInput, normalizePairingCode } from './util/pairingCode';
+import { normalizeServerUrl } from './util/url';
 
 export interface ObsremoteSettings {
   hubUrl: string;
@@ -34,6 +37,13 @@ export const DEFAULT_SETTINGS: ObsremoteSettings = {
   ].join('\n'),
 };
 
+function describeHubError(raw: string): string {
+  if (!raw.trim()) return '';
+  return normalizeServerUrl(raw)
+    ? ''
+    : '地址不合法：只支持 http/https，且不能带账号信息、查询参数或 # 片段';
+}
+
 export class ObsremoteSettingTab extends PluginSettingTab {
   constructor(app: App, private readonly plugin: ObsremotePlugin) {
     super(app, plugin);
@@ -41,66 +51,112 @@ export class ObsremoteSettingTab extends PluginSettingTab {
 
   display(): void {
     const { containerEl } = this;
+    const state = this.plugin.getConnectionState();
     containerEl.empty();
-    containerEl.createEl('h2', { text: 'Obsidian Remote Sync 设置' });
+    containerEl.addClass('obsremote-settings');
+    containerEl.createEl('h2', { text: 'Obsidian Remote Sync' });
 
-    new Setting(containerEl)
+    this.renderStatusCard(containerEl, state);
+
+    const hubBlock = containerEl.createDiv();
+    new Setting(hubBlock)
       .setName('Hub 地址')
       .setDesc('例如 https://sync.example.com（不能带查询参数和账号信息）')
-      .addText((text) =>
+      .addText((text) => {
+        text.setPlaceholder('https://').setValue(this.plugin.settings.hubUrl).onChange(async (value) => {
+          this.plugin.settings.hubUrl = value;
+          hubError.setText(describeHubError(value));
+          await this.plugin.saveSettings();
+        });
+        text.inputEl.addEventListener('blur', () => {
+          const normalized = normalizeServerUrl(text.getValue());
+          if (!normalized || normalized === this.plugin.settings.hubUrl) return;
+          this.plugin.settings.hubUrl = normalized;
+          text.setValue(normalized);
+          hubError.setText('');
+          void this.plugin.saveSettings();
+        });
+      });
+    const hubError = hubBlock.createDiv({ cls: 'obsremote-field-error' });
+    hubError.setText(describeHubError(this.plugin.settings.hubUrl));
+
+    const pairingBlock = containerEl.createDiv();
+    new Setting(pairingBlock)
+      .setName('配对码')
+      .setDesc('由 Hub 管理命令生成（XXXXX-XXXXX）；一次性使用，配对成功后自动清空')
+      .addText((text) => {
+        text.inputEl.addClass('obsremote-code-input');
         text
-          .setPlaceholder('https://')
-          .setValue(this.plugin.settings.hubUrl)
+          .setPlaceholder('XXXXX-XXXXX')
+          .setValue(formatPairingCodeInput(this.plugin.settings.pairingCode))
           .onChange(async (value) => {
-            this.plugin.settings.hubUrl = value;
+            const formatted = formatPairingCodeInput(value);
+            if (formatted !== value) text.setValue(formatted);
+            this.plugin.settings.pairingCode = normalizePairingCode(formatted);
             await this.plugin.saveSettings();
-          }),
-      );
+          });
+        text.setDisabled(Boolean(this.plugin.settings.deviceToken) || this.plugin.isBusy());
+      });
+    pairingBlock.createDiv({
+      cls: 'obsremote-hint',
+      text: this.plugin.settings.deviceToken
+        ? '本机已配对；如需使用新的配对码，请先点击下方“解除配对”。'
+        : '首台设备点击“连接并解锁”时会创建 vault 密钥；后续设备用口令解锁同一个 vault。',
+    });
 
     new Setting(containerEl)
-      .setName('连接状态')
-      .setDesc(
-        this.plugin.settings.deviceId
-          ? `已配对，设备 ID：${this.plugin.settings.deviceId}`
-          : '尚未配对，填写配对码后点击“连接并解锁”',
-      );
+      .setName('解锁')
+      .setDesc('口令不会被保存；重启或锁定后需要重新输入口令')
+      .addButton((button) => {
+        button
+          .setButtonText(
+            this.plugin.isUnlocked()
+              ? '重新解锁'
+              : this.plugin.settings.deviceToken
+                ? '解锁'
+                : '连接并解锁',
+          )
+          .setCta()
+          .setDisabled(this.plugin.isBusy())
+          .onClick(() => {
+            void this.plugin.connectAndUnlock();
+          });
+      })
+      .addButton((button) => {
+        button
+          .setButtonText('锁定')
+          .setDisabled(!this.plugin.isUnlocked() || this.plugin.isBusy())
+          .onClick(() => {
+            void this.plugin.lock();
+          });
+      });
+
+    new Setting(containerEl)
+      .setName('同步')
+      .setDesc('当前版本只完成 Hub 接入与密钥管理；同步引擎将在 M2 实现')
+      .addButton((button) => {
+        button.setButtonText('立即同步').setDisabled(true).setTooltip('同步引擎将在 M2 实现');
+      });
+
+    new Setting(containerEl)
+      .setName('解除本机配对')
+      .setDesc('清除本机保存的设备令牌与密钥包裹；Hub 上的 vault、设备记录与数据不受影响')
+      .addButton((button) => {
+        button
+          .setButtonText('解除配对')
+          .setWarning()
+          .setDisabled(
+            (!this.plugin.settings.deviceToken && !this.plugin.settings.keyBundle) || this.plugin.isBusy(),
+          )
+          .onClick(() => {
+            void this.plugin.unpair();
+          });
+      });
 
     new Setting(containerEl)
       .setName('vault_id')
       .setDesc('由 Hub 管理命令生成；配对后自动填入，只读')
-      .addText((text) =>
-        text.setValue(this.plugin.settings.vaultId).setDisabled(true),
-      );
-
-    new Setting(containerEl)
-      .setName('配对码')
-      .setDesc('仅首台设备配对时需要；一次性有效，配对成功后自动清空')
-      .addText((text) =>
-        text
-          .setPlaceholder('XXXXX-XXXXX')
-          .setValue(this.plugin.settings.pairingCode)
-          .onChange(async (value) => {
-            this.plugin.settings.pairingCode = value;
-            await this.plugin.saveSettings();
-          }),
-      );
-
-    new Setting(containerEl)
-      .setName('解锁')
-      .setDesc('口令不会被保存；每次启动后都需要重新解锁')
-      .addButton((button) =>
-        button
-          .setButtonText('连接并解锁')
-          .setCta()
-          .onClick(() => {
-            void this.plugin.connectAndUnlock();
-          }),
-      )
-      .addButton((button) =>
-        button.setButtonText('锁定').onClick(() => {
-          void this.plugin.lock();
-        }),
-      );
+      .addText((text) => text.setValue(this.plugin.settings.vaultId).setDisabled(true));
 
     new Setting(containerEl)
       .setName('设备名')
@@ -119,14 +175,12 @@ export class ObsremoteSettingTab extends PluginSettingTab {
       .setName('事件去抖（毫秒）')
       .setDesc('本地文件 modify 事件后等待多久上传，默认 800')
       .addText((text) =>
-        text
-          .setValue(String(this.plugin.settings.debounceMs))
-          .onChange(async (value) => {
-            const n = Number.parseInt(value, 10);
-            if (!Number.isFinite(n) || n < 0) return;
-            this.plugin.settings.debounceMs = n;
-            await this.plugin.saveSettings();
-          }),
+        text.setValue(String(this.plugin.settings.debounceMs)).onChange(async (value) => {
+          const n = Number.parseInt(value, 10);
+          if (!Number.isFinite(n) || n < 0) return;
+          this.plugin.settings.debounceMs = n;
+          await this.plugin.saveSettings();
+        }),
       );
 
     new Setting(containerEl)
@@ -141,5 +195,27 @@ export class ObsremoteSettingTab extends PluginSettingTab {
             await this.plugin.saveSettings();
           }),
       );
+  }
+
+  private renderStatusCard(containerEl: HTMLElement, state: ConnectionState): void {
+    const settings = this.plugin.settings;
+    const card = containerEl.createDiv({ cls: `obsremote-card obsremote-tone-${state.tone}` });
+    const head = card.createDiv({ cls: 'obsremote-card-head' });
+    head.createSpan({ cls: 'obsremote-dot' });
+    head.createSpan({ cls: 'obsremote-card-label', text: state.label });
+    card.createDiv({ cls: 'obsremote-card-detail', text: state.detail });
+
+    const meta = card.createDiv({ cls: 'obsremote-meta' });
+    meta.createSpan({ text: `Hub: ${settings.hubUrl.trim() || '—'}` });
+    if (settings.vaultId) {
+      meta.createSpan({ text: ' · ' });
+      const vault = meta.createSpan({ text: `vault: ${shortId(settings.vaultId)}` });
+      vault.title = settings.vaultId;
+    }
+    if (settings.deviceId) {
+      meta.createSpan({ text: ' · ' });
+      const device = meta.createSpan({ text: `设备: ${shortId(settings.deviceId)}` });
+      device.title = settings.deviceId;
+    }
   }
 }
