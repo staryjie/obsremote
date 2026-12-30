@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -439,4 +440,28 @@ func keys(m map[string][]byte) []string {
 func sha256Hex(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
+}
+
+// 回归测试：容器里 data_dir=/data，其父目录 / 不可写；恢复临时目录不能建在父目录。
+func TestRestoreWorksWhenParentDirIsNotWritable(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("需要非 root 且支持 chmod 的 Unix 环境")
+	}
+	root := t.TempDir()
+	dataDir := filepath.Join(root, "data")
+	st, _ := seedData(t, dataDir)
+	_ = st.Close()
+	now := time.Date(2026, 12, 30, 16, 0, 0, 0, time.UTC)
+	backupPath := filepath.Join(root, "b.tar.gz")
+	if _, err := Create(dataDir, backupPath, now, "test"); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := os.Chmod(root, 0o555); err != nil {
+		t.Fatalf("chmod parent: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(root, 0o755) })
+	if _, err := Restore(dataDir, backupPath, now.Add(time.Hour)); err != nil {
+		t.Fatalf("Restore must not create temp dirs in the parent of data_dir: %v", err)
+	}
+	checkRestored(t, dataDir)
 }

@@ -108,7 +108,7 @@ docker compose exec hub obsremote-hub admin backup -out /data/backups/obsremote-
 
 ```bash
 docker compose stop hub
-docker compose run --rm --no-deps hub obsremote-hub admin backup -out /data/backups/obsremote-$(date -u +%Y%m%d-%H%M%S).tar.gz
+docker compose run --rm --no-deps hub admin backup -out /data/backups/obsremote-$(date -u +%Y%m%d-%H%M%S).tar.gz
 docker compose start hub
 ```
 
@@ -127,7 +127,7 @@ docker compose start hub
 
 ```bash
 docker compose stop hub
-docker compose run --rm --no-deps hub obsremote-hub admin restore -from /data/backups/obsremote-20261230-160000.tar.gz -yes
+docker compose run --rm --no-deps hub admin restore -from /data/backups/obsremote-20261230-160000.tar.gz -yes
 docker compose start hub
 docker compose ps
 curl -fsS https://$OBSREMOTE_DOMAIN/readyz
@@ -161,7 +161,7 @@ curl -fsS https://$OBSREMOTE_DOMAIN/readyz
 ```bash
 cd /opt/obsremote/deploy
 docker compose stop hub
-docker compose run --rm --no-deps hub obsremote-hub admin restore -from /data/backups/pre-upgrade-XXXX.tar.gz -yes
+docker compose run --rm --no-deps hub admin restore -from /data/backups/pre-upgrade-XXXX.tar.gz -yes
 cd .. && git checkout <旧版本 tag> && cd deploy
 docker compose up -d --build
 curl -fsS https://$OBSREMOTE_DOMAIN/readyz
@@ -202,8 +202,8 @@ docker compose exec hub obsremote-hub admin vault list   # 确认数据可见
 | hub 写入 `/data` 报 permission denied | Linux 上执行 `sudo chown -R 10001:10001 <数据目录>` |
 | hub healthcheck 一直不健康 | `docker compose logs hub`；检查数据目录权限、磁盘空间、`/readyz` 返回值 |
 | 插件连不上 Hub | 用 `curl -fsS https://域名/healthz` 确认；插件 Hub 地址填 `https://域名`（不带端口/路径）；再看 `docker compose logs caddy hub` |
-| 备份文件找不到 / 恢复报文件不存在 | 容器内路径：备份放 `$OBSREMOTE_DATA_PATH/backups/` 即容器 `/data/backups/`；或 `docker compose run --rm --no-deps -v <宿主机目录>:/backup hub ... -from /backup/xxx.tar.gz` |
-| admin 命令不存在 | 在 `deploy/` 目录执行，且 `docker compose exec hub obsremote-hub admin ...`（命令名 `obsremote-hub`） |
+| 备份文件找不到 / 恢复报文件不存在 | 容器内路径：备份放 `$OBSREMOTE_DATA_PATH/backups/` 即容器 `/data/backups/`；或 `docker compose run --rm --no-deps -v <宿主机目录>:/backup hub admin restore -from /backup/xxx.tar.gz -yes` |
+| admin 命令不存在 / 参数不对 | 在 `deploy/` 目录执行。`docker compose exec hub obsremote-hub admin ...` 要写完整命令名；`docker compose run ... hub admin ...` 不用写（镜像 ENTRYPOINT 已是 `obsremote-hub`，重复写会变成启动服务） |
 | 恢复后客户端提示重同步 | 正常：设备列表与事件序列来自备份时刻，客户端重连后按事件补齐/对账即可 |
 
 ## 13. 安全基线

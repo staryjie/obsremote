@@ -171,7 +171,8 @@ func Restore(dataDir, inPath string, now time.Time) (RestoreSummary, error) {
 		return RestoreSummary{}, err
 	}
 
-	tmp, err := os.MkdirTemp(filepath.Dir(absData), ".obsremote-restore-*")
+	// 临时目录必须放在 data_dir 内：容器里 data_dir=/data 的父目录（/）对 app 用户不可写。
+	tmp, err := os.MkdirTemp(absData, ".obsremote-restore-*")
 	if err != nil {
 		return RestoreSummary{}, fmt.Errorf("create restore temp dir: %w", err)
 	}
