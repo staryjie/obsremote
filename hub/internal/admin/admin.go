@@ -26,7 +26,8 @@ const usageText = `用法:
   obsremote-hub admin pairing list   [-config path] [-vault <vault_id>]
   obsremote-hub admin device list    [-config path] [-vault <vault_id>]
   obsremote-hub admin device revoke  [-config path] -device-id <device_id>
-  obsremote-hub admin gc             [-config path]
+  obsremote-hub admin gc             [-config path] [-window-days N] [-max-revisions-per-file N]
+                                     [-events-retention-days N] [-max-events-per-vault N]
 `
 
 // Run 执行 admin 子命令并返回进程退出码。
@@ -43,12 +44,60 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	case "device":
 		return runDevice(args[1:], stdout, stderr)
 	case "gc":
-		fmt.Fprintln(stderr, "gc: 尚未实现（计划 M5）")
-		return 2
+		return runGC(args[1:], stdout, stderr)
 	default:
 		fmt.Fprint(stderr, usageText)
 		return 2
 	}
+}
+
+// runGC 按保留策略清理过期修订、孤立 blob 元数据与过期事件。
+// 各 -xxx 覆盖项为 0 时使用配置文件里的值；为负数时表示该项不限制。
+func runGC(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("gc", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", "", "config yaml path")
+	windowDays := fs.Int("window-days", 0, "修订保留窗口天数（0=用配置，负数=不限制）")
+	maxRevisions := fs.Int("max-revisions-per-file", 0, "每文件最多保留的历史修订数（0=用配置，负数=不限制）")
+	eventsRetention := fs.Int("events-retention-days", 0, "事件保留天数（0=用配置，负数=不限制）")
+	maxEvents := fs.Int("max-events-per-vault", 0, "每 vault 事件数上限（0=用配置，负数=不限制）")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	st, cfg, err := openStore(*configPath)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	defer func() { _ = st.Close() }()
+	retention := store.RetentionPolicy{
+		WindowDays:          cfg.Retention.WindowDays,
+		MaxRevisionsPerFile: cfg.Retention.MaxRevisionsPerFile,
+	}
+	if *windowDays != 0 {
+		retention.WindowDays = *windowDays
+	}
+	if *maxRevisions != 0 {
+		retention.MaxRevisionsPerFile = *maxRevisions
+	}
+	events := store.EventsPolicy{
+		RetentionDays:     cfg.Events.RetentionDays,
+		MaxEventsPerVault: cfg.Events.MaxEventsPerVault,
+	}
+	if *eventsRetention != 0 {
+		events.RetentionDays = *eventsRetention
+	}
+	if *maxEvents != 0 {
+		events.MaxEventsPerVault = *maxEvents
+	}
+	counts, err := st.GC(time.Now().UnixMilli(), retention, events)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "revisions=%d revision_parents=%d blobs=%d events=%d\n",
+		counts.Revisions, counts.RevisionParents, counts.Blobs, counts.Events)
+	return 0
 }
 
 func openStore(configPath string) (*store.Store, *config.Config, error) {

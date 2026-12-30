@@ -275,3 +275,190 @@ func TestDeleteVaultCascades(t *testing.T) {
 		t.Fatalf("v2 files = (%d, %v)", filesLeft, err)
 	}
 }
+
+// ---------- GC ----------
+
+const gcDay = int64(24 * 3600 * 1000)
+
+func seedGCRevision(t *testing.T, st *Store, revID, vaultID, fileID string, seq int, createdAt int64) {
+	t.Helper()
+	if _, err := st.db.Exec(`INSERT INTO revisions(rev_id, vault_id, file_id, device_id, created_at, seq, blob_id, manifest_blob_id, ciphertext_bytes)
+		VALUES (?,?,?,?,?,?,?,?,1)`, revID, vaultID, fileID, "dev-1", createdAt, seq, "blob-"+revID, "man-"+revID); err != nil {
+		t.Fatalf("seed revision %s: %v", revID, err)
+	}
+}
+
+func seedGCParent(t *testing.T, st *Store, revID, parentID string) {
+	t.Helper()
+	if _, err := st.db.Exec(`INSERT INTO revision_parents(rev_id, parent_rev_id) VALUES (?, ?)`, revID, parentID); err != nil {
+		t.Fatalf("seed parent %s->%s: %v", revID, parentID, err)
+	}
+}
+
+func seedGCBlob(t *testing.T, st *Store, blobID, vaultID string, refcount int) {
+	t.Helper()
+	if _, err := st.db.Exec(`INSERT INTO blobs(blob_id, vault_id, size, created_at, refcount) VALUES (?,?,10,1,?)`,
+		blobID, vaultID, refcount); err != nil {
+		t.Fatalf("seed blob %s: %v", blobID, err)
+	}
+}
+
+func seedGCEvent(t *testing.T, st *Store, vaultID, kind string, createdAt int64) {
+	t.Helper()
+	if _, err := st.db.Exec(`INSERT INTO events(vault_id, kind, created_at) VALUES (?,?,?)`,
+		vaultID, kind, createdAt); err != nil {
+		t.Fatalf("seed event: %v", err)
+	}
+}
+
+func TestGCPrunesExpiredRevisionsAndOrphanBlobs(t *testing.T) {
+	st, _ := openTemp(t)
+	defer func() { _ = st.Close() }()
+	now := int64(1_000_000_000_000)
+
+	seedGCRevision(t, st, "r1", "v1", "f1", 1, now-40*gcDay) // 过期非 head → 删
+	seedGCRevision(t, st, "r2", "v1", "f1", 2, now-20*gcDay)
+	seedGCRevision(t, st, "r3", "v1", "f1", 3, now-3600*1000) // head → 留
+	seedGCParent(t, st, "r2", "r1")
+	seedGCParent(t, st, "r3", "r2")
+
+	seedGCBlob(t, st, "blob-r1", "v1", 1) // 引用随 r1 消失 → 0 引用，删
+	seedGCBlob(t, st, "blob-r2", "v1", 1)
+	seedGCBlob(t, st, "blob-r3", "v1", 1)
+	seedGCBlob(t, st, "blob-orphan", "v1", 0) // 已无引用 → 删
+
+	seedGCEvent(t, st, "v1", "old", now-10*gcDay)
+	seedGCEvent(t, st, "v1", "recent-1", now-2*gcDay)
+	seedGCEvent(t, st, "v1", "recent-2", now-3600*1000)
+
+	counts, err := st.GC(now,
+		RetentionPolicy{WindowDays: 30, MaxRevisionsPerFile: 50},
+		EventsPolicy{RetentionDays: 7, MaxEventsPerVault: 100})
+	if err != nil {
+		t.Fatalf("gc: %v", err)
+	}
+	want := GCCounts{Revisions: 1, RevisionParents: 1, Blobs: 2, Events: 1}
+	if counts != want {
+		t.Fatalf("counts = %+v, want %+v", counts, want)
+	}
+
+	var revs int
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM revisions WHERE rev_id IN ('r2','r3')`).Scan(&revs); err != nil || revs != 2 {
+		t.Fatalf("remaining revs = (%d, %v)", revs, err)
+	}
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM revisions WHERE rev_id = 'r1'`).Scan(&revs); err != nil || revs != 0 {
+		t.Fatalf("r1 should be gone: (%d, %v)", revs, err)
+	}
+	var parents int
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM revision_parents`).Scan(&parents); err != nil || parents != 1 {
+		t.Fatalf("remaining parents = (%d, %v)", parents, err)
+	}
+	var blobs int
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM blobs`).Scan(&blobs); err != nil || blobs != 2 {
+		t.Fatalf("remaining blobs = (%d, %v)", blobs, err)
+	}
+	var refcount int
+	if err := st.db.QueryRow(`SELECT refcount FROM blobs WHERE blob_id = 'blob-r2'`).Scan(&refcount); err != nil || refcount != 1 {
+		t.Fatalf("blob-r2 refcount = (%d, %v)", refcount, err)
+	}
+	var events int
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM events`).Scan(&events); err != nil || events != 2 {
+		t.Fatalf("remaining events = (%d, %v)", events, err)
+	}
+}
+
+func TestGCRetainsHeadsAndCapsHistory(t *testing.T) {
+	st, _ := openTemp(t)
+	defer func() { _ = st.Close() }()
+	now := int64(1_000_000_000_000)
+
+	// f1：链 r1..r5 全在窗口内，max=2 → 留 r5(head)+r4+r3，删 r1、r2
+	for i, id := range []string{"r1", "r2", "r3", "r4", "r5"} {
+		seedGCRevision(t, st, id, "v1", "f1", i+1, now-2*gcDay)
+	}
+	seedGCParent(t, st, "r2", "r1")
+	seedGCParent(t, st, "r3", "r2")
+	seedGCParent(t, st, "r4", "r3")
+	seedGCParent(t, st, "r5", "r4")
+
+	// f2：两个 head（h1 很老、h2 新），都要保留
+	seedGCRevision(t, st, "h1", "v1", "f2", 1, now-50*gcDay)
+	seedGCRevision(t, st, "h2", "v1", "f2", 2, now-3600*1000)
+
+	seedGCEvent(t, st, "v1", "e1", now-100*gcDay)
+
+	counts, err := st.GC(now,
+		RetentionPolicy{WindowDays: 30, MaxRevisionsPerFile: 2},
+		EventsPolicy{RetentionDays: 0, MaxEventsPerVault: 0})
+	if err != nil {
+		t.Fatalf("gc: %v", err)
+	}
+	if counts.Revisions != 2 || counts.RevisionParents != 2 {
+		t.Fatalf("counts = %+v", counts)
+	}
+	if counts.Events != 0 {
+		t.Fatalf("events should be untouched with 0 policy, got %+v", counts)
+	}
+	for _, want := range []string{"r3", "r4", "r5", "h1", "h2"} {
+		var n int
+		if err := st.db.QueryRow(`SELECT COUNT(*) FROM revisions WHERE rev_id = ?`, want).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("revision %s should remain: (%d, %v)", want, n, err)
+		}
+	}
+	for _, gone := range []string{"r1", "r2"} {
+		var n int
+		if err := st.db.QueryRow(`SELECT COUNT(*) FROM revisions WHERE rev_id = ?`, gone).Scan(&n); err != nil || n != 0 {
+			t.Fatalf("revision %s should be deleted: (%d, %v)", gone, n, err)
+		}
+	}
+	var events int
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM events`).Scan(&events); err != nil || events != 1 {
+		t.Fatalf("events = (%d, %v)", events, err)
+	}
+}
+
+func TestGCEventsCapAndUnlimitedPolicy(t *testing.T) {
+	st, _ := openTemp(t)
+	defer func() { _ = st.Close() }()
+	now := int64(1_000_000_000_000)
+
+	for i := 0; i < 5; i++ {
+		seedGCEvent(t, st, "v1", "e", now-int64(i)*1000)
+		seedGCEvent(t, st, "v2", "e", now-int64(i)*1000)
+	}
+	seedGCRevision(t, st, "r1", "v1", "f1", 1, now-100*gcDay)
+	seedGCRevision(t, st, "r2", "v1", "f1", 2, now-3600*1000)
+	seedGCParent(t, st, "r2", "r1")
+
+	// 不设限：什么都不删
+	counts, err := st.GC(now,
+		RetentionPolicy{WindowDays: -1, MaxRevisionsPerFile: -1},
+		EventsPolicy{RetentionDays: -1, MaxEventsPerVault: -1})
+	if err != nil {
+		t.Fatalf("gc unlimited: %v", err)
+	}
+	if (counts != GCCounts{}) {
+		t.Fatalf("unlimited gc counts = %+v", counts)
+	}
+	var events int
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM events`).Scan(&events); err != nil || events != 10 {
+		t.Fatalf("events after unlimited = (%d, %v)", events, err)
+	}
+
+	// 每个 vault 事件上限 3 → 各删 2 条（共 4）
+	counts, err = st.GC(now,
+		RetentionPolicy{WindowDays: -1, MaxRevisionsPerFile: -1},
+		EventsPolicy{RetentionDays: -1, MaxEventsPerVault: 3})
+	if err != nil {
+		t.Fatalf("gc cap: %v", err)
+	}
+	if counts.Events != 4 {
+		t.Fatalf("capped events = %+v", counts)
+	}
+	for _, v := range []string{"v1", "v2"} {
+		var n int
+		if err := st.db.QueryRow(`SELECT COUNT(*) FROM events WHERE vault_id = ?`, v).Scan(&n); err != nil || n != 3 {
+			t.Fatalf("%s events = (%d, %v)", v, n, err)
+		}
+	}
+}

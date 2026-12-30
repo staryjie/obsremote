@@ -19,6 +19,7 @@ type Events struct {
 
 type Auth struct {
 	PairingTTLSeconds int `mapstructure:"pairing_ttl_seconds"`
+	RedeemPerMinute   int `mapstructure:"redeem_per_minute"`
 }
 
 type Limits struct {
@@ -44,6 +45,7 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("events.retention_days", 7)
 	v.SetDefault("events.max_events_per_vault", 100000)
 	v.SetDefault("auth.pairing_ttl_seconds", 600)
+	v.SetDefault("auth.redeem_per_minute", 10)
 	v.SetDefault("limits.max_blob_bytes", 512*1024*1024)
 
 	v.SetEnvPrefix("OBSREMOTE")

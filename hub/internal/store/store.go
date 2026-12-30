@@ -2,6 +2,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"embed"
 	"errors"
@@ -53,6 +54,11 @@ func Open(path string) (*Store, error) {
 }
 
 func (s *Store) Close() error { return s.db.Close() }
+
+// Ping 检查数据库连通性（/readyz 用）。
+func (s *Store) Ping(ctx context.Context) error {
+	return s.db.PingContext(ctx)
+}
 
 func (s *Store) migrate() error {
 	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -396,6 +402,199 @@ func (s *Store) DeleteVault(vaultID string) (DeleteCounts, error) {
 	}
 	if err := tx.Commit(); err != nil {
 		return c, fmt.Errorf("commit delete vault: %w", err)
+	}
+	return c, nil
+}
+
+// ---------- 保留策略与 GC ----------
+
+const dayMillis = int64(24 * time.Hour / time.Millisecond)
+
+// RetentionPolicy 描述修订保留策略（对应 config.retention）。
+// WindowDays/MaxRevisionsPerFile <= 0 表示该项不设限。
+type RetentionPolicy struct {
+	WindowDays          int
+	MaxRevisionsPerFile int
+}
+
+// EventsPolicy 描述事件保留策略（对应 config.events）。<= 0 表示不设限。
+type EventsPolicy struct {
+	RetentionDays     int
+	MaxEventsPerVault int
+}
+
+// GCCounts 是一次 GC 清理的记录行数。
+type GCCounts struct {
+	Revisions       int64
+	RevisionParents int64
+	Blobs           int64
+	Events          int64
+}
+
+// GC 按保留策略清理历史修订、孤立 blob 元数据与过期事件。
+// 每个文件的 head（不被任何修订作为父的修订）恒保留；其余历史修订只保留窗口内且
+// 数量不超过 MaxRevisionsPerFile 的最新若干个（seq 从新到旧计数）。
+// 修订删除后会删除指向已删修订的父子边、按引用重算 blobs.refcount 并删除 0 引用的
+// blob 元数据行（磁盘上的 blob 文件由 blob 存储层负责，本方法不触碰文件系统）。
+// 事件先按 RetentionDays 删过期行，再按 MaxEventsPerVault 每 vault 只保留最新若干条。
+func (s *Store) GC(nowMs int64, retention RetentionPolicy, events EventsPolicy) (GCCounts, error) {
+	var c GCCounts
+	tx, err := s.db.Begin()
+	if err != nil {
+		return c, fmt.Errorf("begin gc: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// 先读完全部数据再执行删除（同一事务连接上避免边读边写）。
+	headRows, err := tx.Query(`SELECT DISTINCT parent_rev_id FROM revision_parents`)
+	if err != nil {
+		return c, fmt.Errorf("gc read parents: %w", err)
+	}
+	// hasChildren 记录被别的修订当作父的修订；不在其中的修订就是 head。
+	hasChildren := make(map[string]bool)
+	for headRows.Next() {
+		var id string
+		if err := headRows.Scan(&id); err != nil {
+			_ = headRows.Close()
+			return c, fmt.Errorf("gc scan parent: %w", err)
+		}
+		hasChildren[id] = true
+	}
+	if err := headRows.Err(); err != nil {
+		_ = headRows.Close()
+		return c, fmt.Errorf("gc read parents: %w", err)
+	}
+	_ = headRows.Close()
+
+	type revInfo struct {
+		revID     string
+		seq       int64
+		createdAt int64
+	}
+	revRows, err := tx.Query(`SELECT vault_id, file_id, rev_id, seq, created_at FROM revisions
+		ORDER BY vault_id, file_id, seq DESC, rev_id DESC`)
+	if err != nil {
+		return c, fmt.Errorf("gc read revisions: %w", err)
+	}
+	groups := make(map[string][]revInfo)
+	for revRows.Next() {
+		var vaultID, fileID string
+		var ri revInfo
+		if err := revRows.Scan(&vaultID, &fileID, &ri.revID, &ri.seq, &ri.createdAt); err != nil {
+			_ = revRows.Close()
+			return c, fmt.Errorf("gc scan revision: %w", err)
+		}
+		key := vaultID + "\x00" + fileID
+		groups[key] = append(groups[key], ri)
+	}
+	if err := revRows.Err(); err != nil {
+		_ = revRows.Close()
+		return c, fmt.Errorf("gc read revisions: %w", err)
+	}
+	_ = revRows.Close()
+
+	cutoff := int64(0)
+	if retention.WindowDays > 0 {
+		cutoff = nowMs - int64(retention.WindowDays)*dayMillis
+	}
+	var toDelete []string
+	for _, revs := range groups {
+		keptNonHead := 0
+		for _, r := range revs {
+			if !hasChildren[r.revID] {
+				continue // head 恒保留
+			}
+			recent := retention.WindowDays <= 0 || r.createdAt >= cutoff
+			if recent && (retention.MaxRevisionsPerFile <= 0 || keptNonHead < retention.MaxRevisionsPerFile) {
+				keptNonHead++
+				continue
+			}
+			toDelete = append(toDelete, r.revID)
+		}
+	}
+	for _, id := range toDelete {
+		res, err := tx.Exec(`DELETE FROM revisions WHERE rev_id = ?`, id)
+		if err != nil {
+			return c, fmt.Errorf("gc delete revision: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return c, fmt.Errorf("gc delete revision: %w", err)
+		}
+		c.Revisions += n
+	}
+
+	res, err := tx.Exec(`DELETE FROM revision_parents
+		WHERE rev_id NOT IN (SELECT rev_id FROM revisions)
+		   OR parent_rev_id NOT IN (SELECT rev_id FROM revisions)`)
+	if err != nil {
+		return c, fmt.Errorf("gc delete revision parents: %w", err)
+	}
+	if c.RevisionParents, err = res.RowsAffected(); err != nil {
+		return c, fmt.Errorf("gc delete revision parents: %w", err)
+	}
+
+	if _, err := tx.Exec(`UPDATE blobs SET refcount =
+		(SELECT COUNT(*) FROM revisions r WHERE r.blob_id = blobs.blob_id)
+		+ (SELECT COUNT(*) FROM revisions r2 WHERE r2.manifest_blob_id = blobs.blob_id)`); err != nil {
+		return c, fmt.Errorf("gc recompute refcount: %w", err)
+	}
+	res, err = tx.Exec(`DELETE FROM blobs WHERE refcount = 0`)
+	if err != nil {
+		return c, fmt.Errorf("gc delete blobs: %w", err)
+	}
+	if c.Blobs, err = res.RowsAffected(); err != nil {
+		return c, fmt.Errorf("gc delete blobs: %w", err)
+	}
+
+	if events.RetentionDays > 0 {
+		cut := nowMs - int64(events.RetentionDays)*dayMillis
+		res, err = tx.Exec(`DELETE FROM events WHERE created_at < ?`, cut)
+		if err != nil {
+			return c, fmt.Errorf("gc delete events: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return c, fmt.Errorf("gc delete events: %w", err)
+		}
+		c.Events += n
+	}
+	if events.MaxEventsPerVault > 0 {
+		vaultRows, err := tx.Query(`SELECT DISTINCT vault_id FROM events`)
+		if err != nil {
+			return c, fmt.Errorf("gc read event vaults: %w", err)
+		}
+		var vaults []string
+		for vaultRows.Next() {
+			var v string
+			if err := vaultRows.Scan(&v); err != nil {
+				_ = vaultRows.Close()
+				return c, fmt.Errorf("gc scan event vault: %w", err)
+			}
+			vaults = append(vaults, v)
+		}
+		if err := vaultRows.Err(); err != nil {
+			_ = vaultRows.Close()
+			return c, fmt.Errorf("gc read event vaults: %w", err)
+		}
+		_ = vaultRows.Close()
+		for _, v := range vaults {
+			res, err := tx.Exec(`DELETE FROM events WHERE vault_id = ?
+				AND seq NOT IN (SELECT seq FROM events WHERE vault_id = ? ORDER BY seq DESC LIMIT ?)`,
+				v, v, events.MaxEventsPerVault)
+			if err != nil {
+				return c, fmt.Errorf("gc cap events: %w", err)
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return c, fmt.Errorf("gc cap events: %w", err)
+			}
+			c.Events += n
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return c, fmt.Errorf("commit gc: %w", err)
 	}
 	return c, nil
 }

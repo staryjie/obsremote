@@ -402,7 +402,8 @@ obsremote/
 
 ## 7. Hub 服务端设计
 
-- **HTTP**：Gin；中间件：鉴权（Bearer）、限速、请求体大小上限（blob 上传，如 512 MiB 可配）、结构化日志（zap，不打印敏感字段）。
+- **HTTP**：Gin；中间件：请求 ID（`X-Request-Id` 透传/生成）、访问日志（zap 结构化：方法、路由模板、状态码、耗时、客户端 IP、请求 ID，**不记录**请求体、`Authorization` 与配对码）、panic 恢复、鉴权（Bearer）、限速、请求体大小上限（blob 上传，如 512 MiB 可配）。
+- **运维探针**：`/healthz` 存活（版本 + 协议版本，不依赖存储）；`/readyz` 就绪（检查 SQLite 连通，失败返回 503）。
 - **SQLite 驱动**：优先 `modernc.org/sqlite`（纯 Go，免 CGO，便于静态构建/Docker 小镜像）；如遇性能问题再评估 `mattn/go-sqlite3`。
 - **迁移**：`migrations/*.sql`，启动时检查版本并执行；`schema_migrations` 记录。
 - **管理 CLI**（同一二进制）：
@@ -413,7 +414,7 @@ obsremote/
   - `obsremote-hub admin pairing list [-vault <id>]` → 配对码状态（active/used/expired）
   - `obsremote-hub admin device list [-vault <id>]` → 设备与吊销状态
   - `obsremote-hub admin device revoke -device-id <id>`
-  - `obsremote-hub admin gc`
+  - `obsremote-hub admin gc [-window-days N] [-max-revisions-per-file N] [-events-retention-days N] [-max-events-per-vault N]` → 按保留策略清理历史修订、孤立 blob 元数据与过期事件（各参数 0=用配置文件值，负数=该项不限制）
 - **配置**：YAML（Viper）+ env 覆盖；关键项见 §7.3。
 - **日志**：zap JSON；禁止打印 token / 配对码 / 密文。
 
@@ -424,9 +425,11 @@ obsremote/
 - 强制 HTTPS（Caddy 自动签发）；内网自签 + 指纹固定作为后续可选项。
 
 ### 7.2 保留与 GC
-- `retention.window_days=30`、`retention.max_revisions_per_file=50`；每个文件的 head 恒保留。
-- `events.retention_days=7`、`events.max_events_per_vault=100000`。
-- 每日 GC + 手动 `admin gc`。
+- `retention.window_days=30`、`retention.max_revisions_per_file=50`；每个文件的全部 head（不被任何修订作为父的修订）恒保留，其余历史修订只保留“窗口内且数量不超过上限”的最新若干个（按 `seq` 从新到旧计数）。
+- `events.retention_days=7`、`events.max_events_per_vault=100000`；先按时间删过期事件，再按每 vault 数量上限只留最新若干条。
+- GC 同时清理：已删修订的父子边、按引用重算 `blobs.refcount` 后 0 引用的 blob 元数据行（blob 磁盘文件由 M2 blob 存储层负责清理）。
+- 每日自动 GC（Hub 进程内每 24 小时一次，结果写结构化日志）+ 手动 `admin gc`（可带上面的覆盖参数）。
+- 限速：配对码兑换按客户端 IP 固定窗口限速，`auth.redeem_per_minute` 可配（默认 10），超限返回 429 `rate_limited`；过期桶在 bucket 数超过 1024 时清扫。
 
 ### 7.3 配置示意
 ```yaml
@@ -440,6 +443,7 @@ events:
   max_events_per_vault: 100000
 auth:
   pairing_ttl_seconds: 600
+  redeem_per_minute: 10
 limits:
   max_blob_bytes: 536870912
 ```
@@ -489,7 +493,7 @@ limits:
 - **M2 单设备同步**：上传/下载、SQLite/blob、路径索引、排除规则、手动同步命令。
 - **M3 实时事件**：WS 广播/重连/游标/全量对账、状态栏。
 - **M4 冲突处理**：三方合并 + 冲突副本 + rename/delete 冲突。
-- **M5 历史与回滚**：修订列表、恢复、保留策略 GC。
+- **M5 历史与回滚**：修订列表、恢复（保留策略 GC 已提前到 M1 收尾阶段实现）。
 - **M6 部署**：Docker Compose + Caddy + 文档 + 备份指南。
 - 后续：移动端、CDC 分块、笔记 CRDT 协同。
 

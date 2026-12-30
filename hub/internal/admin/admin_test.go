@@ -134,14 +134,33 @@ func TestRunDeviceRevoke(t *testing.T) {
 }
 
 func TestRunGcAndUsage(t *testing.T) {
+	cfgPath, _ := writeConfig(t)
 	var out, errBuf bytes.Buffer
-	if code := Run([]string{"gc"}, &out, &errBuf); code != 2 {
-		t.Fatalf("gc exit = %d", code)
+	if code := Run([]string{"gc", "-config", cfgPath}, &out, &errBuf); code != 0 {
+		t.Fatalf("gc exit = %d stderr = %s", code, errBuf.String())
 	}
-	if !strings.Contains(errBuf.String(), "M5") {
-		t.Fatalf("gc stderr = %q", errBuf.String())
+	if out.String() != "revisions=0 revision_parents=0 blobs=0 events=0\n" {
+		t.Fatalf("gc stdout = %q", out.String())
+	}
+
+	// 覆盖参数能正常解析
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"gc", "-config", cfgPath,
+		"-window-days", "7", "-max-revisions-per-file", "-1",
+		"-events-retention-days", "0", "-max-events-per-vault", "100"}, &out, &errBuf); code != 0 {
+		t.Fatalf("gc with flags exit = %d stderr = %s", code, errBuf.String())
+	}
+	if out.String() != "revisions=0 revision_parents=0 blobs=0 events=0\n" {
+		t.Fatalf("gc with flags stdout = %q", out.String())
+	}
+
+	errBuf.Reset()
+	if code := Run([]string{"gc", "-nope"}, &out, &errBuf); code != 2 {
+		t.Fatalf("gc bad flag exit = %d", code)
 	}
 	errBuf.Reset()
+	out.Reset()
 	if code := Run(nil, &out, &errBuf); code != 2 {
 		t.Fatalf("no args exit = %d", code)
 	}

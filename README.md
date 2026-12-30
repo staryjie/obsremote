@@ -35,7 +35,8 @@ go run ./cmd/obsremote-hub
 go run ./cmd/obsremote-hub admin vault create
 # 其它：admin vault list、admin vault delete -vault <id> -yes（只清数据库记录）、
 #       admin pairing create -vault <id> [-ttl 秒]、admin pairing list [-vault <id>]、
-#       admin device list [-vault <id>]、admin device revoke -device-id <id>、admin gc（未实现）
+#       admin device list [-vault <id>]、admin device revoke -device-id <id>、
+#       admin gc [-window-days N] [-max-revisions-per-file N] [-events-retention-days N] [-max-events-per-vault N]
 
 # 部署（需要 Docker，设置域名后自动 HTTPS）
 $env:OBSREMOTE_DOMAIN = "sync.example.com"

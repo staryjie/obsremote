@@ -5,6 +5,9 @@ import (
 	"time"
 )
 
+// DefaultRedeemPerMinute 是配对码兑换接口的默认每 IP 每分钟上限。
+const DefaultRedeemPerMinute = 10
+
 // Limiter 是按 key（通常是客户端 IP）计数的固定窗口限速器，用于配对码兑换等敏感接口。
 type Limiter struct {
 	mu      sync.Mutex

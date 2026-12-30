@@ -20,7 +20,6 @@ const (
 	ctxKeyDeviceID = "obsremote.device_id"
 	ctxKeyVaultID  = "obsremote.vault_id"
 
-	defaultRedeemLimit  = 10
 	defaultRedeemWindow = time.Minute
 
 	minKdfMemKib = 8 * 1024
@@ -48,11 +47,11 @@ func NewRouter(d Deps) *gin.Engine {
 		d.Logger = zap.NewNop()
 	}
 	if d.RedeemLimiter == nil {
-		d.RedeemLimiter = NewLimiter(defaultRedeemLimit, defaultRedeemWindow, d.Now)
+		d.RedeemLimiter = NewLimiter(DefaultRedeemPerMinute, defaultRedeemWindow, d.Now)
 	}
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
-	r.Use(gin.Recovery())
+	r.Use(requestID(), accessLog(d.Logger), recovery(d.Logger))
 
 	r.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{
@@ -60,6 +59,19 @@ func NewRouter(d Deps) *gin.Engine {
 			"version":         d.Version,
 			"protocolVersion": 1,
 		})
+	})
+
+	// /readyz 检查数据库连通性，供编排系统判断是否可以把流量切进来。
+	r.GET("/readyz", func(c *gin.Context) {
+		if d.Store == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "unavailable"})
+			return
+		}
+		if err := d.Store.Ping(c.Request.Context()); err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "unavailable"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"status": "ok"})
 	})
 
 	api := r.Group("/api/v1")

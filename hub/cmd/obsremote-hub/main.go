@@ -50,7 +50,17 @@ func main() {
 	}
 	defer func() { _ = st.Close() }()
 
-	router := httpapi.NewRouter(httpapi.Deps{Version: version, Logger: logger, Store: st})
+	redeemPerMinute := cfg.Auth.RedeemPerMinute
+	if redeemPerMinute <= 0 {
+		redeemPerMinute = httpapi.DefaultRedeemPerMinute
+	}
+	router := httpapi.NewRouter(httpapi.Deps{
+		Version:       version,
+		Logger:        logger,
+		Store:         st,
+		Now:           time.Now,
+		RedeemLimiter: httpapi.NewLimiter(redeemPerMinute, time.Minute, time.Now),
+	})
 	srv := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           router,
@@ -59,6 +69,37 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// 每日自动 GC：清理过期历史修订、孤立 blob 元数据与过期事件。
+	retention := store.RetentionPolicy{
+		WindowDays:          cfg.Retention.WindowDays,
+		MaxRevisionsPerFile: cfg.Retention.MaxRevisionsPerFile,
+	}
+	events := store.EventsPolicy{
+		RetentionDays:     cfg.Events.RetentionDays,
+		MaxEventsPerVault: cfg.Events.MaxEventsPerVault,
+	}
+	go func() {
+		ticker := time.NewTicker(24 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				counts, err := st.GC(time.Now().UnixMilli(), retention, events)
+				if err != nil {
+					logger.Error("daily gc failed", zap.Error(err))
+					continue
+				}
+				logger.Info("daily gc done",
+					zap.Int64("revisions", counts.Revisions),
+					zap.Int64("revision_parents", counts.RevisionParents),
+					zap.Int64("blobs", counts.Blobs),
+					zap.Int64("events", counts.Events))
+			}
+		}
+	}()
 
 	errc := make(chan error, 1)
 	go func() {
