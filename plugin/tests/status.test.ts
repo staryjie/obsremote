@@ -48,6 +48,27 @@ describe('connectionState', () => {
     expect(state.text).toBe('obsremote: 连接中…');
   });
 
+  it('同步中显示同步文案（优先于错误与已解锁）', () => {
+    const state = connectionState({
+      ...base,
+      unlocked: true,
+      paired: true,
+      syncing: true,
+      error: 'x',
+      hubUrl: 'https://sync.example.com',
+      vaultId: '41294db2-38ae-4d72-bcd6-abc3403bd4fa',
+    });
+    expect(state.tone).toBe('busy');
+    expect(state.label).toBe('同步中…');
+    expect(state.text).toBe('obsremote: 同步中…');
+    expect(state.detail).toContain('双向同步');
+  });
+
+  it('连接中优先于同步中', () => {
+    const state = connectionState({ ...base, unlocked: true, busy: true, syncing: true });
+    expect(state.text).toBe('obsremote: 连接中…');
+  });
+
   it('错误状态附带失败原因与重试提示', () => {
     const state = connectionState({ ...base, error: '口令至少需要 10 个字符' });
     expect(state.tone).toBe('error');

@@ -10,6 +10,8 @@ import (
 type Retention struct {
 	WindowDays          int `mapstructure:"window_days"`
 	MaxRevisionsPerFile int `mapstructure:"max_revisions_per_file"`
+	// BlobGraceHours 是孤儿 blob（refcount=0）的保护小时数：创建时间晚于 now-grace 的不删。
+	BlobGraceHours int `mapstructure:"blob_grace_hours"`
 }
 
 type Events struct {
@@ -42,6 +44,7 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("data_dir", "./data")
 	v.SetDefault("retention.window_days", 30)
 	v.SetDefault("retention.max_revisions_per_file", 50)
+	v.SetDefault("retention.blob_grace_hours", 24)
 	v.SetDefault("events.retention_days", 7)
 	v.SetDefault("events.max_events_per_vault", 100000)
 	v.SetDefault("auth.pairing_ttl_seconds", 600)

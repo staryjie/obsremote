@@ -95,7 +95,9 @@ export class ObsremoteSettingTab extends PluginSettingTab {
             this.plugin.settings.pairingCode = normalizePairingCode(formatted);
             await this.plugin.saveSettings();
           });
-        text.setDisabled(Boolean(this.plugin.settings.deviceToken) || this.plugin.isBusy());
+        text.setDisabled(
+          Boolean(this.plugin.settings.deviceToken) || this.plugin.isBusy() || this.plugin.isSyncing(),
+        );
       });
     pairingBlock.createDiv({
       cls: 'obsremote-hint',
@@ -117,7 +119,7 @@ export class ObsremoteSettingTab extends PluginSettingTab {
                 : '连接并解锁',
           )
           .setCta()
-          .setDisabled(this.plugin.isBusy())
+          .setDisabled(this.plugin.isBusy() || this.plugin.isSyncing())
           .onClick(() => {
             void this.plugin.connectAndUnlock();
           });
@@ -125,7 +127,7 @@ export class ObsremoteSettingTab extends PluginSettingTab {
       .addButton((button) => {
         button
           .setButtonText('锁定')
-          .setDisabled(!this.plugin.isUnlocked() || this.plugin.isBusy())
+          .setDisabled(!this.plugin.isUnlocked() || this.plugin.isBusy() || this.plugin.isSyncing())
           .onClick(() => {
             void this.plugin.lock();
           });
@@ -133,9 +135,16 @@ export class ObsremoteSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('同步')
-      .setDesc('当前版本只完成 Hub 接入与密钥管理；同步引擎将在 M2 实现')
+      .setDesc('手动触发一次双向同步（M2）；发现冲突只报告与跳过，不覆盖本地文件')
       .addButton((button) => {
-        button.setButtonText('立即同步').setDisabled(true).setTooltip('同步引擎将在 M2 实现');
+        button
+          .setButtonText('立即同步')
+          .setDisabled(
+            !this.plugin.isUnlocked() || this.plugin.isBusy() || this.plugin.isSyncing(),
+          )
+          .onClick(() => {
+            void this.plugin.syncNow();
+          });
       });
 
     new Setting(containerEl)
@@ -146,7 +155,9 @@ export class ObsremoteSettingTab extends PluginSettingTab {
           .setButtonText('解除配对')
           .setWarning()
           .setDisabled(
-            (!this.plugin.settings.deviceToken && !this.plugin.settings.keyBundle) || this.plugin.isBusy(),
+            (!this.plugin.settings.deviceToken && !this.plugin.settings.keyBundle) ||
+              this.plugin.isBusy() ||
+              this.plugin.isSyncing(),
           )
           .onClick(() => {
             void this.plugin.unpair();

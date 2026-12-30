@@ -33,6 +33,56 @@ export interface HttpResponseInit {
 /** 传输层抽象：Obsidian 里用 requestUrl 实现，测试里用假实现。 */
 export type Transport = (req: HttpRequestInit) => Promise<HttpResponseInit>;
 
+/** 二进制请求（密文块的 PUT / GET / HEAD 不走 JSON 文本通道）。 */
+export interface BinaryRequest {
+  url: string;
+  method: 'GET' | 'PUT' | 'HEAD';
+  headers?: Record<string, string>;
+  body?: ArrayBuffer;
+}
+
+export interface BinaryResponse {
+  status: number;
+  bytes: ArrayBuffer;
+  /** HEAD 请求没有响应体，内容长度从响应头解析后带回来。 */
+  contentLength?: number;
+}
+
+/** 二进制通道抽象：Obsidian 里用 requestUrl(arrayBuffer)，测试里用假实现。 */
+export type BinaryTransport = (req: BinaryRequest) => Promise<BinaryResponse>;
+
+export interface RevisionInfo {
+  revId: string;
+  fileId: string;
+  deviceId: string;
+  createdAt: number;
+  seq: number;
+  blobId: string | null;
+  manifestBlobId: string;
+  ciphertextBytes: number;
+  parents: string[];
+}
+
+export interface RevisionInput {
+  revId: string;
+  fileId: string;
+  parents: string[];
+  blobId: string | null;
+  manifestBlobId: string;
+  ciphertextBytes: number;
+}
+
+export interface FileHeads {
+  fileId: string;
+  heads: RevisionInfo[];
+}
+
+export interface RevisionCreated {
+  revId: string;
+  seq: number;
+  created: boolean;
+}
+
 export class HubApiError extends Error {
   constructor(
     public readonly status: number,
@@ -52,6 +102,43 @@ function errorCodeOf(parsed: unknown, status: number): string {
   return `http_${status}`;
 }
 
+function bytesToArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+}
+
+function decodeText(bytes: Uint8Array): string {
+  return new TextDecoder().decode(bytes);
+}
+
+function parseRevision(raw: unknown): RevisionInfo {
+  const body = raw as Partial<RevisionInfo> | null;
+  if (
+    !body ||
+    typeof body.revId !== 'string' ||
+    typeof body.fileId !== 'string' ||
+    typeof body.deviceId !== 'string' ||
+    typeof body.createdAt !== 'number' ||
+    typeof body.seq !== 'number' ||
+    (body.blobId !== null && typeof body.blobId !== 'string') ||
+    typeof body.manifestBlobId !== 'string' ||
+    typeof body.ciphertextBytes !== 'number' ||
+    !Array.isArray(body.parents)
+  ) {
+    throw new HubApiError(200, 'bad_response', 'Hub 返回的修订信息不完整');
+  }
+  return {
+    revId: body.revId,
+    fileId: body.fileId,
+    deviceId: body.deviceId,
+    createdAt: body.createdAt,
+    seq: body.seq,
+    blobId: body.blobId ?? null,
+    manifestBlobId: body.manifestBlobId,
+    ciphertextBytes: body.ciphertextBytes,
+    parents: body.parents.filter((p): p is string => typeof p === 'string'),
+  };
+}
+
 /** Hub REST 客户端（M1 只需要配对与 vault 密钥两个接口）。 */
 export class HubClient {
   private readonly baseUrl: string;
@@ -60,6 +147,7 @@ export class HubClient {
     baseUrl: string,
     private readonly transport: Transport,
     private readonly token?: string,
+    private readonly binaryTransport?: BinaryTransport,
   ) {
     const normalized = normalizeServerUrl(baseUrl);
     if (!normalized) throw new Error('Hub 地址不合法');
@@ -145,5 +233,119 @@ export class HubClient {
   /** 首台设备上传密钥包裹；已存在时 Hub 返回 409。 */
   async putVaultKey(vaultId: string, bundle: VaultKeyBundle): Promise<void> {
     await this.request('PUT', `/api/v1/vaults/${encodeURIComponent(vaultId)}/key`, bundle);
+  }
+
+  private vaultPath(vaultId: string): string {
+    return `/api/v1/vaults/${encodeURIComponent(vaultId)}`;
+  }
+
+  /** 列出 vault 内所有文件及其 head 修订。 */
+  async listFiles(vaultId: string): Promise<FileHeads[]> {
+    const parsed = await this.request('GET', `${this.vaultPath(vaultId)}/files`);
+    const body = parsed as { files?: unknown } | null;
+    if (!body || !Array.isArray(body.files)) {
+      throw new HubApiError(200, 'bad_response', 'Hub 返回的文件列表不完整');
+    }
+    return body.files.map((raw) => {
+      const f = raw as { fileId?: unknown; heads?: unknown };
+      if (typeof f.fileId !== 'string' || !Array.isArray(f.heads)) {
+        throw new HubApiError(200, 'bad_response', 'Hub 返回的文件条目不完整');
+      }
+      return { fileId: f.fileId, heads: f.heads.map(parseRevision) };
+    });
+  }
+
+  /** 列出某个文件的历史修订（seq 降序）。 */
+  async listRevisions(
+    vaultId: string,
+    fileId: string,
+    opts?: { limit?: number; before?: number },
+  ): Promise<RevisionInfo[]> {
+    const query = new URLSearchParams({ file_id: fileId });
+    if (opts?.limit !== undefined) query.set('limit', String(opts.limit));
+    if (opts?.before !== undefined) query.set('before', String(opts.before));
+    const parsed = await this.request('GET', `${this.vaultPath(vaultId)}/revisions?${query.toString()}`);
+    const body = parsed as { revisions?: unknown } | null;
+    if (!body || !Array.isArray(body.revisions)) {
+      throw new HubApiError(200, 'bad_response', 'Hub 返回的修订列表不完整');
+    }
+    return body.revisions.map(parseRevision);
+  }
+
+  private async requestBinary(
+    method: BinaryRequest['method'],
+    path: string,
+    body?: Uint8Array,
+  ): Promise<{ status: number; bytes: Uint8Array; contentLength?: number }> {
+    if (!this.binaryTransport) throw new HubApiError(0, 'misconfigured', 'Hub 客户端未配置二进制传输层');
+    const headers: Record<string, string> = {};
+    if (this.token) headers.Authorization = `Bearer ${this.token}`;
+    if (body) headers['Content-Type'] = 'application/octet-stream';
+    let res: BinaryResponse;
+    try {
+      res = await this.binaryTransport({
+        url: `${this.baseUrl}${path}`,
+        method,
+        headers,
+        body: body ? bytesToArrayBuffer(body) : undefined,
+      });
+    } catch (e) {
+      const detail = e instanceof Error ? e.message : String(e);
+      throw new HubApiError(0, 'network', `无法连接 Hub：${detail}`);
+    }
+    return { status: res.status, bytes: new Uint8Array(res.bytes), contentLength: res.contentLength };
+  }
+
+  private carrierError(status: number, bytes: Uint8Array): HubApiError {
+    let parsed: unknown = null;
+    const text = decodeText(bytes);
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = null;
+      }
+    }
+    return new HubApiError(status, errorCodeOf(parsed, status));
+  }
+
+  /** 查询密文块是否存在（HEAD，返回大小）。 */
+  async headBlob(vaultId: string, blobId: string): Promise<{ exists: boolean; size: number }> {
+    const res = await this.requestBinary('HEAD', `${this.vaultPath(vaultId)}/blobs/${blobId}`);
+    if (res.status === 200) return { exists: true, size: res.contentLength ?? 0 };
+    if (res.status === 404) return { exists: false, size: 0 };
+    throw this.carrierError(res.status, res.bytes);
+  }
+
+  /** 上传密文块；已存在（200）时 created=false。 */
+  async putBlob(vaultId: string, blobId: string, bytes: Uint8Array): Promise<{ created: boolean; size: number }> {
+    const res = await this.requestBinary('PUT', `${this.vaultPath(vaultId)}/blobs/${blobId}`, bytes);
+    if (res.status !== 200 && res.status !== 201) throw this.carrierError(res.status, res.bytes);
+    const text = decodeText(res.bytes);
+    let parsed = { ok: false, size: bytes.byteLength };
+    try {
+      parsed = JSON.parse(text) as { ok: boolean; size: number };
+    } catch {
+      // 保持默认值：响应体为空或非 JSON 时按尺寸推断
+    }
+    return { created: res.status === 201, size: typeof parsed.size === 'number' ? parsed.size : bytes.byteLength };
+  }
+
+  /** 读取密文块；404 返回 null。 */
+  async getBlob(vaultId: string, blobId: string): Promise<Uint8Array | null> {
+    const res = await this.requestBinary('GET', `${this.vaultPath(vaultId)}/blobs/${blobId}`);
+    if (res.status === 404) return null;
+    if (res.status !== 200) throw this.carrierError(res.status, res.bytes);
+    return res.bytes;
+  }
+
+  /** 提交一条修订（rev_id 幂等：重放返回 created=false）。 */
+  async putRevision(vaultId: string, input: RevisionInput): Promise<RevisionCreated> {
+    const parsed = await this.request('POST', `${this.vaultPath(vaultId)}/revisions`, input);
+    const body = parsed as Partial<RevisionCreated> | null;
+    if (!body || typeof body.revId !== 'string' || typeof body.seq !== 'number' || typeof body.created !== 'boolean') {
+      throw new HubApiError(200, 'bad_response', 'Hub 返回的修订创建结果不完整');
+    }
+    return { revId: body.revId, seq: body.seq, created: body.created };
   }
 }

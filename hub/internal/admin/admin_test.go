@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"obsremote/hub/internal/auth"
+	"obsremote/hub/internal/blob"
 	"obsremote/hub/internal/store"
 )
 
@@ -139,7 +140,7 @@ func TestRunGcAndUsage(t *testing.T) {
 	if code := Run([]string{"gc", "-config", cfgPath}, &out, &errBuf); code != 0 {
 		t.Fatalf("gc exit = %d stderr = %s", code, errBuf.String())
 	}
-	if out.String() != "revisions=0 revision_parents=0 blobs=0 events=0\n" {
+	if out.String() != "revisions=0 revision_parents=0 blobs=0 events=0 blob_files_deleted=0 blob_file_errors=0\n" {
 		t.Fatalf("gc stdout = %q", out.String())
 	}
 
@@ -151,7 +152,7 @@ func TestRunGcAndUsage(t *testing.T) {
 		"-events-retention-days", "0", "-max-events-per-vault", "100"}, &out, &errBuf); code != 0 {
 		t.Fatalf("gc with flags exit = %d stderr = %s", code, errBuf.String())
 	}
-	if out.String() != "revisions=0 revision_parents=0 blobs=0 events=0\n" {
+	if out.String() != "revisions=0 revision_parents=0 blobs=0 events=0 blob_files_deleted=0 blob_file_errors=0\n" {
 		t.Fatalf("gc with flags stdout = %q", out.String())
 	}
 
@@ -223,6 +224,16 @@ func TestRunVaultListAndDelete(t *testing.T) {
 		t.Fatalf("list stdout = %q", out.String())
 	}
 
+	// 放一个密文块，验证 vault delete 会把它所在的密文目录一起删掉
+	bl, err := blob.Open(filepath.Join(dataDir, "blobs"))
+	if err != nil {
+		t.Fatalf("open blob store: %v", err)
+	}
+	blobID := strings.Repeat("a", 32)
+	if _, err := bl.Put(vaultID, blobID, []byte("cipher")); err != nil {
+		t.Fatalf("put blob: %v", err)
+	}
+
 	out.Reset()
 	errBuf.Reset()
 	if code := Run([]string{"vault", "delete", "-config", cfgPath, "-vault", vaultID, "-yes"}, &out, &errBuf); code != 0 {
@@ -233,6 +244,43 @@ func TestRunVaultListAndDelete(t *testing.T) {
 	}
 	if _, err := st.GetVault(vaultID); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("vault still exists: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "blobs", vaultID)); !os.IsNotExist(err) {
+		t.Fatalf("vault blob dir still exists: %v", err)
+	}
+}
+
+func TestRunGcDeletesOrphanBlobFiles(t *testing.T) {
+	cfgPath, dataDir := writeConfig(t)
+	var out, errBuf bytes.Buffer
+	if code := Run([]string{"vault", "create", "-config", cfgPath}, &out, &errBuf); code != 0 {
+		t.Fatalf("create exit = %d stderr = %s", code, errBuf.String())
+	}
+	vaultID := parseKV(t, out.String())["vault_id"]
+	st := openAdminStore(t, dataDir)
+	blobID := strings.Repeat("b", 32)
+	// created_at 设在保护期（默认 24h）之前，GC 才会回收
+	if err := st.UpsertBlob(vaultID, blobID, 6, time.Now().Add(-48*time.Hour).UnixMilli()); err != nil {
+		t.Fatalf("upsert blob: %v", err)
+	}
+	bl, err := blob.Open(filepath.Join(dataDir, "blobs"))
+	if err != nil {
+		t.Fatalf("open blob store: %v", err)
+	}
+	if _, err := bl.Put(vaultID, blobID, []byte("cipher")); err != nil {
+		t.Fatalf("put blob: %v", err)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"gc", "-config", cfgPath}, &out, &errBuf); code != 0 {
+		t.Fatalf("gc exit = %d stderr = %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "blobs=1") || !strings.Contains(out.String(), "blob_files_deleted=1") {
+		t.Fatalf("gc stdout = %q", out.String())
+	}
+	if _, err := bl.Stat(vaultID, blobID); !errors.Is(err, blob.ErrNotFound) {
+		t.Fatalf("orphan blob file should be deleted: %v", err)
 	}
 }
 

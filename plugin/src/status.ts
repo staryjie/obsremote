@@ -7,6 +7,7 @@ export interface ConnectionInput {
   vaultId: string;
   deviceId: string;
   busy?: boolean;
+  syncing?: boolean;
   error?: string | null;
 }
 
@@ -40,6 +41,15 @@ export function connectionState(input: ConnectionInput): ConnectionState {
       text: 'obsremote: 连接中…',
       detail: '正在连接 Hub 并解锁 vault…',
       tooltip: `obsremote：正在连接 ${hub}`,
+    };
+  }
+  if (input.syncing) {
+    return {
+      tone: 'busy',
+      label: '同步中…',
+      text: 'obsremote: 同步中…',
+      detail: '正在与 Hub 双向同步…',
+      tooltip: `obsremote：正在同步 · vault ${vault} · Hub ${hub}`,
     };
   }
   if (input.error) {

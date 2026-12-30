@@ -10,3 +10,4 @@ plugin/main.js
 data/
 *.log
 .dev/
+.memsearch/

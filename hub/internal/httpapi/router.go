@@ -13,6 +13,7 @@ import (
 	"go.uber.org/zap"
 
 	"obsremote/hub/internal/auth"
+	"obsremote/hub/internal/blob"
 	"obsremote/hub/internal/store"
 )
 
@@ -34,6 +35,8 @@ type Deps struct {
 	Version       string
 	Logger        *zap.Logger
 	Store         *store.Store
+	Blob          *blob.Store
+	MaxBlobBytes  int64
 	Now           func() time.Time
 	RedeemLimiter *Limiter
 }
@@ -81,6 +84,12 @@ func NewRouter(d Deps) *gin.Engine {
 	vaults.Use(d.requireDevice())
 	vaults.GET("/key", d.handleGetKey)
 	vaults.PUT("/key", d.handlePutKey)
+	vaults.POST("/revisions", d.handlePutRevision)
+	vaults.GET("/files", d.handleListFiles)
+	vaults.GET("/revisions", d.handleListRevisions)
+	vaults.PUT("/blobs/:blob_id", d.handlePutBlob)
+	vaults.HEAD("/blobs/:blob_id", d.handleHeadBlob)
+	vaults.GET("/blobs/:blob_id", d.handleGetBlob)
 
 	r.NoRoute(func(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "not_implemented"})

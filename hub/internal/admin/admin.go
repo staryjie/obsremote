@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 
 	"obsremote/hub/internal/auth"
+	"obsremote/hub/internal/blob"
 	"obsremote/hub/internal/config"
 	"obsremote/hub/internal/store"
 )
@@ -73,6 +74,7 @@ func runGC(args []string, stdout, stderr io.Writer) int {
 	retention := store.RetentionPolicy{
 		WindowDays:          cfg.Retention.WindowDays,
 		MaxRevisionsPerFile: cfg.Retention.MaxRevisionsPerFile,
+		BlobGraceHours:      cfg.Retention.BlobGraceHours,
 	}
 	if *windowDays != 0 {
 		retention.WindowDays = *windowDays
@@ -90,13 +92,27 @@ func runGC(args []string, stdout, stderr io.Writer) int {
 	if *maxEvents != 0 {
 		events.MaxEventsPerVault = *maxEvents
 	}
-	counts, err := st.GC(time.Now().UnixMilli(), retention, events)
+	counts, deleted, err := st.GC(time.Now().UnixMilli(), retention, events)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "revisions=%d revision_parents=%d blobs=%d events=%d\n",
-		counts.Revisions, counts.RevisionParents, counts.Blobs, counts.Events)
+	bl, err := blob.Open(filepath.Join(cfg.DataDir, "blobs"))
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	removed, failed := 0, 0
+	for _, b := range deleted {
+		if err := bl.Delete(b.VaultID, b.BlobID); err != nil {
+			failed++
+			fmt.Fprintf(stderr, "delete blob file %s/%s: %v\n", b.VaultID, b.BlobID, err)
+			continue
+		}
+		removed++
+	}
+	fmt.Fprintf(stdout, "revisions=%d revision_parents=%d blobs=%d events=%d blob_files_deleted=%d blob_file_errors=%d\n",
+		counts.Revisions, counts.RevisionParents, counts.Blobs, counts.Events, removed, failed)
 	return 0
 }
 
@@ -240,7 +256,7 @@ func runVaultDelete(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "vault delete: 拒绝执行：需要加 -yes 明确确认（会删除该 vault 的密钥包裹、设备、配对码、文件/修订/事件记录）")
 		return 2
 	}
-	st, _, err := openStore(*configPath)
+	st, cfg, err := openStore(*configPath)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -253,6 +269,14 @@ func runVaultDelete(args []string, stdout, stderr io.Writer) int {
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	bl, err := blob.Open(filepath.Join(cfg.DataDir, "blobs"))
+	if err == nil {
+		err = bl.RemoveVault(*vaultID)
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "数据库记录已删除，但删除密文目录失败：%v；请手动删除 data/blobs/%s\n", err, *vaultID)
 		return 1
 	}
 	fmt.Fprintf(stdout, "deleted=1 devices=%d pairing_codes=%d files=%d revisions=%d revision_parents=%d blobs=%d events=%d\n",

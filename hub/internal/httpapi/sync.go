@@ -1,0 +1,307 @@
+package httpapi
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"regexp"
+	"strconv"
+
+	"github.com/gin-gonic/gin"
+
+	"obsremote/hub/internal/blob"
+	"obsremote/hub/internal/store"
+)
+
+const (
+	maxRevisionBodyBytes = 64 * 1024
+	defaultMaxBlobBytes  = 512 * 1024 * 1024
+	maxRevisionListLimit = 200
+	defaultRevisionLimit = 50
+)
+
+var (
+	uuidRe   = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	blobIDRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
+)
+
+func (d Deps) maxBlobBytes() int64 {
+	if d.MaxBlobBytes <= 0 {
+		return defaultMaxBlobBytes
+	}
+	return d.MaxBlobBytes
+}
+
+type revisionJSON struct {
+	RevID           string   `json:"revId"`
+	FileID          string   `json:"fileId"`
+	DeviceID        string   `json:"deviceId"`
+	CreatedAt       int64    `json:"createdAt"`
+	Seq             int64    `json:"seq"`
+	BlobID          *string  `json:"blobId"`
+	ManifestBlobID  string   `json:"manifestBlobId"`
+	CiphertextBytes int64    `json:"ciphertextBytes"`
+	Parents         []string `json:"parents"`
+}
+
+func revisionToJSON(r store.Revision) revisionJSON {
+	parents := r.Parents
+	if parents == nil {
+		parents = []string{}
+	}
+	return revisionJSON{
+		RevID:           r.RevID,
+		FileID:          r.FileID,
+		DeviceID:        r.DeviceID,
+		CreatedAt:       r.CreatedAt,
+		Seq:             r.Seq,
+		BlobID:          r.BlobID,
+		ManifestBlobID:  r.ManifestBlobID,
+		CiphertextBytes: r.CiphertextBytes,
+		Parents:         parents,
+	}
+}
+
+// handlePutRevision 创建一条修订（POST /vaults/:vault_id/revisions），rev_id 幂等。
+func (d Deps) handlePutRevision(c *gin.Context) {
+	if !d.checkVault(c) {
+		return
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxRevisionBodyBytes)
+	var req struct {
+		RevID           string   `json:"revId"`
+		FileID          string   `json:"fileId"`
+		Parents         []string `json:"parents"`
+		BlobID          *string  `json:"blobId"`
+		ManifestBlobID  string   `json:"manifestBlobId"`
+		CiphertextBytes int64    `json:"ciphertextBytes"`
+	}
+	dec := json.NewDecoder(c.Request.Body)
+	if err := dec.Decode(&req); err != nil {
+		abortJSON(c, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	var maxBlob = d.maxBlobBytes()
+	if !uuidRe.MatchString(req.RevID) || !uuidRe.MatchString(req.FileID) {
+		abortJSON(c, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	if req.BlobID != nil && !blobIDRe.MatchString(*req.BlobID) {
+		abortJSON(c, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	if !blobIDRe.MatchString(req.ManifestBlobID) {
+		abortJSON(c, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	if req.CiphertextBytes < 0 || req.CiphertextBytes > maxBlob {
+		abortJSON(c, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	for _, p := range req.Parents {
+		if !uuidRe.MatchString(p) {
+			abortJSON(c, http.StatusBadRequest, "invalid_request")
+			return
+		}
+	}
+
+	in := store.RevisionInput{
+		RevID:           req.RevID,
+		FileID:          req.FileID,
+		Parents:         req.Parents,
+		BlobID:          req.BlobID,
+		ManifestBlobID:  req.ManifestBlobID,
+		CiphertextBytes: req.CiphertextBytes,
+	}
+	rev, created, err := d.Store.CreateRevision(c.Param("vault_id"), in, c.GetString(ctxKeyDeviceID), d.Now().UnixMilli())
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrParentNotFound):
+			abortJSON(c, http.StatusBadRequest, "parent_missing")
+		case errors.Is(err, store.ErrBlobNotFound):
+			abortJSON(c, http.StatusBadRequest, "blob_missing")
+		case errors.Is(err, store.ErrRevConflict), errors.Is(err, store.ErrFileConflict):
+			abortJSON(c, http.StatusConflict, "conflict")
+		default:
+			c.Error(err)
+			abortJSON(c, http.StatusInternalServerError, "internal")
+		}
+		return
+	}
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
+	}
+	c.JSON(status, gin.H{
+		"revId":   rev.RevID,
+		"seq":     rev.Seq,
+		"created": created,
+	})
+}
+
+// handleListFiles 列出 vault 内所有文件及其 head 修订（GET /files）。
+func (d Deps) handleListFiles(c *gin.Context) {
+	if !d.checkVault(c) {
+		return
+	}
+	files, err := d.Store.ListFileHeads(c.Param("vault_id"))
+	if err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	out := make([]gin.H, 0, len(files))
+	for _, f := range files {
+		heads := make([]revisionJSON, 0, len(f.Heads))
+		for _, h := range f.Heads {
+			heads = append(heads, revisionToJSON(h))
+		}
+		out = append(out, gin.H{"fileId": f.FileID, "heads": heads})
+	}
+	c.JSON(http.StatusOK, gin.H{"files": out})
+}
+
+// handleListRevisions 列出某个文件的历史修订（GET /revisions?file_id=&limit=&before=），seq 降序。
+func (d Deps) handleListRevisions(c *gin.Context) {
+	if !d.checkVault(c) {
+		return
+	}
+	fileID := c.Query("file_id")
+	if !uuidRe.MatchString(fileID) {
+		abortJSON(c, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	limit := defaultRevisionLimit
+	if raw := c.Query("limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > maxRevisionListLimit {
+			abortJSON(c, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		limit = n
+	}
+	var before int64
+	if raw := c.Query("before"); raw != "" {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n <= 0 {
+			abortJSON(c, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		before = n
+	}
+	revs, err := d.Store.ListRevisions(c.Param("vault_id"), fileID, limit, before)
+	if err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	out := make([]revisionJSON, 0, len(revs))
+	for _, r := range revs {
+		out = append(out, revisionToJSON(r))
+	}
+	c.JSON(http.StatusOK, gin.H{"revisions": out})
+}
+
+// handlePutBlob 写入密文块（PUT /blobs/:blob_id），幂等：新建 201、已存在 200。
+func (d Deps) handlePutBlob(c *gin.Context) {
+	if !d.checkVault(c) {
+		return
+	}
+	blobID := c.Param("blob_id")
+	if !blobIDRe.MatchString(blobID) {
+		abortJSON(c, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	max := d.maxBlobBytes()
+	if c.Request.ContentLength > max {
+		abortJSON(c, http.StatusRequestEntityTooLarge, "payload_too_large")
+		return
+	}
+	data, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, max))
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			abortJSON(c, http.StatusRequestEntityTooLarge, "payload_too_large")
+			return
+		}
+		abortJSON(c, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	vaultID := c.Param("vault_id")
+	created, err := d.Blob.Put(vaultID, blobID, data)
+	if err != nil {
+		if errors.Is(err, blob.ErrInvalidID) {
+			abortJSON(c, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	if err := d.Store.UpsertBlob(vaultID, blobID, int64(len(data)), d.Now().UnixMilli()); err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
+	}
+	c.JSON(status, gin.H{"ok": true, "size": len(data)})
+}
+
+// handleHeadBlob 查询密文块是否存在（HEAD /blobs/:blob_id），200 带 Content-Length，404 空体。
+func (d Deps) handleHeadBlob(c *gin.Context) {
+	if !d.checkVault(c) {
+		return
+	}
+	blobID := c.Param("blob_id")
+	if !blobIDRe.MatchString(blobID) {
+		abortJSON(c, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	size, err := d.Blob.Stat(c.Param("vault_id"), blobID)
+	if err != nil {
+		if errors.Is(err, blob.ErrNotFound) {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, blob.ErrInvalidID) {
+			abortJSON(c, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	c.Header("Content-Length", strconv.FormatInt(size, 10))
+	c.Status(http.StatusOK)
+}
+
+// handleGetBlob 读取密文块（GET /blobs/:blob_id）。
+func (d Deps) handleGetBlob(c *gin.Context) {
+	if !d.checkVault(c) {
+		return
+	}
+	blobID := c.Param("blob_id")
+	if !blobIDRe.MatchString(blobID) {
+		abortJSON(c, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	data, err := d.Blob.Get(c.Param("vault_id"), blobID)
+	if err != nil {
+		if errors.Is(err, blob.ErrNotFound) {
+			abortJSON(c, http.StatusNotFound, "blob_not_found")
+			return
+		}
+		if errors.Is(err, blob.ErrInvalidID) {
+			abortJSON(c, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	c.Data(http.StatusOK, "application/octet-stream", data)
+}

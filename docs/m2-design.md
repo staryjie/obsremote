@@ -340,3 +340,10 @@ export interface VaultIo {
 | D8 | M2 冲突只报告、不合并 | 采用（沿用里程碑计划） | M2 就做 diff3 合并（扩大范围） |
 | D9 | 上传 blob 前先 `HEAD` 判存在再 `PUT` | 采用（省流量；PUT 仍幂等兜底） | 直接 `PUT`（简单但多传数据） |
 | D10 | 远端「未变」判定用 `state.rev === head.revId`，跳过拉 manifest | 采用 | 每次拉 manifest 解密对比（流量/解密开销） |
+
+## 9. 实施记录（已完成）
+
+- Hub：`hub/internal/blob`（按 `<vault>/<blob_id[:2]>/<blob_id>` 分片、临时文件+rename 原子写、`sync.Mutex` 防并发重复创建）、`store/store_sync.go`（`UpsertBlob`、`CreateRevision` 事务与幂等重放、`ListFileHeads`、`ListRevisions`）、`store/store_gc.go`（`GC` 额外返回孤儿 blob 文件列表，`retention.blob_grace_hours` 默认 24）、`httpapi/sync.go`（`PUT/GET/HEAD /blobs/:id`、`GET /files`、`POST/GET /revisions`、`/files` 与 `/revisions` 鉴权与 vault 校验）、`admin gc` 清理 blob 文件、`config` 新增 `blob_grace_hours`；测试覆盖编码/持久化、并发 PUT、单次与过期配对码、409 冲突、blob 孤儿保护期。
+- 插件：`crypto/aead.ts`（XChaCha20-Poly1305 blob/密钥包裹封解、AAD 绑定、随机数校验）、`remote/api.ts` 增加 `headBlob/getBlob/putBlob`（二进制）与 `getFiles/putRevision/getRevisions`、`remote/obsidianTransport.ts` 用 `requestUrl` 二进制收发、`sync/{exclude,paths,state,aead,engine,vaultIo}.ts`、手动同步接线（设置页按钮/命令/状态栏「同步中…」）、`tests/{aead,api-sync,engine,exclude,paths,state}.test.ts`（共 99 测试通过）。
+- 与设计的差异：`globToRegExp` 中 `**/` 匹配零层目录（`**/x` 同时匹配 `x` 与 `a/x`），`dir/**` 仍要求至少一层；下载校验同时核对 `blobId`、明文长度与 `contentHash`；状态文件以临时文件写入后替换（原子写）。
+- 尚未实现（后续里程碑）：M3 自动同步（事件监听与去抖）、M4 冲突合并与冲突副本、多块修订上传（遇到 `chunks.length !== 1` 时跳过并报告 `unsupported_chunks`）。

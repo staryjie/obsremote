@@ -15,6 +15,7 @@ import (
 	"go.uber.org/zap"
 
 	"obsremote/hub/internal/admin"
+	"obsremote/hub/internal/blob"
 	"obsremote/hub/internal/config"
 	"obsremote/hub/internal/httpapi"
 	"obsremote/hub/internal/store"
@@ -54,10 +55,17 @@ func main() {
 	if redeemPerMinute <= 0 {
 		redeemPerMinute = httpapi.DefaultRedeemPerMinute
 	}
+	blobs, err := blob.Open(filepath.Join(cfg.DataDir, "blobs"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "open blob store: %v\n", err)
+		os.Exit(1)
+	}
 	router := httpapi.NewRouter(httpapi.Deps{
 		Version:       version,
 		Logger:        logger,
 		Store:         st,
+		Blob:          blobs,
+		MaxBlobBytes:  cfg.Limits.MaxBlobBytes,
 		Now:           time.Now,
 		RedeemLimiter: httpapi.NewLimiter(redeemPerMinute, time.Minute, time.Now),
 	})
@@ -74,6 +82,7 @@ func main() {
 	retention := store.RetentionPolicy{
 		WindowDays:          cfg.Retention.WindowDays,
 		MaxRevisionsPerFile: cfg.Retention.MaxRevisionsPerFile,
+		BlobGraceHours:      cfg.Retention.BlobGraceHours,
 	}
 	events := store.EventsPolicy{
 		RetentionDays:     cfg.Events.RetentionDays,
@@ -87,16 +96,24 @@ func main() {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				counts, err := st.GC(time.Now().UnixMilli(), retention, events)
+				counts, deleted, err := st.GC(time.Now().UnixMilli(), retention, events)
 				if err != nil {
 					logger.Error("daily gc failed", zap.Error(err))
 					continue
+				}
+				failed := 0
+				for _, b := range deleted {
+					if err := blobs.Delete(b.VaultID, b.BlobID); err != nil {
+						failed++
+						logger.Error("daily gc delete blob file", zap.String("vault_id", b.VaultID), zap.String("blob_id", b.BlobID), zap.Error(err))
+					}
 				}
 				logger.Info("daily gc done",
 					zap.Int64("revisions", counts.Revisions),
 					zap.Int64("revision_parents", counts.RevisionParents),
 					zap.Int64("blobs", counts.Blobs),
-					zap.Int64("events", counts.Events))
+					zap.Int64("events", counts.Events),
+					zap.Int("blob_file_errors", failed))
 			}
 		}
 	}()

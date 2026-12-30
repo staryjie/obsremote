@@ -331,7 +331,7 @@ func TestGCPrunesExpiredRevisionsAndOrphanBlobs(t *testing.T) {
 	seedGCEvent(t, st, "v1", "recent-1", now-2*gcDay)
 	seedGCEvent(t, st, "v1", "recent-2", now-3600*1000)
 
-	counts, err := st.GC(now,
+	counts, deleted, err := st.GC(now,
 		RetentionPolicy{WindowDays: 30, MaxRevisionsPerFile: 50},
 		EventsPolicy{RetentionDays: 7, MaxEventsPerVault: 100})
 	if err != nil {
@@ -340,6 +340,19 @@ func TestGCPrunesExpiredRevisionsAndOrphanBlobs(t *testing.T) {
 	want := GCCounts{Revisions: 1, RevisionParents: 1, Blobs: 2, Events: 1}
 	if counts != want {
 		t.Fatalf("counts = %+v, want %+v", counts, want)
+	}
+	if len(deleted) != 2 {
+		t.Fatalf("deleted blobs = %+v, want 2", deleted)
+	}
+	gotDeleted := map[string]bool{}
+	for _, b := range deleted {
+		if b.VaultID != "v1" {
+			t.Fatalf("deleted blob vault = %q", b.VaultID)
+		}
+		gotDeleted[b.BlobID] = true
+	}
+	if !gotDeleted["blob-r1"] || !gotDeleted["blob-orphan"] {
+		t.Fatalf("deleted blobs = %+v, want blob-r1 + blob-orphan", gotDeleted)
 	}
 
 	var revs int
@@ -387,7 +400,7 @@ func TestGCRetainsHeadsAndCapsHistory(t *testing.T) {
 
 	seedGCEvent(t, st, "v1", "e1", now-100*gcDay)
 
-	counts, err := st.GC(now,
+	counts, _, err := st.GC(now,
 		RetentionPolicy{WindowDays: 30, MaxRevisionsPerFile: 2},
 		EventsPolicy{RetentionDays: 0, MaxEventsPerVault: 0})
 	if err != nil {
@@ -431,7 +444,7 @@ func TestGCEventsCapAndUnlimitedPolicy(t *testing.T) {
 	seedGCParent(t, st, "r2", "r1")
 
 	// 不设限：什么都不删
-	counts, err := st.GC(now,
+	counts, _, err := st.GC(now,
 		RetentionPolicy{WindowDays: -1, MaxRevisionsPerFile: -1},
 		EventsPolicy{RetentionDays: -1, MaxEventsPerVault: -1})
 	if err != nil {
@@ -446,7 +459,7 @@ func TestGCEventsCapAndUnlimitedPolicy(t *testing.T) {
 	}
 
 	// 每个 vault 事件上限 3 → 各删 2 条（共 4）
-	counts, err = st.GC(now,
+	counts, _, err = st.GC(now,
 		RetentionPolicy{WindowDays: -1, MaxRevisionsPerFile: -1},
 		EventsPolicy{RetentionDays: -1, MaxEventsPerVault: 3})
 	if err != nil {

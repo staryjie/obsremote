@@ -1,9 +1,14 @@
 import { Notice, Plugin } from 'obsidian';
 import { deriveSubkeys, wipeBytes, type VaultSubkeys } from './crypto/keys';
-import { obsidianTransport } from './remote/obsidianTransport';
+import { HubClient } from './remote/api';
+import { obsidianBinaryTransport, obsidianTransport } from './remote/obsidianTransport';
 import { connectVault } from './session';
 import { DEFAULT_SETTINGS, ObsremoteSettingTab, type ObsremoteSettings } from './settings';
 import { connectionState, type ConnectionState } from './status';
+import { allExcludes } from './sync/exclude';
+import { SyncEngine, type SyncReport } from './sync/engine';
+import { deviceShortNameOf } from './sync/state';
+import { createObsidianVaultIo } from './sync/vaultIo';
 import { confirmAction } from './ui/confirmModal';
 import { promptPassphrase } from './ui/passphraseModal';
 import { normalizePairingCode } from './util/pairingCode';
@@ -13,6 +18,21 @@ function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function describeSyncReport(report: SyncReport): string {
+  const lines = [
+    `obsremote: 同步完成：上传 ${report.uploaded} · 下载 ${report.downloaded} · 本地删除 ${report.deletedLocal} · 远端删除 ${report.deletedRemote}`,
+  ];
+  if (report.conflicts.length > 0) {
+    lines.push(`${report.conflicts.length} 个文件存在冲突，已在 M4 处理`);
+    for (const conflict of report.conflicts.slice(0, 3)) {
+      lines.push(`- ${conflict.path}（${conflict.reason}）`);
+    }
+    if (report.conflicts.length > 3) lines.push(`… 其余 ${report.conflicts.length - 3} 个`);
+  }
+  if (report.skipped.length > 0) lines.push(`${report.skipped.length} 个文件被跳过`);
+  return lines.join('\n');
+}
+
 export default class ObsremotePlugin extends Plugin {
   settings: ObsremoteSettings = { ...DEFAULT_SETTINGS };
   private statusBarEl: HTMLElement | null = null;
@@ -20,6 +40,7 @@ export default class ObsremotePlugin extends Plugin {
   private vdk: Uint8Array | null = null;
   private subkeys: VaultSubkeys | null = null;
   private busy = false;
+  private syncing = false;
   private lastError: string | null = null;
 
   async onload(): Promise<void> {
@@ -66,7 +87,7 @@ export default class ObsremotePlugin extends Plugin {
     this.app.workspace.onLayoutReady(() => {
       this.registerEvent(
         this.app.vault.on('modify', () => {
-          // 事件接入与去抖上传在 M2/M3 实现
+          // 事件接入与去抖上传在 M3 实现
         }),
       );
     });
@@ -84,6 +105,10 @@ export default class ObsremotePlugin extends Plugin {
     return this.busy;
   }
 
+  isSyncing(): boolean {
+    return this.syncing;
+  }
+
   getConnectionState(): ConnectionState {
     return connectionState({
       unlocked: this.vdk !== null,
@@ -92,6 +117,7 @@ export default class ObsremotePlugin extends Plugin {
       vaultId: this.settings.vaultId,
       deviceId: this.settings.deviceId,
       busy: this.busy,
+      syncing: this.syncing,
       error: this.lastError,
     });
   }
@@ -189,17 +215,57 @@ export default class ObsremotePlugin extends Plugin {
     new Notice('obsremote: 已清除本机配对信息');
   }
 
-  private async syncNow(): Promise<void> {
-    if (!this.isUnlocked()) {
+  /** 手动同步：构造一次性引擎执行一轮双向同步；锁定/未配对时给出提示。 */
+  async syncNow(): Promise<void> {
+    if (!this.vdk || !this.subkeys) {
       new Notice('obsremote: 请先解锁 vault');
       await this.connectAndUnlock();
       return;
     }
-    new Notice('obsremote: 同步引擎将在 M2 实现');
+    if (this.syncing) return;
+    const hubUrl = normalizeServerUrl(this.settings.hubUrl);
+    if (!hubUrl) {
+      new Notice('obsremote: 请先在设置里填写合法的 Hub 地址');
+      return;
+    }
+    if (!this.settings.deviceToken || !this.settings.vaultId) {
+      new Notice('obsremote: 请先完成配对并解锁');
+      return;
+    }
+
+    this.syncing = true;
+    this.updateStatus();
+    this.refreshSettings();
+    try {
+      const api = new HubClient(
+        hubUrl,
+        obsidianTransport,
+        this.settings.deviceToken,
+        obsidianBinaryTransport,
+      );
+      const engine = new SyncEngine({
+        api,
+        vaultIo: createObsidianVaultIo(this.app),
+        vaultId: this.settings.vaultId,
+        deviceId: this.settings.deviceId,
+        deviceShortName: deviceShortNameOf(this.settings.deviceName, this.settings.deviceId),
+        vaultDir: this.manifest.dir ?? '.obsidian/plugins/obsremote',
+        subkeys: this.subkeys,
+        excludes: allExcludes(this.settings.excludePatterns),
+      });
+      const report = await engine.syncOnce();
+      new Notice(describeSyncReport(report), report.conflicts.length > 0 ? 10000 : 5000);
+    } catch (e) {
+      new Notice(`obsremote: 同步失败：${describeError(e)}`, 8000);
+    } finally {
+      this.syncing = false;
+      this.updateStatus();
+      this.refreshSettings();
+    }
   }
 
   private async onStatusClick(): Promise<void> {
-    if (this.busy) return;
+    if (this.busy || this.syncing) return;
     if (!this.isUnlocked()) {
       await this.connectAndUnlock();
       return;
