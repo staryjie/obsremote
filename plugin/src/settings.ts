@@ -1,9 +1,16 @@
-import { App, Notice, PluginSettingTab, Setting } from 'obsidian';
+import { App, PluginSettingTab, Setting } from 'obsidian';
+import type { VaultKeyBundle } from './remote/api';
 import type ObsremotePlugin from './main';
 
 export interface ObsremoteSettings {
   hubUrl: string;
   vaultId: string;
+  /** 一次性配对码：只在首次配对时使用，成功后清空。 */
+  pairingCode: string;
+  deviceId: string;
+  deviceToken: string;
+  /** Hub 上的密钥包裹（含 salt/参数），可安全落盘；不含口令与 VDK。 */
+  keyBundle: VaultKeyBundle | null;
   deviceName: string;
   debounceMs: number;
   excludePatterns: string;
@@ -12,6 +19,10 @@ export interface ObsremoteSettings {
 export const DEFAULT_SETTINGS: ObsremoteSettings = {
   hubUrl: '',
   vaultId: '',
+  pairingCode: '',
+  deviceId: '',
+  deviceToken: '',
+  keyBundle: null,
   deviceName: '',
   debounceMs: 800,
   excludePatterns: [
@@ -24,8 +35,6 @@ export const DEFAULT_SETTINGS: ObsremoteSettings = {
 };
 
 export class ObsremoteSettingTab extends PluginSettingTab {
-  private passphrase = '';
-
   constructor(app: App, private readonly plugin: ObsremotePlugin) {
     super(app, plugin);
   }
@@ -49,26 +58,49 @@ export class ObsremoteSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
+      .setName('连接状态')
+      .setDesc(
+        this.plugin.settings.deviceId
+          ? `已配对，设备 ID：${this.plugin.settings.deviceId}`
+          : '尚未配对，填写配对码后点击“连接并解锁”',
+      );
+
+    new Setting(containerEl)
       .setName('vault_id')
-      .setDesc('由 Hub 管理命令生成，只读')
+      .setDesc('由 Hub 管理命令生成；配对后自动填入，只读')
       .addText((text) =>
         text.setValue(this.plugin.settings.vaultId).setDisabled(true),
       );
 
     new Setting(containerEl)
       .setName('配对码')
-      .setDesc('一次性输入，M1 接入流程实现；当前不会保存')
-      .addText((text) => text.setPlaceholder('XXXX-XXXX-XXXX'));
+      .setDesc('仅首台设备配对时需要；一次性有效，配对成功后自动清空')
+      .addText((text) =>
+        text
+          .setPlaceholder('XXXXX-XXXXX')
+          .setValue(this.plugin.settings.pairingCode)
+          .onChange(async (value) => {
+            this.plugin.settings.pairingCode = value;
+            await this.plugin.saveSettings();
+          }),
+      );
 
     new Setting(containerEl)
-      .setName('口令')
-      .setDesc('不落盘，仅解锁时输入；M1 实现')
-      .addText((text) => {
-        text.inputEl.type = 'password';
-        text.setPlaceholder('至少 10 个字符').onChange((value) => {
-          this.passphrase = value;
-        });
-      });
+      .setName('解锁')
+      .setDesc('口令不会被保存；每次启动后都需要重新解锁')
+      .addButton((button) =>
+        button
+          .setButtonText('连接并解锁')
+          .setCta()
+          .onClick(() => {
+            void this.plugin.connectAndUnlock();
+          }),
+      )
+      .addButton((button) =>
+        button.setButtonText('锁定').onClick(() => {
+          void this.plugin.lock();
+        }),
+      );
 
     new Setting(containerEl)
       .setName('设备名')
@@ -108,15 +140,6 @@ export class ObsremoteSettingTab extends PluginSettingTab {
             this.plugin.settings.excludePatterns = value;
             await this.plugin.saveSettings();
           }),
-      );
-
-    new Setting(containerEl)
-      .setName('连接')
-      .setDesc('同步引擎将在 M2 实现')
-      .addButton((button) =>
-        button.setButtonText('测试连接').onClick(() => {
-          new Notice('obsremote: 连接测试将在 M1 实现');
-        }),
       );
   }
 }

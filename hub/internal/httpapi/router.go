@@ -2,19 +2,54 @@
 package httpapi
 
 import (
+	"encoding/base64"
+	"errors"
 	"net/http"
+	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"go.uber.org/zap"
+
+	"obsremote/hub/internal/auth"
+	"obsremote/hub/internal/store"
+)
+
+const (
+	ctxKeyDeviceID = "obsremote.device_id"
+	ctxKeyVaultID  = "obsremote.vault_id"
+
+	defaultRedeemLimit  = 10
+	defaultRedeemWindow = time.Minute
+
+	minKdfMemKib = 8 * 1024
+	maxKdfMemKib = 4 * 1024 * 1024
+	maxKdfOps    = 100
+	saltBytes    = 16
+	minWrapped   = 42 // version+alg+nonce+tag
+	maxWrapped   = 1024
 )
 
 type Deps struct {
-	Version string
-	Logger  *zap.Logger
+	Version       string
+	Logger        *zap.Logger
+	Store         *store.Store
+	Now           func() time.Time
+	RedeemLimiter *Limiter
 }
 
-// NewRouter 构建路由。M0 只有 /healthz，其余 /api/v1 路径返回 404 not_implemented。
+// NewRouter 构建路由。M1 提供健康检查、配对兑换与 vault 密钥读取/写入。
 func NewRouter(d Deps) *gin.Engine {
+	if d.Now == nil {
+		d.Now = time.Now
+	}
+	if d.Logger == nil {
+		d.Logger = zap.NewNop()
+	}
+	if d.RedeemLimiter == nil {
+		d.RedeemLimiter = NewLimiter(defaultRedeemLimit, defaultRedeemWindow, d.Now)
+	}
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
 	r.Use(gin.Recovery())
@@ -28,9 +63,181 @@ func NewRouter(d Deps) *gin.Engine {
 	})
 
 	api := r.Group("/api/v1")
-	api.Any("/*path", func(c *gin.Context) {
+	api.POST("/pair/redeem", d.handleRedeem)
+
+	vaults := api.Group("/vaults/:vault_id")
+	vaults.Use(d.requireDevice())
+	vaults.GET("/key", d.handleGetKey)
+	vaults.PUT("/key", d.handlePutKey)
+
+	r.NoRoute(func(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "not_implemented"})
 	})
 
 	return r
+}
+
+func abortJSON(c *gin.Context, status int, code string) {
+	c.AbortWithStatusJSON(status, gin.H{"error": code})
+}
+
+// requireDevice 校验设备令牌（Bearer），并记录设备与所属 vault。
+func (d Deps) requireDevice() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		header := c.GetHeader("Authorization")
+		const prefix = "Bearer "
+		if !strings.HasPrefix(header, prefix) {
+			abortJSON(c, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		token := strings.TrimSpace(strings.TrimPrefix(header, prefix))
+		if token == "" || d.Store == nil {
+			abortJSON(c, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		dev, err := d.Store.FindDeviceByTokenHash(auth.HashToken(token))
+		if err != nil || dev.RevokedAt.Valid {
+			abortJSON(c, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		c.Set(ctxKeyDeviceID, dev.DeviceID)
+		c.Set(ctxKeyVaultID, dev.VaultID)
+		c.Next()
+	}
+}
+
+func (d Deps) handleRedeem(c *gin.Context) {
+	if !d.RedeemLimiter.Allow(c.ClientIP()) {
+		abortJSON(c, http.StatusTooManyRequests, "rate_limited")
+		return
+	}
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.Code) == "" {
+		abortJSON(c, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	if d.Store == nil {
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	nowMS := d.Now().UnixMilli()
+	vaultID, err := d.Store.ConsumePairingCode(auth.HashCode(req.Code), nowMS)
+	if err != nil {
+		if errors.Is(err, store.ErrInvalidCode) {
+			abortJSON(c, http.StatusUnauthorized, "invalid_code")
+			return
+		}
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	token, tokenHash, err := auth.GenerateDeviceToken()
+	if err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	deviceID := uuid.NewString()
+	if err := d.Store.CreateDevice(deviceID, vaultID, tokenHash, nowMS); err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"vaultId":  vaultID,
+		"deviceId": deviceID,
+		"token":    token,
+	})
+}
+
+func (d Deps) checkVault(c *gin.Context) bool {
+	if d.Store == nil {
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return false
+	}
+	if c.GetString(ctxKeyVaultID) != c.Param("vault_id") {
+		abortJSON(c, http.StatusForbidden, "forbidden")
+		return false
+	}
+	return true
+}
+
+func (d Deps) handleGetKey(c *gin.Context) {
+	if !d.checkVault(c) {
+		return
+	}
+	v, err := d.Store.GetVault(c.Param("vault_id"))
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			abortJSON(c, http.StatusNotFound, "not_found")
+			return
+		}
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	if !v.HasKey() {
+		abortJSON(c, http.StatusNotFound, "no_key")
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"kdfAlg":     v.KdfAlg.String,
+		"kdfOps":     v.KdfOps.Int64,
+		"kdfMemKib":  v.KdfMemKib.Int64,
+		"kdfSalt":    base64.StdEncoding.EncodeToString(v.KdfSalt),
+		"wrappedKey": base64.StdEncoding.EncodeToString(v.WrappedKey),
+		"wrappedVer": v.WrappedVer,
+		"keyVersion": v.KeyVersion,
+	})
+}
+
+func (d Deps) handlePutKey(c *gin.Context) {
+	if !d.checkVault(c) {
+		return
+	}
+	var req struct {
+		KdfAlg     string `json:"kdfAlg"`
+		KdfOps     int    `json:"kdfOps"`
+		KdfMemKib  int    `json:"kdfMemKib"`
+		KdfSalt    string `json:"kdfSalt"`
+		WrappedKey string `json:"wrappedKey"`
+		WrappedVer int    `json:"wrappedVer"`
+		KeyVersion int    `json:"keyVersion"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		abortJSON(c, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	if req.KdfAlg != "argon2id13" || req.KdfOps < 1 || req.KdfOps > maxKdfOps ||
+		req.KdfMemKib < minKdfMemKib || req.KdfMemKib > maxKdfMemKib ||
+		req.WrappedVer != 1 || req.KeyVersion != 1 {
+		abortJSON(c, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	salt, err := base64.StdEncoding.DecodeString(req.KdfSalt)
+	if err != nil || len(salt) != saltBytes {
+		abortJSON(c, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	wrapped, err := base64.StdEncoding.DecodeString(req.WrappedKey)
+	if err != nil || len(wrapped) < minWrapped || len(wrapped) > maxWrapped {
+		abortJSON(c, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	err = d.Store.SetVaultKey(c.Param("vault_id"), req.KdfAlg, req.KdfOps, req.KdfMemKib, salt, wrapped, req.WrappedVer, req.KeyVersion)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrKeyExists):
+			abortJSON(c, http.StatusConflict, "key_exists")
+		case errors.Is(err, store.ErrNotFound):
+			abortJSON(c, http.StatusNotFound, "not_found")
+		default:
+			c.Error(err)
+			abortJSON(c, http.StatusInternalServerError, "internal")
+		}
+		return
+	}
+	c.JSON(http.StatusCreated, gin.H{"ok": true})
 }

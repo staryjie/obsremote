@@ -8,21 +8,23 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
 	"go.uber.org/zap"
 
+	"obsremote/hub/internal/admin"
 	"obsremote/hub/internal/config"
 	"obsremote/hub/internal/httpapi"
+	"obsremote/hub/internal/store"
 )
 
 var version = "0.0.1-dev"
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "admin" {
-		fmt.Fprintln(os.Stderr, "admin: 管理命令尚未实现（计划 M1 引入）")
-		os.Exit(2)
+		os.Exit(admin.Run(os.Args[2:], os.Stdout, os.Stderr))
 	}
 
 	cfgPath := flag.String("config", "", "config yaml path")
@@ -41,7 +43,14 @@ func main() {
 	}
 	defer func() { _ = logger.Sync() }()
 
-	router := httpapi.NewRouter(httpapi.Deps{Version: version, Logger: logger})
+	st, err := store.Open(filepath.Join(cfg.DataDir, "db", "obsremote.sqlite"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "open store: %v\n", err)
+		os.Exit(1)
+	}
+	defer func() { _ = st.Close() }()
+
+	router := httpapi.NewRouter(httpapi.Deps{Version: version, Logger: logger, Store: st})
 	srv := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           router,

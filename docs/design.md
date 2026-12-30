@@ -101,6 +101,10 @@ Obsidian 插件 (obsremote)                     自建 Hub (Go + Gin)
 - 新设备接入：输入配对码（换设备令牌）+ 输入口令 → 拉取 `wrapped_key` → 本地解封得到 VDK。
 - 设备令牌与加密密钥**解耦**：令牌只授权传输通道；没有口令/VDK 拿到密文也解不开。吊销设备 = 吊销令牌。
 - 派生密钥用途：`contentKey`（blob 加密）、`manifestKey`（manifest 加密）、`blobIdKey`（blob 标识 HMAC）、`indexKey`（如需本地索引 HMAC）。
+- 当前实现参数（M1）：`kdfAlg = 'argon2id13'`，salt 16B 随机，`kdfOps = crypto_pwhash_OPSLIMIT_MODERATE`（3），`kdfMemKib = crypto_pwhash_MEMLIMIT_MODERATE / 1024`（262144）；`crypto_pwhash(32, 口令, salt, ops, memKib*1024, ALG_ARGON2ID13)` 得 KEK。
+- `wrapped_key` 帧：`version(1B)=1 ‖ alg(1B)=1 ‖ nonce(24B) ‖ ciphertext(32B)+tag(16B)`；AEAD 为 XChaCha20-Poly1305 IETF，AAD = UTF-8 字符串 `obsremote:v1:keywrap:<vault_id>`（绑定 vault，防把 A 库包裹挪给 B 库）。
+- 子密钥：对 VDK 调 `crypto_kdf_derive_from_key(32, id, ctx, VDK)`，各 32B：`id=1 'OBSR_CNT'` → contentKey，`2 'OBSR_MNF'` → manifestKey，`3 'OBSR_BID'` → blobIdKey，`4 'OBSR_IDX'` → indexKey。
+- 客户端插件内置 `libsodium-wrappers-sumo` 0.9.0：其 ESM 命名空间只有少数静态导出，完整 API 在 default 导出对象上、且要等 `ready` 解析后才挂上；CJS 构建同理。插件代码统一从 default/模块本体取对象并在每次调用前 `await ready`。
 
 ### 3.3 加密算法与格式
 
@@ -142,11 +146,11 @@ Obsidian 插件 (obsremote)                     自建 Hub (Go + Gin)
 CREATE TABLE vaults (
   vault_id       TEXT PRIMARY KEY,
   created_at     INTEGER NOT NULL,
-  kdf_alg        TEXT NOT NULL,           -- 'argon2id13'
-  kdf_ops        INTEGER NOT NULL,
-  kdf_mem_kib    INTEGER NOT NULL,
-  kdf_salt       BLOB NOT NULL,
-  wrapped_key    BLOB NOT NULL,
+  kdf_alg        TEXT,                    -- 可空：vault 由 admin 先创建，密钥材料由首台配对设备上传后才填
+  kdf_ops        INTEGER,
+  kdf_mem_kib    INTEGER,
+  kdf_salt       BLOB,
+  wrapped_key    BLOB,
   wrapped_ver    INTEGER NOT NULL DEFAULT 1,
   key_version    INTEGER NOT NULL DEFAULT 1
 );
@@ -155,7 +159,6 @@ CREATE TABLE vaults (
 CREATE TABLE devices (
   device_id      TEXT PRIMARY KEY,
   vault_id       TEXT NOT NULL,
-  name           TEXT,
   token_hash     BLOB NOT NULL,
   created_at     INTEGER NOT NULL,
   last_seen_at   INTEGER,
@@ -242,9 +245,9 @@ data/
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/pair/redeem` | {code, device_name} → {device_id, token, vault_id}
-| GET | `/vaults/{vault_id}/key` | 取 KDF 参数 + wrapped_key（新设备解锁用） |
-| PUT | `/vaults/{vault_id}/key` | 首个设备注册 wrapped_key（仅当为空） |
+| POST | `/pair/redeem` | {code} → {vaultId, deviceId, token}（设备名不上送；错误 invalid_request 400 / invalid_code 401 / rate_limited 429） |
+| GET | `/vaults/{vault_id}/key` | 取 KDF 参数 + wrapped_key（新设备解锁用）；200 {kdfAlg,kdfOps,kdfMemKib,kdfSalt,wrappedKey,wrappedVer,keyVersion}（base64 标准编码），未注册 404 no_key，跨 vault 403 forbidden |
+| PUT | `/vaults/{vault_id}/key` | 首个设备注册 wrapped_key（仅当为空）；201 {ok:true}，已存在 409 key_exists，校验失败 400 invalid_request |
 | GET | `/vaults/{vault_id}/files` | 文件列表 + 各文件 head 修订（客户端据 manifest 解密还原路径/删除状态） |
 | GET | `/vaults/{vault_id}/revisions?file_id=&limit=&before=` | 修订历史（按 seq 倒序） |
 | GET | `/vaults/{vault_id}/blobs/{blob_id}` | 取密文（manifest 或文件块） |

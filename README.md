@@ -4,8 +4,9 @@
 
 ## 状态
 
-设计阶段已完成（[设计文档](docs/design.md) v0.2，9 项决策已确认）；M0 骨架已建立：
-插件空壳可打包、Hub `/healthz` 可用、deploy compose 与 CI 配置就位。同步功能从 M1 开始。
+设计阶段已完成（[设计文档](docs/design.md) v0.2，9 项决策已确认）。M0 骨架：插件可打包、Hub `/healthz` 可用、deploy compose 与 CI 配置就位。
+
+M1（密钥与接入）已完成：Hub 提供配对码兑换设备令牌、`wrapped_key` 存取与 `admin` 管理命令；插件提供口令解锁/创建 vault 数据密钥（Argon2id → KEK，XChaCha20-Poly1305 包裹 VDK）的接入流程。同步引擎（文件上传/合并/历史）将在 M2 开始。
 
 ## 结构
 
@@ -30,6 +31,9 @@ go mod tidy
 go vet ./...
 go test ./...
 go run ./cmd/obsremote-hub
+# 管理命令（另一个终端）：创建 vault 并签发一次性配对码
+go run ./cmd/obsremote-hub admin vault create
+# 其它：admin pairing create -vault <id>、admin device revoke -device-id <id>、admin gc（未实现）
 
 # 部署（需要 Docker，设置域名后自动 HTTPS）
 $env:OBSREMOTE_DOMAIN = "sync.example.com"
@@ -37,3 +41,10 @@ docker compose -f deploy/docker-compose.yml up -d --build
 ```
 
 说明：`OBSREMOTE_DOMAIN=localhost` 仅用于本机调试（Caddy 本地证书）。
+
+## 插件接入流程（M1）
+
+1. 用 `admin vault create` 创建 vault，记下输出的 `vault_id` 与 `pairing_code`。
+2. Obsidian 设置 → Obsremote：填 Hub 地址与配对码，点「连接并解锁」，输入 vault 口令（≥10 字符）。
+   首台设备会生成 VDK 并上传包裹密钥；之后每台设备输入同一口令即可解锁同一把 VDK。
+3. 设置页显示「已解锁 / 已锁定 / 未连接」状态；口令与 VDK 均不写入磁盘，重开需再次解锁。
