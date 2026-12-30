@@ -12,6 +12,7 @@
 > M2（单设备同步）的详细设计见 [docs/m2-design.md](./m2-design.md)。
 > M3（自动同步与实时事件）的详细设计见 [docs/m3-design.md](./m3-design.md)。
 > M5（版本历史与回滚）的详细设计见 [docs/m5-design.md](./m5-design.md)（已完成）。
+> M6（部署：Docker Compose、备份与恢复、运维文档）的详细设计与决策点见 [docs/m6-design.md](./m6-design.md)。
 
 **已确认技术选型**：
 
@@ -500,7 +501,7 @@ limits:
 - **M3 实时事件与自动同步（已完成）**：Hub 提供 `/events`、一次性 `ws-ticket` 与 `/events/ws` 推送；插件侧自动同步（事件监听、去抖、指数退避重连、游标补齐、周期对账、状态栏与设置项）已实现并通过端到端验收。详细设计与实施记录见 [docs/m3-design.md](./m3-design.md)。
 - **M4 冲突处理**：三方合并 + 冲突副本 + rename/delete 冲突。已完成，详细设计见 [docs/m4-design.md](./m4-design.md)。
 - **M5 历史与回滚（已完成）**：修订列表、只读预览与恢复（以当前全部 heads 为 parents 提交新修订）、已删除文件入口；历史弹窗、命令/右键菜单与设置页入口已实现。详细设计与实施记录见 [docs/m5-design.md](./m5-design.md)。
-- **M6 部署**：Docker Compose + Caddy + 文档 + 备份指南。
+- **M6 部署**：Docker Compose + Caddy + 文档 + 备份指南。详细设计与决策点见 [docs/m6-design.md](./m6-design.md)。
 - **M2 补充：CDC 分块（已完成）**：Gear-CDC 固定参数切块、`revision_chunks` 表、`PUT /revisions` 的 `chunkBlobIds`、插件分块上传与逐块校验下载；详细设计与实施记录见 [docs/cdc-design.md](./cdc-design.md)。
 - **后续**：移动端、笔记 CRDT 协同。
 
@@ -535,3 +536,4 @@ limits:
 - M2 详细设计：`docs/m2-design.md`（AAD 修正、接口字段、store/blob 设计、插件模块拆分、测试与验收清单）
 - CDC 分块详细设计：`docs/cdc-design.md`
 - M5 版本历史详细设计：`docs/m5-design.md`
+- M6 部署详细设计：`docs/m6-design.md`
