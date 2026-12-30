@@ -222,6 +222,7 @@ docker compose exec hub obsremote-hub admin vault list   # 确认数据可见
 | 备份文件找不到 / 恢复报文件不存在 | 容器内路径：备份放 `$OBSREMOTE_DATA_PATH/backups/` 即容器 `/data/backups/`；或 `docker compose run --rm --no-deps -v <宿主机目录>:/backup hub admin restore -from /backup/xxx.tar.gz -yes` |
 | admin 命令不存在 / 参数不对 | 在 `deploy/` 目录执行。`docker compose exec hub obsremote-hub admin ...` 要写完整命令名；`docker compose run ... hub admin ...` 不用写（镜像 ENTRYPOINT 已是 `obsremote-hub`，重复写会变成启动服务） |
 | 恢复后客户端提示重同步 | 正常：设备列表与事件序列来自备份时刻，客户端重连后按事件补齐/对账即可 |
+| 从 HTTPS（Caddy）切到 HTTP 后，`/admin/` 每次登录都提示「会话已过期，请重新登录」 | 之前 HTTPS 部署时浏览器存了带 `Secure` 的同名 cookie（`obsremote_admin`，Path=/admin）；按 Cookie 规范，HTTP 响应不能用非 Secure 的同名 cookie 覆盖它，导致登录成功的 `Set-Cookie` 被丢弃、后续请求不带会话。在浏览器里清除该站点的 Cookie/站点数据后重新登录即可（Chrome：地址栏左侧图标 → 网站设置 → 清除数据；或 F12 → Application → Storage → Clear site data），可先用无痕窗口验证 |
 | 想改用 HTTPS / 已有 Caddy 配置失联 | 见第 14 节；HTTPS 相关排错（80/443 占用、证书申请失败、IP 访问握手失败 `SEC_E_ILLEGAL_MESSAGE`、内部 CA 不受信 `ERR_CERT_AUTHORITY_INVALID`）也列在第 14 节 |
 
 ## 13. 安全基线
@@ -251,7 +252,7 @@ curl -kfsS https://<域名或IP>:<HTTPS_PORT>/healthz
 - `hub` 在 HTTPS 栈里只 `expose: 8787` 不发布宿主端口，由 `caddy` 反代。
 - `caddy` 自动为域名申请证书；`localhost` 时是自签证书（`curl` 需加 `-k`）。
 - 查看日志：`docker compose -f docker-compose.https.yml logs -f hub caddy`。
-- 切回默认栈：`docker compose -f docker-compose.https.yml down` 再 `docker compose up -d`。
+- 切回默认栈：`docker compose -f docker-compose.https.yml down` 再 `docker compose up -d`（切回后浏览器里旧的 `Secure` 会话 cookie 可能让 `/admin/` 登录提示会话已过期，清掉该站点 Cookie 即可，见第 12 节排错表）。
 - 管理界面地址相应变为 `https://<域名或IP>:<HTTPS_PORT>/admin/`；插件 Hub 地址填 `https://<域名或IP>:<HTTPS_PORT>`（`normalizeServerUrl` 接受带端口的 http/https 地址）。
 
 ### 14.1 局域网 IP + HTTPS（无域名，Caddy 内部 CA）
