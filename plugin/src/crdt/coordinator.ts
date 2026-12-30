@@ -299,6 +299,78 @@ export class CrdtCoordinator {
     }
   }
 
+  /**
+   * 手动恢复：丢弃本地协作文档与未上传的 update，用 Hub 最新快照重建，
+   * 并把游标推进到快照 coveredSeq 后拉取后续 updates。
+   * 只应在该文件因 update 乱序/损坏无法收敛时使用；远端已删除（暂停）的文件不支持。
+   */
+  async resetFromSnapshot(fileId: string): Promise<boolean> {
+    if (this.disposed || !this.isCrdtFile(fileId)) return false;
+    if (this.suspended.has(fileId)) {
+      this.notify('该笔记已被远端删除，协同已暂停，无法重置');
+      return false;
+    }
+    const tracked = await this.opts.engine.trackedFiles();
+    const path = tracked[fileId]?.path;
+    if (!path || !this.isEligiblePath(path)) return false;
+
+    let info: DocInfo;
+    try {
+      info = await this.opts.api.getDocInfo(this.opts.vaultId, fileId);
+    } catch (error) {
+      if (isNotFound(error)) {
+        this.notify('服务端还没有该笔记的协同文档，无法重置');
+        return false;
+      }
+      throw error;
+    }
+    const latest = info.latestSnapshot;
+    if (!info.initialized || !latest) {
+      this.notify('服务端还没有可用于重置的协同快照');
+      return false;
+    }
+
+    const snapshotPlain = await this.fetchPlain(latest.blobId);
+    const doc = newDocFromBytes(snapshotPlain);
+    const { cursor } = await this.pullUpdatesInto(fileId, doc, latest.coveredSeq);
+
+    // 丢弃旧的本地状态：定时器、待上传 update（及幂等 updateId）、旧 Y.Doc
+    this.clearTimers(fileId);
+    this.pending.delete(fileId);
+    this.pendingUpdateIds.delete(fileId);
+    this.docs.get(fileId)?.destroy();
+    this.attachDoc(fileId, doc);
+
+    const index = await this.ensureIndex();
+    index.files[fileId] = {
+      cursor,
+      snapshotId: latest.snapshotId,
+      coveredSeq: latest.coveredSeq,
+      updatesSinceSnapshot: 0,
+      bytesSinceSnapshot: 0,
+      initializedAt: this.now(),
+    };
+    await this.persistEntry(fileId);
+
+    const text = docText(doc);
+    if (!this.opts.isEditorBound?.(path)) {
+      if (await this.opts.vaultIo.exists(path)) {
+        const local = decodeUtf8(await this.opts.vaultIo.read(path));
+        if (local !== text) await this.opts.vaultIo.write(path, encodeUtf8(text));
+      } else {
+        await this.opts.vaultIo.write(path, encodeUtf8(text));
+      }
+    }
+    await this.schedule(
+      fileId,
+      'materialize',
+      () => this.materializeRevision(fileId),
+      this.opts.materializeDelayMs ?? DEFAULT_MATERIALIZE_DELAY,
+    );
+    this.notify(`已从最新快照重置协作文档（seq=${cursor}）`);
+    return true;
+  }
+
   /** 手动把 doc 文本物化为修订快照。 */
   async materializeRevision(fileId: string): Promise<void> {
     if (this.suspended.has(fileId)) return;

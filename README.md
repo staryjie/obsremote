@@ -118,6 +118,7 @@ go run ./cmd/obsremote-hub admin vault create [-name 名称]
 - 历史面板仍是物化修订快照：选旧版本恢复时通过 `onRestoreHistory` 把文本替换成旧版本并发布为当前修订。
 - 打开中的笔记若绑定了编辑器（CM6 `yCollab`），远端更新直接作用于编辑器、由 Obsidian 自动保存而不写盘；未打开时直接写入本地文件。
 - `doc_updates`/`doc_snapshots` 由每日 GC 按 `retention.doc_grace_hours`（默认 24 小时）清理：每个文档保留最新快照，删除已被快照覆盖且超过宽限期的更新与旧快照；本地游标落后于最新快照的设备会用快照补齐。
+- 若某笔记因 update 乱序/损坏无法收敛：命令 `obsremote: 从最新快照重置当前笔记协同` 会丢弃本地尚未上传的协同更新，用 Hub 最新快照 + 后续 updates 重建（要求该文件已有 Hub 快照；远端已删除而暂停的文件不支持）。
 - 已知限制：无多人光标 UI；仅纯文本 `.md` 参与协同。
 
 ### 本地界面调试

@@ -258,7 +258,7 @@ ALTER TABLE events ADD COLUMN update_id TEXT;
 - `doc_updates` / `doc_snapshots` 的清理已实现（D8）：每日 GC 对每个文件保留最新快照，删除 `seq <= 最新快照 covered_seq` 且 `created_at` 早于 `now - retention.doc_grace_hours`（默认 24h）的更新与超宽限期的旧快照；引用计数在裁剪之后重算。游标落后于最新快照的设备在 `pull` 时先用最新快照补齐再拉取后续更新。
 - 二进制文件、非 `.md` 文件不参与 CRDT；协同关闭时回到 M4 的文件级冲突合并（可能产生冲突副本）。
 - 外部工具修改按行级 diff 转 update（`node-diff3 diffIndices`），粒度到行/字符区间，不保留工具级编辑轨迹；大文件 diff 的耗时与 `Y.Text` 单事务应用的内存需在验收中观察。
-- 乱序/损坏 update 会使该文件停止收敛（Yjs 依赖因果链，不跳过），只能等待修复或关闭协同；本期不做「从快照重置」命令。
+- 乱序/损坏 update 会使该文件停止收敛（Yjs 依赖因果链，不跳过）：可用命令 `obsremote: 从最新快照重置当前笔记协同`（`CrdtCoordinator.resetFromSnapshot`）丢弃本地协作文档与未上传的 update，用 Hub 最新快照 + 后续 updates 重建（要求该文件已有 Hub 快照；远端已删除而暂停的文件不支持），或关闭该文件的协同。
 - 不做多端光标/在线状态（awareness 网络广播）、多用户协同（vault 仍单用户）、移动端 UI 验证（`isDesktopOnly` 仍为 true，后续移动端里程碑再处理）。
 - 编辑器绑定若与 Obsidian 的 CM6 版本不兼容，按 D2 备选方案退化（需额外实现与验收）。
 
@@ -318,3 +318,9 @@ ALTER TABLE events ADD COLUMN update_id TEXT;
 - `admin gc` 新增 `-doc-grace-hours N`（0=用配置，负数=不清理），输出增加 `doc_updates=`、`doc_snapshots=`；`/admin/api/gc` JSON 增加 `docUpdates`、`docSnapshots`；Web 管理界面 GC 结果表格显示这两项。
 - 插件 `crdt/coordinator.ts pull()`：先 `getDocInfo`，若本地 `entry.cursor < latestSnapshot.coveredSeq` 则取快照（`fetchPlain`）并 `applyUpdateBytes` 重置本地文档、游标与快照计数，再从新游标拉更新；未知文档（404）直接返回。
 - 测试：`store/store_crdt_test.go` 新增 `TestGCDocLayerPruneKeepsLatestSnapshot`（宽限期 0 不清理；24h 后统计与保留集合）；`tests/crdt-coordinator.test.ts` 新增「本地游标落后于最新快照时用最新快照补齐」。
+
+### S9（从最新快照重置命令，2026-12-31）
+
+- `crdt/coordinator.ts`：`resetFromSnapshot(fileId): Promise<boolean>` —— 校验协同成员/暂停/路径与 Hub 快照；取最新快照（`fetchPlain`）后 `newDocFromBytes` → `pullUpdatesInto(latest.coveredSeq)`，清理该文件定时器、待上传 update 与幂等 updateId，`destroy` 旧 Y.Doc 后挂载新文档；写回 `index.files[fileId]`（`cursor`/`snapshotId`/`coveredSeq`，计数清零）；未绑定编辑器时写盘；安排物化。无快照/已暂停/非协同文件返回 `false` 并提示。
+- `main.ts`：命令 `obsremote: 从最新快照重置当前笔记协同`（`checkCallback` 仅 `.md`）；`confirmAction`（danger）确认后执行 `resetFromSnapshot`，随后 `editorBinding.refreshAll()` 重挂编辑器的 `yCollab`；未开启协同/未解锁/未参与协同给出 Notice。
+- 测试：`tests/crdt-coordinator.test.ts` 新增「resetFromSnapshot：丢弃本地状态，用最新快照与后续 updates 重建」「resetFromSnapshot：非协同文件与已暂停（远端删除）文件不支持」；`npm run typecheck`、`npm test`（28 文件 254 用例）、`npm run build` 通过。

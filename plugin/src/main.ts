@@ -124,6 +124,17 @@ export default class ObsremotePlugin extends Plugin {
       },
     });
 
+    this.addCommand({
+      id: 'reset-current-file-crdt',
+      name: '从最新快照重置当前笔记协同',
+      checkCallback: (checking) => {
+        const file = this.app.workspace.getActiveFile();
+        if (!file || !file.path.endsWith('.md')) return false;
+        if (!checking) void this.resetCrdtFromSnapshot(file.path);
+        return true;
+      },
+    });
+
     this.app.workspace.onLayoutReady(() => {
       this.registerEvent(
         this.app.workspace.on('file-menu', (menu, file) => {
@@ -192,6 +203,35 @@ export default class ObsremotePlugin extends Plugin {
     await this.saveSettings();
     this.applyCrdtSettings();
     new Notice(index >= 0 ? 'obsremote: 已加入协同' : 'obsremote: 已移出协同');
+  }
+
+  /** 手动恢复协同文档：丢弃本地状态，用 Hub 最新快照重建（update 乱序/损坏时用）。 */
+  async resetCrdtFromSnapshot(path: string): Promise<void> {
+    const coordinator = this.crdt;
+    if (!coordinator || !this.settings.crdtEnabled || !this.isUnlocked()) {
+      new Notice('obsremote: 协同编辑未开启或插件未解锁', 6000);
+      return;
+    }
+    const fileId = await coordinator.fileIdForPath(path);
+    if (!fileId || !coordinator.isCrdtFile(fileId)) {
+      new Notice('obsremote: 当前笔记未参与协同，无法重置', 6000);
+      return;
+    }
+    const confirmed = await confirmAction(this.app, {
+      title: '从最新快照重置协同？',
+      body: '将丢弃本地尚未上传的协同更新，并用 Hub 上的最新快照重建这篇笔记的协同文档。通常只在更新乱序或损坏导致无法收敛时使用。',
+      cta: '重置',
+      danger: true,
+    });
+    if (!confirmed) return;
+    try {
+      await coordinator.resetFromSnapshot(fileId);
+      this.editorBinding?.refreshAll();
+    } catch (error) {
+      this.lastError = describeError(error);
+      new Notice(`obsremote: 重置协作文档失败：${this.lastError}`, 8000);
+      this.updateStatus();
+    }
   }
 
   /** 协同开关/排除规则变化后：更新协调器、重评编辑器绑定，必要时拉取。 */

@@ -16,7 +16,16 @@ import {
   type CrdtHubApi,
   type CrdtSettings,
 } from '../src/crdt/coordinator';
-import { applyTextChanges, diffTextToOps, docText, encodeFullState, newDocFromBytes } from '../src/crdt/doc';
+import {
+  applyTextChanges,
+  diffTextToOps,
+  docText,
+  encodeFullState,
+  encodeStateVector,
+  encodeUpdateSince,
+  newDocFromBytes,
+  seedDoc,
+} from '../src/crdt/doc';
 import { loadCrdtIndex } from '../src/crdt/store';
 import type { FileState } from '../src/sync/state';
 import type { DirEntry, VaultIo } from '../src/sync/vaultIo';
@@ -547,5 +556,75 @@ describe('CrdtCoordinator（M8 §5）', () => {
 
     d.coordinator.setEnabled(false);
     expect(await d.coordinator.editorTarget('notes/a.md')).toBeNull();
+  });
+
+  it('resetFromSnapshot：丢弃本地状态，用最新快照与后续 updates 重建', async () => {
+    const d = await makeDevice();
+    d.io.put('notes/a.md', 'base');
+    track(d.engine, 'file-1', 'notes/a.md');
+    await d.coordinator.pullAll();
+
+    // 本地状态损坏：直接改动 live doc，产生一个待上传 update
+    const internal = d.coordinator as unknown as {
+      docs: Map<string, import('yjs').Doc>;
+      pending: Map<string, Uint8Array[]>;
+    };
+    const live = internal.docs.get('file-1')!;
+    applyTextChanges(live, diffTextToOps(docText(live), 'broken local'), 'local-test');
+    expect(internal.pending.get('file-1')?.length).toBe(1);
+
+    // 服务端：快照覆盖 seq 5，随后一条 seq 6 的 update
+    const snapDoc = seedDoc('base\nserver line');
+    const snapPlain = encodeFullState(snapDoc);
+    const snapBlobId = await blobIdFor(snapPlain, d.subkeys.blobIdKey);
+    const snapFrame = await encryptBlob(snapPlain, d.subkeys.contentKey, aadFor('blob', VAULT_ID, snapBlobId));
+    d.hub.blobs.set(snapBlobId, snapFrame);
+    await d.hub.putDocSnapshot(VAULT_ID, 'file-1', {
+      snapshotId: 'snap-reset',
+      blobId: snapBlobId,
+      coveredSeq: 5,
+      ciphertextBytes: snapFrame.length,
+    });
+    const afterSnap = newDocFromBytes(encodeFullState(snapDoc));
+    applyTextChanges(afterSnap, diffTextToOps('base\nserver line', 'base\nserver line\nlater'), 'remote-test');
+    const updatePlain = encodeUpdateSince(afterSnap, encodeStateVector(snapDoc));
+    const updateBlobId = await blobIdFor(updatePlain, d.subkeys.blobIdKey);
+    const updateFrame = await encryptBlob(updatePlain, d.subkeys.contentKey, aadFor('blob', VAULT_ID, updateBlobId));
+    d.hub.blobs.set(updateBlobId, updateFrame);
+    d.hub.seq = 5;
+    await d.hub.putDocUpdate(VAULT_ID, 'file-1', {
+      updateId: 'upd-after-snap',
+      blobId: updateBlobId,
+      ciphertextBytes: updateFrame.length,
+    });
+
+    const attempts = d.hub.updateAttempts.length;
+    const ok = await d.coordinator.resetFromSnapshot('file-1');
+    expect(ok).toBe(true);
+    expect(await d.coordinator.boundText('file-1')).toBe('base\nserver line\nlater');
+    expect(d.io.text('notes/a.md')).toBe('base\nserver line\nlater');
+    const index = await loadCrdtIndex(d.io, VAULT_DIR, VAULT_ID);
+    expect(index!.files['file-1']).toMatchObject({
+      cursor: 6,
+      snapshotId: 'snap-reset',
+      coveredSeq: 5,
+      updatesSinceSnapshot: 0,
+      bytesSinceSnapshot: 0,
+    });
+    await d.coordinator.flushPendingUpload('file-1');
+    expect(d.hub.updateAttempts.length).toBe(attempts);
+    expect(d.notices.join('\n')).toContain('已从最新快照重置');
+  });
+
+  it('resetFromSnapshot：非协同文件与已暂停（远端删除）文件不支持', async () => {
+    const d = await makeDevice();
+    d.io.put('notes/a.md', 'base');
+    track(d.engine, 'file-1', 'notes/a.md');
+    await d.coordinator.pullAll();
+
+    expect(await d.coordinator.resetFromSnapshot('file-unknown')).toBe(false);
+    d.coordinator.onFileDeleted('file-1');
+    expect(await d.coordinator.resetFromSnapshot('file-1')).toBe(false);
+    expect(d.notices.join('\n')).toContain('远端删除');
   });
 });
