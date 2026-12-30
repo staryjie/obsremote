@@ -23,7 +23,7 @@ cp .env.example .env
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `OBSREMOTE_DOMAIN` | `localhost` | 对外域名；`localhost` 时 Caddy 用自签证书，仅本地调试，插件通常不信任自签证书；也可填局域网 IP（证书由 Caddy 内部 CA 签发，浏览器首次需手动信任） |
+| `OBSREMOTE_DOMAIN` | `localhost` | 对外域名；`localhost` 时 Caddy 用自签证书，仅本地调试，插件通常不信任自签证书；也可填局域网 IP（证书由 Caddy 内部 CA 签发，需要在访问设备安装根证书，见 4.2） |
 | `OBSREMOTE_DATA_PATH` | `./data` | 宿主机数据目录（相对 `deploy/` 或绝对路径），挂载到容器 `/data` |
 | `OBSREMOTE_HTTP_PORT` | `80` | 宿主机发布的 HTTP 端口 |
 | `OBSREMOTE_HTTPS_PORT` | `443` | 宿主机发布的 HTTPS 端口（同时发布 UDP） |
@@ -94,6 +94,31 @@ docker compose exec hub obsremote-hub admin gc [-window-days N] [-max-revisions-
 - 会话 cookie 为 HttpOnly、12 小时后过期；退出请点右上角「退出」。
 - **恢复（restore）不在 Web 界面里提供**：需要先 `docker compose stop hub` 再用 `admin restore` 命令（见第 7 节）。
 - 令牌只保存在 `deploy/.env`（不要提交 git）；`/admin/` 通过 Caddy 的 HTTPS 提供，不要把 hub 的 8787 直接暴露。
+
+## 4.2 局域网 IP 访问（无域名，Caddy 内部 CA）
+
+没有域名、只在内网使用时，直接用局域网 IP + HTTPS 端口访问：
+
+1. 在 `deploy/.env` 里把 `OBSREMOTE_DOMAIN` 设为该 IP（如 `192.168.0.114`），然后重建 Caddy 让站点地址生效：
+   ```bash
+   docker compose up -d caddy
+   ```
+   Caddy 对 IP 站点自动使用内部 CA 签发带 IP SAN 的证书（`deploy/Caddyfile` 的 `default_sni` 已处理「IP 访问不发 SNI」的握手问题）。
+2. 先确认服务本身正常（忽略证书校验也应返回 200）：
+   ```bash
+   curl -kfsS https://192.168.0.114:18443/healthz
+   ```
+3. 导出内部 CA 根证书（在 `caddy-data` 卷里，容器内路径 `/data/caddy/pki/authorities/local/root.crt`）：
+   ```bash
+   docker compose exec caddy cat /data/caddy/pki/authorities/local/root.crt > obsremote-root.crt
+   ```
+4. 把 `obsremote-root.crt` 装到使用 Obsidian 的设备上，之后客户端（Obsidian 的 `requestUrl` 同样校验证书链）才会信任这张证书：
+   - **Windows**：双击 `obsremote-root.crt` →「安装证书」→ 存储位置选「当前用户」→「将所有的证书都放入下列存储」→「受信任的根证书颁发机构」→ 完成；或在 PowerShell 里执行 `certutil -user -addstore -f Root obsremote-root.crt`。然后**彻底退出并重开 Obsidian**（仅关窗口不够，需从托盘退出）。
+   - **macOS / iOS**：把证书导入「钥匙串访问」并设为「始终信任」（macOS）；iOS 需安装描述文件，再到「设置 → 通用 → 关于本机 → 证书信任设置」启用该根证书的完全信任。
+   - **Android**：用户自行安装的 CA 在 Android 7+ 上默认不被应用信任，Obsidian 可能仍报错；这种情况改用 Cloudflare Quick Tunnel 等受信证书入口。
+5. 验证：浏览器打开 `https://192.168.0.114:18443/healthz` 应无证书警告；插件 Hub 地址填 `https://192.168.0.114:18443`（`normalizeServerUrl` 接受带端口的 http/https 地址）。
+
+> 根证书与私钥一起生成在 `caddy-data` 卷里；Wi-Fi 与有线网卡可能不是同一个 IP，换 IP 后要同步改 `.env` 并重建 Caddy。
 
 ## 5. 插件接入
 
@@ -212,6 +237,7 @@ docker compose exec hub obsremote-hub admin vault list   # 确认数据可见
 | 80/443 被占用 | 先停掉占用服务。修改 `OBSREMOTE_HTTP_PORT/HTTPS_PORT` 只改变宿主端口映射，但 Caddy 申请 Let's Encrypt 证书仍需要公网 80/443，所以端口被占时优先腾出 80/443；或改用 DNS 验证（默认 Caddyfile 未配置） |
 | 证书申请失败 | 检查 DNS A/AAAA 是否生效（`dig +short 域名`）、安全组/防火墙是否放行 80/443、域名拼写；`docker compose logs caddy` |
 | 用局域网 IP 打开 `https://<IP>:<HTTPS_PORT>/admin/` 握手失败（Windows 报 `SEC_E_ILLEGAL_MESSAGE`，`curl` 000） | 浏览器对 IP 地址不发 SNI，Caddy 按 SNI 选站点会直接拒绝握手。仓库内 `deploy/Caddyfile` 已带 `default_sni {$OBSREMOTE_DOMAIN:localhost}` 解决；若改了 `.env` 里的 `OBSREMOTE_DOMAIN` 后仍有此现象，先 `docker compose up -d caddy` 让 Caddy 重建（环境变量只在重建时注入），再刷新页面。IP 作为站点地址时证书由 Caddy 内部 CA 签发，浏览器首次访问需点「高级 → 继续前往」 |
+| 插件填 `https://<IP>:<HTTPS_PORT>` 报 `net::ERR_CERT_AUTHORITY_INVALID` | 证书是 Caddy 内部 CA 签发的，设备尚未信任；确认 `.env` 的 `OBSREMOTE_DOMAIN` 已是该 IP（否则证书名是 `localhost`，信任 CA 后仍会报 `ERR_CERT_COMMON_NAME_INVALID`），按 4.2 导出 `root.crt` 装进设备受信任根，再彻底重开 Obsidian |
 | hub 写入 `/data` 报 permission denied | Linux 上执行 `sudo chown -R 10001:10001 <数据目录>` |
 | hub healthcheck 一直不健康 | `docker compose logs hub`；检查数据目录权限、磁盘空间、`/readyz` 返回值 |
 | 插件连不上 Hub | 用 `curl -fsS https://域名/healthz` 确认；插件 Hub 地址填 `https://域名`（不带端口/路径）；再看 `docker compose logs caddy hub` |
