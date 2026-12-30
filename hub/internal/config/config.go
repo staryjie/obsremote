@@ -28,6 +28,14 @@ type Limits struct {
 	MaxBlobBytes int64 `mapstructure:"max_blob_bytes"`
 }
 
+type Admin struct {
+	// Token 是管理 Web 界面的访问令牌；为空时管理面禁用。
+	Token string `mapstructure:"token"`
+}
+
+// MinAdminTokenLength 是管理令牌的最小长度：配置了令牌但少于该长度时 Hub 拒绝启动。
+const MinAdminTokenLength = 16
+
 type Config struct {
 	Listen    string    `mapstructure:"listen"`
 	DataDir   string    `mapstructure:"data_dir"`
@@ -35,6 +43,7 @@ type Config struct {
 	Events    Events    `mapstructure:"events"`
 	Auth      Auth      `mapstructure:"auth"`
 	Limits    Limits    `mapstructure:"limits"`
+	Admin     Admin     `mapstructure:"admin"`
 }
 
 // Load 读取配置：空 path 时仅使用默认值 + OBSREMOTE_* 环境变量。
@@ -50,6 +59,7 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("auth.pairing_ttl_seconds", 600)
 	v.SetDefault("auth.redeem_per_minute", 10)
 	v.SetDefault("limits.max_blob_bytes", 512*1024*1024)
+	v.SetDefault("admin.token", "")
 
 	v.SetEnvPrefix("OBSREMOTE")
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))

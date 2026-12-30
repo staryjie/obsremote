@@ -134,6 +134,14 @@
 | D8 | 删除 vault 确认 | 服务器要求 `confirm` 等于 vault id；页面须输入完整 vault id | 简单「确定吗」弹窗：防误删不够；输入固定词（如 DELETE）：不看 id 就通过。 |
 | D9 | 备份文件策略 | `data/backups/backup-<UTC>.tar.gz`，下载走 API 白名单校验；不自动清理 | 允许任意文件名：下载有路径穿越风险；自动清理：容易删掉唯一备份。 |
 
-## 10. 实施记录（待填）
+## 10. 实施记录
 
-（实施完成后在此记录：实际提交、与设计的差异、验收实测结果。）
+- **实际提交**（`feature/m7-webui` 分支上按 S1–S4 提交，随后 squash 合并到 `develop`）：
+  - S1 管理面骨架：`hub/internal/webui/`（`go:embed` 的 `index.html` / `app.js` / `styles.css` + 安全头）、`hub/internal/httpapi/admin.go` 的登录/会话/`requireAdmin` 中间件、`/` 重定向与 `/admin/` 静态服务、`config` 的 `admin.token` 与启动校验（长度 <16 直接退出）、`router.go`/`main.go` 接线。
+  - S2 管理 API：状态、vault 列表/创建/删除、配对码创建/列表、设备列表/吊销、GC、备份列表/创建/下载；`httpapi/admin_test.go` 覆盖 A1–A10（含 CSRF、登录限速、cookie 属性、备份字节与磁盘一致、路径穿越拒绝）。
+  - S3 前端：登录页 + 五个标签页（概览 / Vault / 配对码 / 设备 / 备份与运维）；删除 vault 需输入完整 vault id；所有写请求带 `X-Obsremote-Request: 1`；登录页与页面内错误显示本地化文案。
+  - S4 文档与部署：`hub/config.example.yaml` 增加 `admin.token`；`deploy/.env.example` 增加 `OBSREMOTE_ADMIN_TOKEN`；`docker-compose.yml` 透传该环境变量；`docs/deploy.md` 增加「管理 Web 界面（可选）」小节；README 与 `design.md` 里程碑更新。
+- **与设计的差异**：
+  - `DELETE /admin/api/vaults/:vault_id` 响应里的 `deleted.blobs` 是数据库登记的 blob 行数（`DeleteCounts.Blobs`），物理密文目录由 `blobDirRemoved` 反映——与 §5 表格的字段名保持一致，但含义以本条为准。
+  - 登录限速器与设备配对兑换限速器各自独立（`AdminLoginLimiter` 与 `RedeemLimiter` 分开），默认都是 10 次/分钟/IP。
+  - `go test ./...` 全绿（`httpapi` 3.7s，其余包正常）；`go vet ./...` 无输出。

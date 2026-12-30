@@ -3,6 +3,7 @@ services:
     build: ../hub
     environment:
       OBSREMOTE_DATA_DIR: /data
+      OBSREMOTE_ADMIN_TOKEN: ${OBSREMOTE_ADMIN_TOKEN:-}
     volumes:
       # 数据放在宿主机目录（db/ 与 blobs/），便于备份和迁移。
       # Linux 上首次部署前需： mkdir -p ./data && sudo chown -R 10001:10001 ./data

@@ -1,0 +1,666 @@
+package httpapi
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+
+	"obsremote/hub/internal/auth"
+	"obsremote/hub/internal/backup"
+	"obsremote/hub/internal/store"
+	"obsremote/hub/internal/webui"
+)
+
+const (
+	adminSessionCookie   = "obsremote_admin"
+	adminSessionTTL      = 12 * time.Hour
+	adminLoginPerMinute  = 10
+	adminMaxSessions     = 1000
+	adminTTLMinSeconds   = 60
+	adminTTLMaxSeconds   = 86400
+	defaultPairingTTLSec = 600
+)
+
+// AdminSessions 是进程内的管理会话存储（Hub 重启后需重新登录）。
+type AdminSessions struct {
+	mu       sync.Mutex
+	sessions map[string]time.Time // 会话 id -> 绝对过期时间
+	ttl      time.Duration
+	now      func() time.Time
+}
+
+func NewAdminSessions(ttl time.Duration, now func() time.Time) *AdminSessions {
+	if now == nil {
+		now = time.Now
+	}
+	if ttl <= 0 {
+		ttl = adminSessionTTL
+	}
+	return &AdminSessions{sessions: make(map[string]time.Time), ttl: ttl, now: now}
+}
+
+func (s *AdminSessions) Create() (string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	id := base64.RawURLEncoding.EncodeToString(buf)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	if len(s.sessions) >= adminMaxSessions {
+		for k, exp := range s.sessions {
+			if !exp.After(now) {
+				delete(s.sessions, k)
+			}
+		}
+	}
+	s.sessions[id] = now.Add(s.ttl)
+	return id, nil
+}
+
+func (s *AdminSessions) Lookup(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	exp, ok := s.sessions[id]
+	if !ok {
+		return false
+	}
+	if !exp.After(s.now()) {
+		delete(s.sessions, id)
+		return false
+	}
+	return true
+}
+
+func (s *AdminSessions) Delete(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.sessions, id)
+}
+
+func adminTokenEqual(got, want string) bool {
+	g := sha256.Sum256([]byte(got))
+	w := sha256.Sum256([]byte(want))
+	return subtle.ConstantTimeCompare(g[:], w[:]) == 1
+}
+
+func requestIsHTTPS(c *gin.Context) bool {
+	if c.Request.TLS != nil {
+		return true
+	}
+	return strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https")
+}
+
+// adminEnabled 报告管理界面是否启用（未配置令牌时整个管理面为 404）。
+func (d Deps) adminEnabled() bool {
+	return strings.TrimSpace(d.AdminToken) != ""
+}
+
+func (d Deps) adminNow() time.Time {
+	if d.Now != nil {
+		return d.Now()
+	}
+	return time.Now()
+}
+
+func (d Deps) adminDefaultTTL() int {
+	if d.PairingTTLSeconds > 0 {
+		return d.PairingTTLSeconds
+	}
+	return defaultPairingTTLSec
+}
+
+// registerAdmin 注册管理页面与管理 API。管理面未启用时不注册任何路由（落到 NoRoute 404）。
+func (d Deps) registerAdmin(r *gin.Engine) {
+	if !d.adminEnabled() {
+		return
+	}
+	if d.AdminSessions == nil {
+		d.AdminSessions = NewAdminSessions(adminSessionTTL, d.Now)
+	}
+
+	headers := func(c *gin.Context) {
+		c.Header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+		c.Header("X-Content-Type-Options", "nosniff")
+		c.Header("Referrer-Policy", "no-referrer")
+		c.Next()
+	}
+
+	r.GET("/", func(c *gin.Context) {
+		c.Redirect(http.StatusFound, "/admin/")
+	})
+
+	assets := http.StripPrefix("/admin/assets/", http.FileServer(http.FS(webui.Assets())))
+	page := func(c *gin.Context) {
+		body, err := webui.Assets().Open("index.html")
+		if err != nil {
+			abortJSON(c, http.StatusInternalServerError, "internal")
+			return
+		}
+		defer func() { _ = body.Close() }()
+		c.Header("Cache-Control", "no-store")
+		c.DataFromReader(http.StatusOK, -1, "text/html; charset=utf-8", body, nil)
+	}
+	r.GET("/admin/", headers, page)
+	r.GET("/admin/assets/*filepath", headers, func(c *gin.Context) {
+		assets.ServeHTTP(c.Writer, c.Request)
+	})
+
+	admin := r.Group("/admin/api", headers)
+	admin.POST("/login", d.handleAdminLogin)
+	adminProtected := admin.Group("")
+	adminProtected.Use(d.requireAdmin())
+	adminProtected.POST("/logout", d.handleAdminLogout)
+	adminProtected.GET("/status", d.handleAdminStatus)
+	adminProtected.GET("/vaults", d.handleAdminListVaults)
+	adminProtected.POST("/vaults", d.handleAdminCreateVault)
+	adminProtected.DELETE("/vaults/:vault_id", d.handleAdminDeleteVault)
+	adminProtected.POST("/vaults/:vault_id/pairings", d.handleAdminCreatePairing)
+	adminProtected.GET("/pairings", d.handleAdminListPairings)
+	adminProtected.GET("/devices", d.handleAdminListDevices)
+	adminProtected.POST("/devices/:device_id/revoke", d.handleAdminRevokeDevice)
+	adminProtected.POST("/gc", d.handleAdminGC)
+	adminProtected.GET("/backups", d.handleAdminListBackups)
+	adminProtected.POST("/backups", d.handleAdminCreateBackup)
+	adminProtected.GET("/backups/:name", d.handleAdminDownloadBackup)
+}
+
+// requireAdmin 校验管理会话 cookie；写方法额外要求自定义请求头（防 CSRF）。
+func (d Deps) requireAdmin() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		id, err := c.Cookie(adminSessionCookie)
+		if err != nil || id == "" || d.AdminSessions == nil || !d.AdminSessions.Lookup(id) {
+			abortJSON(c, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		switch c.Request.Method {
+		case http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch:
+			if c.GetHeader("X-Obsremote-Request") != "1" {
+				abortJSON(c, http.StatusForbidden, "csrf_required")
+				return
+			}
+		}
+		c.Next()
+	}
+}
+
+func (d Deps) handleAdminLogin(c *gin.Context) {
+	if d.AdminLoginLimiter != nil && !d.AdminLoginLimiter.Allow(c.ClientIP()) {
+		abortJSON(c, http.StatusTooManyRequests, "rate_limited")
+		return
+	}
+	var req struct {
+		Token string `json:"token"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || req.Token == "" {
+		abortJSON(c, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	if !adminTokenEqual(req.Token, d.AdminToken) {
+		abortJSON(c, http.StatusUnauthorized, "invalid_token")
+		return
+	}
+	id, err := d.AdminSessions.Create()
+	if err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	c.SetSameSite(http.SameSiteLaxMode)
+	c.SetCookie(adminSessionCookie, id, int(adminSessionTTL/time.Second), "/admin", "", requestIsHTTPS(c), true)
+	c.Status(http.StatusNoContent)
+}
+
+func (d Deps) handleAdminLogout(c *gin.Context) {
+	if id, err := c.Cookie(adminSessionCookie); err == nil && id != "" && d.AdminSessions != nil {
+		d.AdminSessions.Delete(id)
+	}
+	c.SetSameSite(http.SameSiteLaxMode)
+	c.SetCookie(adminSessionCookie, "", -1, "/admin", "", requestIsHTTPS(c), true)
+	c.Status(http.StatusNoContent)
+}
+
+func (d Deps) handleAdminStatus(c *gin.Context) {
+	if d.Store == nil {
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	now := d.adminNow()
+	items, err := d.Store.ListVaults(now.UnixMilli())
+	if err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	keyed, activeDevices, pending := 0, 0, 0
+	for _, it := range items {
+		if it.Vault.HasKey() {
+			keyed++
+		}
+		activeDevices += it.ActiveDevices
+		pending += it.PendingPairings
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"version":         d.Version,
+		"protocolVersion": 1,
+		"time":            now.UTC().Format(time.RFC3339),
+		"counts": gin.H{
+			"vaults":          len(items),
+			"keyedVaults":     keyed,
+			"activeDevices":   activeDevices,
+			"pendingPairings": pending,
+		},
+	})
+}
+
+func (d Deps) handleAdminListVaults(c *gin.Context) {
+	if d.Store == nil {
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	now := d.adminNow()
+	items, err := d.Store.ListVaults(now.UnixMilli())
+	if err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	out := make([]gin.H, 0, len(items))
+	for _, it := range items {
+		out = append(out, gin.H{
+			"vaultId":         it.Vault.VaultID,
+			"createdAt":       time.UnixMilli(it.Vault.CreatedAt).UTC().Format(time.RFC3339),
+			"keySet":          it.Vault.HasKey(),
+			"devices":         it.Devices,
+			"activeDevices":   it.ActiveDevices,
+			"pendingPairings": it.PendingPairings,
+		})
+	}
+	c.JSON(http.StatusOK, gin.H{"vaults": out})
+}
+
+func (d Deps) adminTTL(raw int) (int, bool) {
+	if raw == 0 {
+		return d.adminDefaultTTL(), true
+	}
+	if raw < adminTTLMinSeconds || raw > adminTTLMaxSeconds {
+		return 0, false
+	}
+	return raw, true
+}
+
+// issueAdminPairingCode 生成并登记一次性配对码（与 admin CLI 同一逻辑：3 次重试）。
+func (d Deps) issueAdminPairingCode(vaultID string, now time.Time, ttlSeconds int) (string, time.Time, error) {
+	expiresAt := now.Add(time.Duration(ttlSeconds) * time.Second)
+	for attempt := 0; attempt < 3; attempt++ {
+		code, err := auth.GenerateCode()
+		if err != nil {
+			return "", time.Time{}, err
+		}
+		err = d.Store.CreatePairingCode(auth.HashCode(code), vaultID, now.UnixMilli(), expiresAt.UnixMilli())
+		if errors.Is(err, store.ErrCodeTaken) {
+			continue
+		}
+		if err != nil {
+			return "", time.Time{}, err
+		}
+		return code, expiresAt, nil
+	}
+	return "", time.Time{}, store.ErrCodeTaken
+}
+
+func (d Deps) handleAdminCreateVault(c *gin.Context) {
+	if d.Store == nil {
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	var req struct {
+		TTLSeconds int `json:"ttlSeconds"`
+	}
+	// 允许空 body（使用配置默认 TTL）。
+	if c.Request.ContentLength != 0 {
+		if err := c.ShouldBindJSON(&req); err != nil {
+			abortJSON(c, http.StatusBadRequest, "invalid_request")
+			return
+		}
+	}
+	ttl, ok := d.adminTTL(req.TTLSeconds)
+	if !ok {
+		abortJSON(c, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	now := d.adminNow()
+	vaultID := uuid.NewString()
+	if err := d.Store.CreateVault(vaultID, now.UnixMilli()); err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	code, expiresAt, err := d.issueAdminPairingCode(vaultID, now, ttl)
+	if err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	c.JSON(http.StatusCreated, gin.H{
+		"vaultId":     vaultID,
+		"pairingCode": code,
+		"expiresAt":   expiresAt.UTC().Format(time.RFC3339),
+	})
+}
+
+func (d Deps) handleAdminDeleteVault(c *gin.Context) {
+	if d.Store == nil {
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	vaultID := c.Param("vault_id")
+	var req struct {
+		Confirm string `json:"confirm"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || req.Confirm != vaultID {
+		abortJSON(c, http.StatusBadRequest, "confirm_mismatch")
+		return
+	}
+	counts, err := d.Store.DeleteVault(vaultID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			abortJSON(c, http.StatusNotFound, "vault_not_found")
+			return
+		}
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	blobDirRemoved := true
+	if d.Blob != nil {
+		if err := d.Blob.RemoveVault(vaultID); err != nil {
+			blobDirRemoved = false
+			c.Error(err)
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"deleted": gin.H{
+			"devices":         counts.Devices,
+			"pairingCodes":    counts.PairingCodes,
+			"files":           counts.Files,
+			"revisions":       counts.Revisions,
+			"revisionParents": counts.RevisionParents,
+			"revisionChunks":  counts.RevisionChunks,
+			"blobs":           counts.Blobs,
+			"events":          counts.Events,
+		},
+		"blobDirRemoved": blobDirRemoved,
+	})
+}
+
+func (d Deps) handleAdminCreatePairing(c *gin.Context) {
+	if d.Store == nil {
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	vaultID := c.Param("vault_id")
+	if _, err := d.Store.GetVault(vaultID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			abortJSON(c, http.StatusNotFound, "vault_not_found")
+			return
+		}
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	var req struct {
+		TTLSeconds int `json:"ttlSeconds"`
+	}
+	if c.Request.ContentLength != 0 {
+		if err := c.ShouldBindJSON(&req); err != nil {
+			abortJSON(c, http.StatusBadRequest, "invalid_request")
+			return
+		}
+	}
+	ttl, ok := d.adminTTL(req.TTLSeconds)
+	if !ok {
+		abortJSON(c, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	code, expiresAt, err := d.issueAdminPairingCode(vaultID, d.adminNow(), ttl)
+	if err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	c.JSON(http.StatusCreated, gin.H{
+		"pairingCode": code,
+		"expiresAt":   expiresAt.UTC().Format(time.RFC3339),
+	})
+}
+
+func timeMillisJSON(v int64) string {
+	return time.UnixMilli(v).UTC().Format(time.RFC3339)
+}
+
+func nullableMillisJSON(valid bool, v int64) any {
+	if !valid {
+		return nil
+	}
+	return timeMillisJSON(v)
+}
+
+func (d Deps) handleAdminListPairings(c *gin.Context) {
+	if d.Store == nil {
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	items, err := d.Store.ListPairingCodes(c.Query("vault_id"))
+	if err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	now := d.adminNow().UnixMilli()
+	out := make([]gin.H, 0, len(items))
+	for _, it := range items {
+		id := hex.EncodeToString(it.CodeHash)
+		if len(id) > 12 {
+			id = id[:12]
+		}
+		status := "active"
+		if it.UsedAt.Valid {
+			status = "used"
+		} else if it.ExpiresAt <= now {
+			status = "expired"
+		}
+		out = append(out, gin.H{
+			"id":        id,
+			"vaultId":   it.VaultID,
+			"createdAt": timeMillisJSON(it.CreatedAt),
+			"expiresAt": timeMillisJSON(it.ExpiresAt),
+			"usedAt":    nullableMillisJSON(it.UsedAt.Valid, it.UsedAt.Int64),
+			"status":    status,
+		})
+	}
+	c.JSON(http.StatusOK, gin.H{"pairings": out})
+}
+
+func (d Deps) handleAdminListDevices(c *gin.Context) {
+	if d.Store == nil {
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	items, err := d.Store.ListDevices(c.Query("vault_id"))
+	if err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	out := make([]gin.H, 0, len(items))
+	for _, it := range items {
+		status := "active"
+		if it.RevokedAt.Valid {
+			status = "revoked"
+		}
+		out = append(out, gin.H{
+			"deviceId":   it.DeviceID,
+			"vaultId":    it.VaultID,
+			"createdAt":  timeMillisJSON(it.CreatedAt),
+			"lastSeenAt": nullableMillisJSON(it.LastSeenAt.Valid, it.LastSeenAt.Int64),
+			"revokedAt":  nullableMillisJSON(it.RevokedAt.Valid, it.RevokedAt.Int64),
+			"status":     status,
+		})
+	}
+	c.JSON(http.StatusOK, gin.H{"devices": out})
+}
+
+func (d Deps) handleAdminRevokeDevice(c *gin.Context) {
+	if d.Store == nil {
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	deviceID := c.Param("device_id")
+	n, err := d.Store.RevokeDevice(deviceID, d.adminNow().UnixMilli())
+	if err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	if n == 0 {
+		abortJSON(c, http.StatusNotFound, "device_not_found")
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"revoked": n})
+}
+
+func (d Deps) handleAdminGC(c *gin.Context) {
+	if d.Store == nil {
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	counts, deleted, err := d.Store.GC(d.adminNow().UnixMilli(), d.Retention, d.EventsPolicy)
+	if err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	removed, failed := 0, 0
+	for _, b := range deleted {
+		if d.Blob == nil {
+			failed++
+			continue
+		}
+		if err := d.Blob.Delete(b.VaultID, b.BlobID); err != nil {
+			failed++
+			c.Error(err)
+			continue
+		}
+		removed++
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"revisions":        counts.Revisions,
+		"revisionParents":  counts.RevisionParents,
+		"revisionChunks":   counts.RevisionChunks,
+		"blobs":            counts.Blobs,
+		"events":           counts.Events,
+		"blobFilesDeleted": removed,
+		"blobFileErrors":   failed,
+	})
+}
+
+var backupNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*\.tar\.gz$`)
+
+func (d Deps) backupDir() string {
+	return filepath.Join(d.DataDir, "backups")
+}
+
+func (d Deps) handleAdminListBackups(c *gin.Context) {
+	dir := d.backupDir()
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	out := make([]gin.H, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() || !backupNamePattern.MatchString(entry.Name()) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		out = append(out, gin.H{
+			"name":      entry.Name(),
+			"sizeBytes": info.Size(),
+			"createdAt": info.ModTime().UTC().Format(time.RFC3339),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i]["name"].(string) > out[j]["name"].(string)
+	})
+	c.JSON(http.StatusOK, gin.H{"backups": out})
+}
+
+func (d Deps) handleAdminCreateBackup(c *gin.Context) {
+	dir := d.backupDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	now := d.adminNow()
+	base := "backup-" + now.UTC().Format("20060102-150405")
+	name := base + ".tar.gz"
+	for i := 1; i < 100; i++ {
+		if _, err := os.Stat(filepath.Join(dir, name)); errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		name = base + "-" + strconv.Itoa(i) + ".tar.gz"
+	}
+	outPath := filepath.Join(dir, name)
+	sum, err := backup.Create(d.DataDir, outPath, now, d.Version)
+	if err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	c.JSON(http.StatusCreated, gin.H{
+		"name":      name,
+		"sizeBytes": sum.SizeBytes,
+		"files":     sum.Files,
+		"dbBytes":   sum.DBBytes,
+		"schema":    sum.SchemaVer,
+		"blobs":     sum.BlobFiles,
+	})
+}
+
+func (d Deps) handleAdminDownloadBackup(c *gin.Context) {
+	name := c.Param("name")
+	if !backupNamePattern.MatchString(name) {
+		abortJSON(c, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	path := filepath.Join(d.backupDir(), name)
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		abortJSON(c, http.StatusNotFound, "not_found")
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.FileAttachment(path, name)
+}

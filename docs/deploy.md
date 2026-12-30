@@ -27,6 +27,7 @@ cp .env.example .env
 | `OBSREMOTE_DATA_PATH` | `./data` | 宿主机数据目录（相对 `deploy/` 或绝对路径），挂载到容器 `/data` |
 | `OBSREMOTE_HTTP_PORT` | `80` | 宿主机发布的 HTTP 端口 |
 | `OBSREMOTE_HTTPS_PORT` | `443` | 宿主机发布的 HTTPS 端口（同时发布 UDP） |
+| `OBSREMOTE_ADMIN_TOKEN` | 空 | 管理 Web 界面 `/admin/` 的登录令牌；留空则管理面禁用（404），非空须 ≥16 个字符 |
 
 创建数据目录并授权（容器内以 uid 10001 运行；Linux 上必须做，否则 hub 无法写库与 blob）：
 
@@ -82,6 +83,17 @@ docker compose exec hub obsremote-hub admin gc [-window-days N] [-max-revisions-
 
 - 配对码一次性使用；过期或已用后重新签发即可。
 - 除 `backup`/`restore` 外，admin 命令可直接操作在线数据库；`backup` 也可在线执行（见下），`restore` 必须先停 hub。
+
+## 4.1 管理 Web 界面（可选）
+
+在 `deploy/.env` 里设置 `OBSREMOTE_ADMIN_TOKEN`（至少 16 个字符）后 `docker compose up -d` 重建 hub，
+然后浏览器打开 `https://$OBSREMOTE_DOMAIN/admin/`，输入该令牌登录：
+
+- 可以创建/删除 vault、签发配对码、查看与吊销设备、手动触发 GC、创建并下载备份。
+- 删除 vault 需要在页面上输入完整的 vault id；操作失败会在页面顶部显示原因。
+- 会话 cookie 为 HttpOnly、12 小时后过期；退出请点右上角「退出」。
+- **恢复（restore）不在 Web 界面里提供**：需要先 `docker compose stop hub` 再用 `admin restore` 命令（见第 7 节）。
+- 令牌只保存在 `deploy/.env`（不要提交 git）；`/admin/` 通过 Caddy 的 HTTPS 提供，不要把 hub 的 8787 直接暴露。
 
 ## 5. 插件接入
 

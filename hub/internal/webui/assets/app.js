@@ -1,0 +1,569 @@
+'use strict';
+
+// ---------- 基础工具 ----------
+
+const state = {
+  tab: 'vaults',
+  status: null,
+  vaults: [],
+  pairings: [],
+  devices: [],
+  backups: [],
+};
+
+const TABS = ['vaults', 'pairings', 'devices', 'backups', 'maintenance'];
+const TTL_OPTIONS = [600, 3600, 86400];
+
+function $(selector, root = document) {
+  return root.querySelector(selector);
+}
+
+function $all(selector, root = document) {
+  return Array.from(root.querySelectorAll(selector));
+}
+
+/** 创建元素：props 支持 class/text/dataset/on* 事件，其余作为属性。 */
+function h(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(props)) {
+    if (key === 'class') node.className = value;
+    else if (key === 'text') node.textContent = value;
+    else if (key === 'dataset') Object.assign(node.dataset, value);
+    else if (key.startsWith('on') && typeof value === 'function') node.addEventListener(key.slice(2), value);
+    else if (value !== false && value !== null && value !== undefined) node.setAttribute(key, value === true ? '' : String(value));
+  }
+  for (const child of children) {
+    if (child === null || child === undefined || child === false) continue;
+    node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
+  return node;
+}
+
+function shortId(id, len = 8) {
+  return String(id || '').slice(0, len);
+}
+
+function fmtTime(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  return d.toLocaleString('zh-CN', { hour12: false });
+}
+
+function fmtBytes(n) {
+  if (n === null || n === undefined) return '—';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
+}
+
+let toastTimer = null;
+function toast(message) {
+  const el = $('#toast');
+  el.textContent = message;
+  el.hidden = false;
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; }, 3000);
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    // 非安全上下文（或浏览器拒绝）时退回 execCommand
+  }
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.style.position = 'fixed';
+  area.style.opacity = '0';
+  document.body.append(area);
+  area.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch { ok = false; }
+  area.remove();
+  return ok;
+}
+
+function copyButton(text, label = '复制') {
+  return h('button', {
+    type: 'button', class: 'link', title: '复制完整值',
+    onclick: async () => {
+      const ok = await copyText(text);
+      toast(ok ? '已复制' : '复制失败，请手动选择复制');
+    },
+  }, label);
+}
+
+// ---------- API ----------
+
+class ApiError extends Error {
+  constructor(status, code) {
+    super(code);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function api(method, path, body) {
+  const headers = {};
+  if (method !== 'GET' && method !== 'HEAD') headers['X-Obsremote-Request'] = '1';
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  const res = await fetch('/admin/api' + path, {
+    method,
+    headers,
+    credentials: 'same-origin',
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (res.status === 204) return null;
+  const data = await res.json().catch(() => null);
+  if (!res.ok) throw new ApiError(res.status, (data && data.error) || `HTTP ${res.status}`);
+  return data;
+}
+
+function handleError(err) {
+  if (err instanceof ApiError) {
+    if (err.status === 401) { showLogin('会话已过期，请重新登录'); return; }
+    toast(errorText(err.code));
+    return;
+  }
+  toast('请求失败：' + (err && err.message ? err.message : err));
+}
+
+function errorText(code) {
+  const map = {
+    invalid_request: '请求参数不合法',
+    invalid_token: '令牌不正确',
+    rate_limited: '尝试过于频繁，请稍后再试',
+    csrf_required: '请求被拒绝（缺少校验头），请刷新页面重试',
+    unauthorized: '会话已过期，请重新登录',
+    vault_not_found: 'vault 不存在',
+    device_not_found: '设备不存在或已吊销',
+    confirm_mismatch: '确认内容与 vault id 不一致',
+    not_found: '资源不存在',
+    internal: '服务器内部错误',
+  };
+  return map[code] || ('请求失败：' + code);
+}
+
+// ---------- 视图切换 ----------
+
+function showLogin(message) {
+  $('#app-view').hidden = true;
+  $('#login-view').hidden = false;
+  const err = $('#login-error');
+  if (message) { err.textContent = message; err.hidden = false; } else { err.hidden = true; }
+  $('#login-token').focus();
+}
+
+function showApp() {
+  $('#login-view').hidden = true;
+  $('#app-view').hidden = false;
+  $('#login-error').hidden = true;
+}
+
+async function submitLogin(event) {
+  event.preventDefault();
+  const token = $('#login-token').value.trim();
+  if (!token) return;
+  try {
+    const res = await fetch('/admin/api/login', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', 'X-Obsremote-Request': '1' },
+      body: JSON.stringify({ token }),
+    });
+    if (res.status === 204) {
+      $('#login-token').value = '';
+      await enterApp();
+      return;
+    }
+    showLogin(errorText(res.status === 401 ? 'invalid_token' : res.status === 429 ? 'rate_limited' : 'internal'));
+  } catch {
+    showLogin('无法连接到 Hub，请稍后重试');
+  }
+}
+
+async function logout() {
+  try { await api('POST', '/logout'); } catch { /* 忽略：直接回登录页 */ }
+  showLogin();
+}
+
+async function enterApp() {
+  showApp();
+  try {
+    await loadStatus();
+  } catch (err) { handleError(err); return; }
+  switchTab(state.tab);
+}
+
+// ---------- 状态与标签 ----------
+
+async function loadStatus() {
+  const st = await api('GET', '/status');
+  state.status = st;
+  $('#app-version').textContent = st.version || '';
+  $('#stat-vaults').textContent = `vaults ${st.counts.vaults}`;
+  $('#stat-keyed').textContent = `已设密钥 ${st.counts.keyedVaults}`;
+  $('#stat-devices').textContent = `活跃设备 ${st.counts.activeDevices}`;
+  $('#stat-pending').textContent = `待用配对码 ${st.counts.pendingPairings}`;
+}
+
+function switchTab(name) {
+  if (!TABS.includes(name)) name = 'vaults';
+  state.tab = name;
+  for (const btn of $all('.tabs [role="tab"]')) {
+    const active = btn.dataset.tab === name;
+    btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    btn.classList.toggle('active', active);
+  }
+  for (const tab of TABS) $('#tab-' + tab).hidden = tab !== name;
+  loadTab();
+}
+
+async function loadTab() {
+  try {
+    switch (state.tab) {
+      case 'vaults': await loadVaults(); break;
+      case 'pairings': await loadVaults(); await loadPairings(); break;
+      case 'devices': await loadVaults(); await loadDevices(); break;
+      case 'backups': await loadBackups(); break;
+      case 'maintenance': break;
+    }
+  } catch (err) { handleError(err); }
+}
+
+async function refreshAll() {
+  try {
+    await loadStatus();
+  } catch (err) { handleError(err); return; }
+  await loadTab();
+}
+
+// ---------- Vaults ----------
+
+async function loadVaults() {
+  const data = await api('GET', '/vaults');
+  state.vaults = data.vaults || [];
+  renderVaults();
+  syncVaultFilters();
+}
+
+function syncVaultFilters() {
+  for (const select of [$('#pairings-filter'), $('#devices-filter')]) {
+    const current = select.value;
+    select.replaceChildren(h('option', { value: '' }, '全部 vaults'));
+    for (const v of state.vaults) {
+      select.append(h('option', { value: v.vaultId, title: v.vaultId }, shortId(v.vaultId)));
+    }
+    select.value = state.vaults.some((v) => v.vaultId === current) ? current : '';
+  }
+}
+
+function renderVaults() {
+  const table = $('#vaults-table');
+  const tbody = $('#vaults-table tbody');
+  tbody.replaceChildren();
+  const empty = state.vaults.length === 0;
+  table.hidden = empty;
+  $('#vaults-empty').hidden = !empty;
+
+  for (const v of state.vaults) {
+    tbody.append(h('tr', {},
+      h('td', { class: 'mono', title: v.vaultId }, shortId(v.vaultId), ' ', copyButton(v.vaultId)),
+      h('td', { text: fmtTime(v.createdAt) }),
+      h('td', {}, h('span', { class: 'badge ' + (v.keySet ? 'ok' : 'warn') }, v.keySet ? '已设置' : '未设置')),
+      h('td', { text: `${v.activeDevices}/${v.devices}` }),
+      h('td', { text: String(v.pendingPairings) }),
+      h('td', { class: 'ops' },
+        h('button', { type: 'button', onclick: () => createPairing(v.vaultId) }, '生成配对码'),
+        h('button', { type: 'button', class: 'danger', onclick: () => confirmDeleteVault(v) }, '删除'),
+      ),
+    ));
+  }
+}
+
+function newVaultModal() {
+  const select = h('select', { id: 'vault-ttl' },
+    ...TTL_OPTIONS.map((sec) => h('option', { value: String(sec) }, sec === 600 ? '10 分钟' : sec === 3600 ? '1 小时' : '24 小时')),
+  );
+  const create = h('button', {
+    type: 'button', class: 'primary',
+    onclick: async () => {
+      try {
+        const res = await api('POST', '/vaults', { ttlSeconds: Number(select.value) });
+        closeModal();
+        await loadStatus();
+        await loadVaults();
+        showPairingCode(res.pairingCode, res.expiresAt, res.vaultId);
+      } catch (err) { handleError(err); }
+    },
+  }, '创建');
+  openModal('新建 vault', [
+    h('label', { for: 'vault-ttl' }, '配对码有效期'),
+    select,
+    h('p', { class: 'muted' }, '创建后立即生成一次性配对码，过期需重新生成。'),
+  ], [
+    h('button', { type: 'button', onclick: closeModal }, '取消'),
+    create,
+  ]);
+}
+
+async function createPairing(vaultId) {
+  try {
+    const res = await api('POST', '/vaults/' + encodeURIComponent(vaultId) + '/pairings', { ttlSeconds: 600 });
+    showPairingCode(res.pairingCode, res.expiresAt, vaultId);
+    if (state.tab === 'pairings' || state.tab === 'vaults') {
+      await loadStatus();
+      await loadVaults();
+      if (state.tab === 'pairings') await loadPairings();
+    }
+  } catch (err) { handleError(err); }
+}
+
+function showPairingCode(code, expiresAt, vaultId) {
+  const copy = h('button', {
+    type: 'button', class: 'primary',
+    onclick: async () => {
+      const ok = await copyText(code);
+      toast(ok ? '已复制配对码' : '复制失败，请手动选择复制');
+    },
+  }, '复制');
+  const body = [
+    h('p', {}, '把下面的一次性配对码填入 Obsidian 插件设置页的「配对码」：'),
+    h('div', { class: 'code-row' }, h('code', { class: 'code-big', text: code }), copy),
+    h('p', { class: 'muted' }, '过期时间：' + fmtTime(expiresAt)),
+  ];
+  if (vaultId) body.push(h('p', { class: 'muted mono break' }, 'vault ' + vaultId));
+  openModal('配对码已生成', body, [h('button', { type: 'button', onclick: closeModal }, '关闭')]);
+  copy.focus();
+}
+
+function confirmDeleteVault(vault) {
+  const input = h('input', {
+    id: 'delete-confirm', type: 'text', autocomplete: 'off', spellcheck: 'false',
+    placeholder: '粘贴完整 vault id',
+  });
+  const del = h('button', {
+    type: 'button', class: 'danger', disabled: true,
+    onclick: async () => {
+      try {
+        await api('DELETE', '/vaults/' + encodeURIComponent(vault.vaultId), { confirm: input.value.trim() });
+        closeModal();
+        toast('vault 已删除');
+        await loadStatus();
+        await loadVaults();
+      } catch (err) { handleError(err); }
+    },
+  }, '确认删除');
+  input.addEventListener('input', () => { del.disabled = input.value.trim() !== vault.vaultId; });
+  openModal('删除 vault（不可恢复）', [
+    h('p', {}, '这会删除该 vault 的密钥包裹、设备、配对码、文件/修订/事件记录，以及密文文件目录。'),
+    h('p', { class: 'mono break' }, vault.vaultId, ' ', copyButton(vault.vaultId)),
+    h('label', { for: 'delete-confirm' }, '输入上面的完整 vault id 以确认'),
+    input,
+  ], [
+    h('button', { type: 'button', onclick: closeModal }, '取消'),
+    del,
+  ]);
+}
+
+// ---------- 配对码 ----------
+
+async function loadPairings() {
+  const filter = $('#pairings-filter').value;
+  const query = filter ? '?vault_id=' + encodeURIComponent(filter) : '';
+  const data = await api('GET', '/pairings' + query);
+  state.pairings = data.pairings || [];
+  renderPairings();
+}
+
+function renderPairings() {
+  const table = $('#pairings-table');
+  const tbody = $('#pairings-table tbody');
+  tbody.replaceChildren();
+  const empty = state.pairings.length === 0;
+  table.hidden = empty;
+  $('#pairings-empty').hidden = !empty;
+
+  for (const p of state.pairings) {
+    const badge = p.status === 'active' ? 'ok' : p.status === 'used' ? 'muted' : 'warn';
+    tbody.append(h('tr', {},
+      h('td', { class: 'mono', text: p.id }),
+      h('td', { class: 'mono', title: p.vaultId }, shortId(p.vaultId)),
+      h('td', { text: fmtTime(p.createdAt) }),
+      h('td', { text: fmtTime(p.expiresAt) }),
+      h('td', { text: p.usedAt ? fmtTime(p.usedAt) : '—' }),
+      h('td', {}, h('span', { class: 'badge ' + badge }, p.status)),
+    ));
+  }
+}
+
+// ---------- 设备 ----------
+
+async function loadDevices() {
+  const filter = $('#devices-filter').value;
+  const query = filter ? '?vault_id=' + encodeURIComponent(filter) : '';
+  const data = await api('GET', '/devices' + query);
+  state.devices = data.devices || [];
+  renderDevices();
+}
+
+function renderDevices() {
+  const table = $('#devices-table');
+  const tbody = $('#devices-table tbody');
+  tbody.replaceChildren();
+  const empty = state.devices.length === 0;
+  table.hidden = empty;
+  $('#devices-empty').hidden = !empty;
+
+  for (const d of state.devices) {
+    const active = d.status === 'active';
+    tbody.append(h('tr', {},
+      h('td', { class: 'mono', title: d.deviceId }, shortId(d.deviceId), ' ', copyButton(d.deviceId)),
+      h('td', { class: 'mono', title: d.vaultId }, shortId(d.vaultId)),
+      h('td', { text: fmtTime(d.createdAt) }),
+      h('td', { text: d.lastSeenAt ? fmtTime(d.lastSeenAt) : '—' }),
+      h('td', { text: d.revokedAt ? fmtTime(d.revokedAt) : '—' }),
+      h('td', {}, h('span', { class: 'badge ' + (active ? 'ok' : 'warn') }, d.status)),
+      h('td', { class: 'ops' }, active
+        ? h('button', { type: 'button', class: 'danger', onclick: () => confirmRevokeDevice(d) }, '吊销')
+        : ''),
+    ));
+  }
+}
+
+function confirmRevokeDevice(device) {
+  const revoke = h('button', {
+    type: 'button', class: 'danger',
+    onclick: async () => {
+      try {
+        await api('POST', '/devices/' + encodeURIComponent(device.deviceId) + '/revoke');
+        closeModal();
+        toast('设备已吊销');
+        await loadStatus();
+        await loadDevices();
+      } catch (err) { handleError(err); }
+    },
+  }, '确认吊销');
+  openModal('吊销设备', [
+    h('p', {}, '吊销后该设备令牌立即失效，需要重新配对才能同步。'),
+    h('p', { class: 'mono break' }, device.deviceId),
+  ], [
+    h('button', { type: 'button', onclick: closeModal }, '取消'),
+    revoke,
+  ]);
+}
+
+// ---------- 备份 ----------
+
+async function loadBackups() {
+  const data = await api('GET', '/backups');
+  state.backups = data.backups || [];
+  renderBackups();
+}
+
+function renderBackups() {
+  const table = $('#backups-table');
+  const tbody = $('#backups-table tbody');
+  tbody.replaceChildren();
+  const empty = state.backups.length === 0;
+  table.hidden = empty;
+  $('#backups-empty').hidden = !empty;
+
+  for (const b of state.backups) {
+    tbody.append(h('tr', {},
+      h('td', { class: 'mono', text: b.name }),
+      h('td', { text: fmtBytes(b.sizeBytes) }),
+      h('td', { text: fmtTime(b.createdAt) }),
+      h('td', {}, h('a', { href: '/admin/api/backups/' + encodeURIComponent(b.name), download: b.name }, '下载')),
+    ));
+  }
+}
+
+async function createBackup() {
+  const button = $('#btn-new-backup');
+  button.disabled = true;
+  try {
+    const res = await api('POST', '/backups');
+    toast(`备份已创建：${res.name}（${fmtBytes(res.sizeBytes)}）`);
+    await loadBackups();
+  } catch (err) { handleError(err); } finally { button.disabled = false; }
+}
+
+// ---------- 维护（GC） ----------
+
+async function runGC() {
+  const button = $('#btn-gc');
+  button.disabled = true;
+  try {
+    const res = await api('POST', '/gc');
+    const fields = [
+      ['修订', res.revisions], ['父子边', res.revisionParents], ['分块关联', res.revisionChunks],
+      ['blob 元数据', res.blobs], ['事件', res.events],
+      ['删除密文件', res.blobFilesDeleted], ['删除失败', res.blobFileErrors],
+    ];
+    $('#gc-result').replaceChildren(...fields.map(([label, value]) => h('div', { text: `${label}: ${value}` })));
+    $('#gc-result').hidden = false;
+    toast('GC 完成');
+    await loadStatus();
+  } catch (err) { handleError(err); } finally { button.disabled = false; }
+}
+
+// ---------- 弹窗 ----------
+
+function openModal(title, bodyNodes, actionNodes) {
+  $('#modal-title').textContent = title;
+  $('#modal-body').replaceChildren(...bodyNodes);
+  $('#modal-actions').replaceChildren(...actionNodes);
+  $('#modal').hidden = false;
+  const focusable = $('#modal').querySelector('input, select, button');
+  if (focusable) focusable.focus();
+}
+
+function closeModal() {
+  $('#modal').hidden = true;
+}
+
+// ---------- 启动 ----------
+
+function bindEvents() {
+  $('#login-form').addEventListener('submit', submitLogin);
+  $('#btn-logout').addEventListener('click', logout);
+  $('#btn-refresh').addEventListener('click', refreshAll);
+  $('#btn-new-vault').addEventListener('click', newVaultModal);
+  $('#btn-new-backup').addEventListener('click', createBackup);
+  $('#btn-gc').addEventListener('click', runGC);
+  for (const btn of $all('.tabs [role="tab"]')) {
+    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+  }
+  $('#pairings-filter').addEventListener('change', () => { loadPairings().catch(handleError); });
+  $('#devices-filter').addEventListener('change', () => { loadDevices().catch(handleError); });
+  $('#modal').addEventListener('click', (event) => { if (event.target === $('#modal')) closeModal(); });
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !$('#modal').hidden) closeModal();
+  });
+}
+
+async function boot() {
+  bindEvents();
+  try {
+    const res = await fetch('/admin/api/status', { credentials: 'same-origin' });
+    if (res.status === 401) { showLogin(); return; }
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const st = await res.json();
+    state.status = st;
+    showApp();
+    $('#app-version').textContent = st.version || '';
+    $('#stat-vaults').textContent = `vaults ${st.counts.vaults}`;
+    $('#stat-keyed').textContent = `已设密钥 ${st.counts.keyedVaults}`;
+    $('#stat-devices').textContent = `活跃设备 ${st.counts.activeDevices}`;
+    $('#stat-pending').textContent = `待用配对码 ${st.counts.pendingPairings}`;
+    switchTab('vaults');
+  } catch {
+    showLogin('无法连接到 Hub，请刷新重试');
+  }
+}
+
+document.addEventListener('DOMContentLoaded', boot);

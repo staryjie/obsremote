@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -38,6 +39,11 @@ func main() {
 		fmt.Fprintf(os.Stderr, "load config: %v\n", err)
 		os.Exit(1)
 	}
+	adminToken := strings.TrimSpace(cfg.Admin.Token)
+	if adminToken != "" && len(adminToken) < config.MinAdminTokenLength {
+		fmt.Fprintf(os.Stderr, "admin.token 至少需要 %d 个字符（当前 %d）\n", config.MinAdminTokenLength, len(adminToken))
+		os.Exit(1)
+	}
 
 	logger, err := zap.NewProduction()
 	if err != nil {
@@ -65,14 +71,26 @@ func main() {
 	broker := events.NewBroker()
 	defer broker.Close()
 	router := httpapi.NewRouter(httpapi.Deps{
-		Version:       version,
-		Logger:        logger,
-		Store:         st,
-		Blob:          blobs,
-		MaxBlobBytes:  cfg.Limits.MaxBlobBytes,
-		Now:           time.Now,
-		RedeemLimiter: httpapi.NewLimiter(redeemPerMinute, time.Minute, time.Now),
-		Broker:        broker,
+		Version:           version,
+		Logger:            logger,
+		Store:             st,
+		Blob:              blobs,
+		MaxBlobBytes:      cfg.Limits.MaxBlobBytes,
+		Now:               time.Now,
+		RedeemLimiter:     httpapi.NewLimiter(redeemPerMinute, time.Minute, time.Now),
+		Broker:            broker,
+		AdminToken:        adminToken,
+		DataDir:           cfg.DataDir,
+		PairingTTLSeconds: cfg.Auth.PairingTTLSeconds,
+		Retention: store.RetentionPolicy{
+			WindowDays:          cfg.Retention.WindowDays,
+			MaxRevisionsPerFile: cfg.Retention.MaxRevisionsPerFile,
+			BlobGraceHours:      cfg.Retention.BlobGraceHours,
+		},
+		EventsPolicy: store.EventsPolicy{
+			RetentionDays:     cfg.Events.RetentionDays,
+			MaxEventsPerVault: cfg.Events.MaxEventsPerVault,
+		},
 	})
 	srv := &http.Server{
 		Addr:              cfg.Listen,
@@ -125,7 +143,8 @@ func main() {
 
 	errc := make(chan error, 1)
 	go func() {
-		logger.Info("hub listening", zap.String("addr", cfg.Listen), zap.String("data_dir", cfg.DataDir))
+		logger.Info("hub listening", zap.String("addr", cfg.Listen), zap.String("data_dir", cfg.DataDir),
+			zap.Bool("admin_ui", adminToken != ""))
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errc <- err
 		}

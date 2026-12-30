@@ -44,6 +44,15 @@ type Deps struct {
 	Broker *events.Broker
 	// Tickets 是 WebSocket 一次性 ticket 存储；nil 时 NewRouter 自动创建。
 	Tickets *TicketStore
+	// 管理 Web 界面（M7）：AdminToken 为空时整个管理面（/admin/ 与 /admin/api/）为 404。
+	AdminToken        string
+	AdminSessions     *AdminSessions
+	AdminLoginLimiter *Limiter
+	// DataDir 是数据目录（备份接口写入 data/backups）。
+	DataDir           string
+	PairingTTLSeconds int
+	Retention         store.RetentionPolicy
+	EventsPolicy      store.EventsPolicy
 }
 
 // NewRouter 构建路由。M1 提供健康检查、配对兑换与 vault 密钥读取/写入。
@@ -59,6 +68,9 @@ func NewRouter(d Deps) *gin.Engine {
 	}
 	if d.Tickets == nil {
 		d.Tickets = NewTicketStore(wsTicketTTL, d.Now)
+	}
+	if d.AdminLoginLimiter == nil {
+		d.AdminLoginLimiter = NewLimiter(adminLoginPerMinute, time.Minute, d.Now)
 	}
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
@@ -102,6 +114,8 @@ func NewRouter(d Deps) *gin.Engine {
 	vaults.POST("/ws-ticket", d.handleCreateWSTicket)
 	// WS 用一次性 ticket 鉴权（浏览器 WebSocket 无法带 Bearer 头），不走 requireDevice。
 	api.GET("/vaults/:vault_id/events/ws", d.handleEventsWS)
+
+	d.registerAdmin(r)
 
 	r.NoRoute(func(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "not_implemented"})

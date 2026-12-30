@@ -20,6 +20,8 @@ M5（版本历史与回滚）已完成：插件按文件查看修订历史（分
 
 M6（部署与运维）已完成：`deploy/docker-compose.yml` 改为绑定目录数据卷、可配端口、`/readyz` 健康检查与日志轮转，新增 `deploy/.env.example`；Hub 新增 `admin backup`（`VACUUM INTO` 快照 + blobs 打成 tar.gz，含 sha256 manifest）与 `admin restore`（白名单/校验和/完整性检查，旧目录改名为 `*.pre-restore-<时间>` 保留，需 `-yes`）；运维步骤见 [docs/deploy.md](docs/deploy.md)。
 
+M7（管理 Web 界面）已完成：Hub 内嵌 `/admin/` 管理页面（原生 HTML/CSS/JS，无外部 CDN），配置 `OBSREMOTE_ADMIN_TOKEN`（或 `admin.token`，≥16 字符）后用令牌登录，可在浏览器里完成 vault 新建/删除、配对码签发、设备查看/吊销、GC、备份创建/下载；设备 API 与管理面鉴权隔离，未配置令牌时 `/admin/` 整体 404。恢复仍需停 Hub 走 CLI。详见 [docs/webui-design.md](docs/webui-design.md)。
+
 ## 结构
 
 - `plugin/`：Obsidian 插件（TypeScript）
