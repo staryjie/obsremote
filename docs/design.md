@@ -498,7 +498,7 @@ limits:
 - **M4 冲突处理**：三方合并 + 冲突副本 + rename/delete 冲突。已完成，详细设计见 [docs/m4-design.md](./m4-design.md)。
 - **M5 历史与回滚**：修订列表、恢复（保留策略 GC 已提前到 M1 收尾阶段实现）。
 - **M6 部署**：Docker Compose + Caddy + 文档 + 备份指南。
-- 后续：移动端、CDC 分块、笔记 CRDT 协同。
+- **后续：CDC 分块（详细设计见 [docs/cdc-design.md](./cdc-design.md)，待确认决策点后实施）**、移动端、笔记 CRDT 协同。
 
 ---
 
