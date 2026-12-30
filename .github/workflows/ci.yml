@@ -35,3 +35,12 @@ jobs:
       - run: go vet ./...
       - run: go test ./...
       - run: go build ./...
+
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate compose file
+        run: docker compose -f deploy/docker-compose.yml config -q
+      - name: Build Hub image
+        run: docker build -t obsremote-hub:ci ./hub

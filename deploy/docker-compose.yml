@@ -17,7 +17,8 @@ services:
   caddy:
     image: caddy:2-alpine
     depends_on:
-      - hub
+      hub:
+        condition: service_healthy
     environment:
       OBSREMOTE_DOMAIN: ${OBSREMOTE_DOMAIN:-localhost}
     ports:

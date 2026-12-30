@@ -406,9 +406,13 @@ obsremote/
 - **SQLite 驱动**：优先 `modernc.org/sqlite`（纯 Go，免 CGO，便于静态构建/Docker 小镜像）；如遇性能问题再评估 `mattn/go-sqlite3`。
 - **迁移**：`migrations/*.sql`，启动时检查版本并执行；`schema_migrations` 记录。
 - **管理 CLI**（同一二进制）：
-  - `obsremote-hub admin vault create --name` → 输出 vault_id + 一次性配对码（TTL）
-  - `obsremote-hub admin pairing create --vault` → 新配对码
-  - `obsremote-hub admin device revoke --device-id`
+  - `obsremote-hub admin vault create [-ttl 秒]` → 输出 vault_id + 一次性配对码（TTL）
+  - `obsremote-hub admin vault list` → 各 vault 的密钥/设备/待用配对码计数
+  - `obsremote-hub admin vault delete -vault <id> -yes` → 删除 vault 及其密钥包裹、设备、配对码与同步记录（不带 `-yes` 拒绝执行；blob 磁盘文件待 M2 接入后另行清理）
+  - `obsremote-hub admin pairing create -vault <id> [-ttl 秒]` → 新配对码
+  - `obsremote-hub admin pairing list [-vault <id>]` → 配对码状态（active/used/expired）
+  - `obsremote-hub admin device list [-vault <id>]` → 设备与吊销状态
+  - `obsremote-hub admin device revoke -device-id <id>`
   - `obsremote-hub admin gc`
 - **配置**：YAML（Viper）+ env 覆盖；关键项见 §7.3。
 - **日志**：zap JSON；禁止打印 token / 配对码 / 密文。

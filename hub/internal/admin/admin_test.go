@@ -2,6 +2,7 @@ package admin
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -146,5 +147,148 @@ func TestRunGcAndUsage(t *testing.T) {
 	}
 	if !strings.Contains(errBuf.String(), "用法") {
 		t.Fatalf("usage stderr = %q", errBuf.String())
+	}
+}
+
+func TestRunVaultListAndDelete(t *testing.T) {
+	cfgPath, dataDir := writeConfig(t)
+	var out, errBuf bytes.Buffer
+	if code := Run([]string{"vault", "create", "-config", cfgPath}, &out, &errBuf); code != 0 {
+		t.Fatalf("create exit = %d stderr = %s", code, errBuf.String())
+	}
+	kv := parseKV(t, out.String())
+	vaultID := kv["vault_id"]
+
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"vault", "list", "-config", cfgPath}, &out, &errBuf); code != 0 {
+		t.Fatalf("list exit = %d stderr = %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "vault_id="+vaultID) ||
+		!strings.Contains(out.String(), "key=no devices=0 active_devices=0 pending_pairings=1") {
+		t.Fatalf("list stdout = %q", out.String())
+	}
+
+	// 没有 -yes 必须拒绝
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"vault", "delete", "-config", cfgPath, "-vault", vaultID}, &out, &errBuf); code != 2 {
+		t.Fatalf("delete without -yes exit = %d", code)
+	}
+	if !strings.Contains(errBuf.String(), "-yes") {
+		t.Fatalf("delete without -yes stderr = %q", errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"vault", "delete", "-config", cfgPath, "-vault", "missing", "-yes"}, &out, &errBuf); code != 1 {
+		t.Fatalf("delete missing exit = %d", code)
+	}
+	if !strings.Contains(errBuf.String(), "vault not found") {
+		t.Fatalf("delete missing stderr = %q", errBuf.String())
+	}
+
+	// 消费配对码并建设备后重新 list
+	st := openAdminStore(t, dataDir)
+	now := time.Now().UnixMilli()
+	if _, err := st.ConsumePairingCode(auth.HashCode(kv["pairing_code"]), now); err != nil {
+		t.Fatalf("consume: %v", err)
+	}
+	if err := st.CreateDevice("dev-1", vaultID, []byte("token-hash"), now); err != nil {
+		t.Fatalf("create device: %v", err)
+	}
+	out.Reset()
+	if code := Run([]string{"vault", "list", "-config", cfgPath}, &out, &errBuf); code != 0 {
+		t.Fatalf("list exit = %d stderr = %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "key=no devices=1 active_devices=1 pending_pairings=0") {
+		t.Fatalf("list stdout = %q", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"vault", "delete", "-config", cfgPath, "-vault", vaultID, "-yes"}, &out, &errBuf); code != 0 {
+		t.Fatalf("delete exit = %d stderr = %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "deleted=1 devices=1 pairing_codes=1") {
+		t.Fatalf("delete stdout = %q", out.String())
+	}
+	if _, err := st.GetVault(vaultID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("vault still exists: %v", err)
+	}
+}
+
+func TestRunPairingListStatuses(t *testing.T) {
+	cfgPath, dataDir := writeConfig(t)
+	var out, errBuf bytes.Buffer
+	if code := Run([]string{"vault", "create", "-config", cfgPath}, &out, &errBuf); code != 0 {
+		t.Fatalf("create exit = %d stderr = %s", code, errBuf.String())
+	}
+	kv := parseKV(t, out.String())
+	vaultID := kv["vault_id"]
+
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"pairing", "list", "-config", cfgPath, "-vault", vaultID}, &out, &errBuf); code != 0 {
+		t.Fatalf("list exit = %d stderr = %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "vault_id="+vaultID) || !strings.Contains(out.String(), "status=active") ||
+		!strings.Contains(out.String(), "used_at=-") {
+		t.Fatalf("active list stdout = %q", out.String())
+	}
+
+	st := openAdminStore(t, dataDir)
+	now := time.Now().UnixMilli()
+	if _, err := st.ConsumePairingCode(auth.HashCode(kv["pairing_code"]), now); err != nil {
+		t.Fatalf("consume: %v", err)
+	}
+	if err := st.CreatePairingCode(auth.HashCode("EXPIRED-CODE"), vaultID, now-2000, now-1000); err != nil {
+		t.Fatalf("create expired: %v", err)
+	}
+	out.Reset()
+	if code := Run([]string{"pairing", "list", "-config", cfgPath, "-vault", vaultID}, &out, &errBuf); code != 0 {
+		t.Fatalf("list exit = %d stderr = %s", code, errBuf.String())
+	}
+	text := out.String()
+	if !strings.Contains(text, "status=used") || !strings.Contains(text, "status=expired") {
+		t.Fatalf("list stdout = %q", text)
+	}
+	// 不存在的 vault 过滤应为空
+	out.Reset()
+	if code := Run([]string{"pairing", "list", "-config", cfgPath, "-vault", "nope"}, &out, &errBuf); code != 0 {
+		t.Fatalf("list nope exit = %d stderr = %s", code, errBuf.String())
+	}
+	if strings.TrimSpace(out.String()) != "" {
+		t.Fatalf("list nope stdout = %q", out.String())
+	}
+}
+
+func TestRunDeviceList(t *testing.T) {
+	cfgPath, dataDir := writeConfig(t)
+	st := openAdminStore(t, dataDir)
+	now := time.Now().UnixMilli()
+	if err := st.CreateDevice("dev-x", "vault-1", []byte("th-x"), now); err != nil {
+		t.Fatalf("create device: %v", err)
+	}
+	var out, errBuf bytes.Buffer
+	if code := Run([]string{"device", "list", "-config", cfgPath, "-vault", "vault-1"}, &out, &errBuf); code != 0 {
+		t.Fatalf("list exit = %d stderr = %s", code, errBuf.String())
+	}
+	text := out.String()
+	if !strings.Contains(text, "device_id=dev-x") || !strings.Contains(text, "status=active") ||
+		!strings.Contains(text, "last_seen_at=-") || !strings.Contains(text, "revoked_at=-") {
+		t.Fatalf("device list stdout = %q", text)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"device", "revoke", "-config", cfgPath, "-device-id", "dev-x"}, &out, &errBuf); code != 0 {
+		t.Fatalf("revoke exit = %d stderr = %s", code, errBuf.String())
+	}
+	out.Reset()
+	if code := Run([]string{"device", "list", "-config", cfgPath, "-vault", "vault-1"}, &out, &errBuf); code != 0 {
+		t.Fatalf("list exit = %d stderr = %s", code, errBuf.String())
+	}
+	text = out.String()
+	if !strings.Contains(text, "status=revoked") || strings.Contains(text, "revoked_at=-") {
+		t.Fatalf("revoked device list stdout = %q", text)
 	}
 }
