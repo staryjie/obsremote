@@ -23,7 +23,7 @@ cp .env.example .env
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `OBSREMOTE_DOMAIN` | `localhost` | 对外域名；`localhost` 时 Caddy 用自签证书，仅本地调试，插件通常不信任自签证书 |
+| `OBSREMOTE_DOMAIN` | `localhost` | 对外域名；`localhost` 时 Caddy 用自签证书，仅本地调试，插件通常不信任自签证书；也可填局域网 IP（证书由 Caddy 内部 CA 签发，浏览器首次需手动信任） |
 | `OBSREMOTE_DATA_PATH` | `./data` | 宿主机数据目录（相对 `deploy/` 或绝对路径），挂载到容器 `/data` |
 | `OBSREMOTE_HTTP_PORT` | `80` | 宿主机发布的 HTTP 端口 |
 | `OBSREMOTE_HTTPS_PORT` | `443` | 宿主机发布的 HTTPS 端口（同时发布 UDP） |
@@ -211,6 +211,7 @@ docker compose exec hub obsremote-hub admin vault list   # 确认数据可见
 |---|---|
 | 80/443 被占用 | 先停掉占用服务。修改 `OBSREMOTE_HTTP_PORT/HTTPS_PORT` 只改变宿主端口映射，但 Caddy 申请 Let's Encrypt 证书仍需要公网 80/443，所以端口被占时优先腾出 80/443；或改用 DNS 验证（默认 Caddyfile 未配置） |
 | 证书申请失败 | 检查 DNS A/AAAA 是否生效（`dig +short 域名`）、安全组/防火墙是否放行 80/443、域名拼写；`docker compose logs caddy` |
+| 用局域网 IP 打开 `https://<IP>:<HTTPS_PORT>/admin/` 握手失败（Windows 报 `SEC_E_ILLEGAL_MESSAGE`，`curl` 000） | 浏览器对 IP 地址不发 SNI，Caddy 按 SNI 选站点会直接拒绝握手。仓库内 `deploy/Caddyfile` 已带 `default_sni {$OBSREMOTE_DOMAIN:localhost}` 解决；若改了 `.env` 里的 `OBSREMOTE_DOMAIN` 后仍有此现象，先 `docker compose up -d caddy` 让 Caddy 重建（环境变量只在重建时注入），再刷新页面。IP 作为站点地址时证书由 Caddy 内部 CA 签发，浏览器首次访问需点「高级 → 继续前往」 |
 | hub 写入 `/data` 报 permission denied | Linux 上执行 `sudo chown -R 10001:10001 <数据目录>` |
 | hub healthcheck 一直不健康 | `docker compose logs hub`；检查数据目录权限、磁盘空间、`/readyz` 返回值 |
 | 插件连不上 Hub | 用 `curl -fsS https://域名/healthz` 确认；插件 Hub 地址填 `https://域名`（不带端口/路径）；再看 `docker compose logs caddy hub` |

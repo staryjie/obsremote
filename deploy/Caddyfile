@@ -1,3 +1,7 @@
+{
+	default_sni {$OBSREMOTE_DOMAIN:localhost}
+}
+
 {$OBSREMOTE_DOMAIN:localhost} {
 	reverse_proxy hub:8787
 }
