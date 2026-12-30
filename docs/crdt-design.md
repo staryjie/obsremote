@@ -44,8 +44,8 @@
 | 客户端拉取更新 | `plugin/src/remote/api.ts`（`listEvents`、`listRevisions`、`listFiles`、`getBlob`/`putBlob`）、`wsClient.ts` | 游标按事件 `seq` 上界推进；事件保留被清理时 `hello.resyncRequired` 触发全量对账 |
 | 本地引擎 | `plugin/src/sync/engine.ts` | `syncOnce` 按阶段处理修订：下载 manifest → 内容（单 blob / CDC 分块）→ 冲突合并（diff3）/副本 / 删除；`uploadRevision(manifest, parents)` 用 `parents=全部 heads` 无冲突提交；`fileId` 由首次上传时的 `newUuid` 决定 |
 | 本地状态 | `plugin/src/sync/state.ts` | `state/<vaultId>.json`，`schema: 1`，`files[fileId] = {path, rev, hash, size, mtimeMs, sizeMismatch?, ...}`；`cursor` 为事件游标 |
-| 设置与命令 | `plugin/src/settings.ts`、`main.ts` | 字段含 `hubUrl`、`deviceName`、`excludePatterns`、`debounceMs`、`autoSync` 等；命令：`sync-now`、`connect-and-unlock`、`lock`；`registerEditorExtension` 尚未使用（obsidian.d.ts 7331–7345 行有签名；`editorInfoField: StateField<MarkdownFileInfo>`） |
-| 依赖 | `plugin/package.json`、`esbuild.config.mjs` | 已装 `node-diff3 ^4.0.0`、`libsodium-wrappers-sumo ^0.9.0`；**未装 `yjs` / `y-codemirror.next`**；esbuild external 含 `obsidian`、`electron`、`@codemirror/*`、`@lezer/*`（Obsidian 运行时提供 CodeMirror 6 模块） |
+| 设置与命令 | `plugin/src/settings.ts`、`main.ts` | 字段含 `hubUrl`、`deviceName`、`excludePatterns`、`debounceMs`、`autoSync` 等；命令：`sync-now`、`connect-and-unlock`、`lock`；`registerEditorExtension` 已在 M8 S6 由 `crdt/editorBinding.ts` 使用（`editorInfoField: StateField<MarkdownFileInfo>`），并新增命令 `toggle-current-file-crdt` 与设置项 `crdtEnabled` / `crdtExcludePatterns` |
+| 依赖 | `plugin/package.json`、`esbuild.config.mjs` | 已装 `node-diff3 ^4.0.0`、`libsodium-wrappers-sumo ^0.9.0`；M8 S4 起新增 `yjs ^13.6.33`、`y-codemirror.next ^0.3.6`、`y-protocols ^1.0.7`；esbuild external 含 `obsidian`、`electron`、`@codemirror/*`、`@lezer/*`（Obsidian 运行时提供 CodeMirror 6 模块） |
 | 历史与恢复 | `plugin/src/sync/history.ts`、`ui/historyModal.ts`、`engine.ts` 的 `restoreHistoryVersion` | 恢复 = 旧文本作为新修订上传（`parents=全部 heads`）+ 写本地 + `syncOnce`；M8 对协同文件改为走 CRDT 替换文本（§5.6） |
 
 已核对的 npm 版本（2026-12-30）：`yjs` 13.6.33（MIT，仅依赖 `lib0`）；`y-codemirror.next` 0.3.6（MIT，peer `@codemirror/state ^6`、`@codemirror/view ^6`、`yjs ^13.5.6`，依赖 `lib0`）；`y-protocols` 1.0.7（MIT，依赖 `lib0`，提供 `Awareness`，仅本地占位用）。`node-diff3` 4.0.0 的 `diffIndices` 可做行级 diff（已安装，无新依赖）。

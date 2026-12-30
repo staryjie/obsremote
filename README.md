@@ -61,7 +61,7 @@ go test ./...
 go run ./cmd/obsremote-hub
 # 管理命令（另一个终端）：创建 vault 并签发一次性配对码
 go run ./cmd/obsremote-hub admin vault create [-name 名称]
-# 其它：admin vault list、admin vault rename -vault <id> -name <名称>、admin vault delete -vault <id> -yes（只清数据库记录）、
+# 其它：admin vault list、admin vault rename -vault <id> -name <名称>、admin vault delete -vault <id> -yes（删数据库记录与该 vault 的密文目录）、
 #       admin pairing create -vault <id> [-ttl 秒]、admin pairing list [-vault <id>]、
 #       admin device list [-vault <id>]、admin device revoke -device-id <id>、
 #       admin gc [-window-days N] [-max-revisions-per-file N] [-events-retention-days N] [-max-events-per-vault N]

@@ -228,7 +228,7 @@ export class SyncScheduler {
 ## 5. 已知限制与非目标（M3）
 
 - 冲突合并与冲突副本仍是 M4；M3 遇到冲突只报告与跳过。
-- 分块上传仍未实现（单 blob）；大文件一次上传。
+- 分块上传仍未实现（单 blob）；大文件一次上传。（后续 CDC 分块已实现，见 [docs/cdc-design.md](./cdc-design.md)。）
 - 事件触发后做的是**状态驱动全量对账**（listFiles + 按需拉 manifest），不是按事件逐条增量下载；流量/耗时优化留待后续。
 - Hub 单实例（WS ticket 在内存）；多实例部署需外部 ticket 存储，不在 M3。
 - 移动端未验证（理论上 Obsidian 移动端 WebSocket 可用）。

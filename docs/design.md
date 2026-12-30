@@ -447,7 +447,7 @@ obsremote/
   - `obsremote-hub admin vault create [-ttl 秒] [-name 名称]` → 输出 vault_id + name + 一次性配对码（TTL）
   - `obsremote-hub admin vault list` → 各 vault 的名称/密钥/设备/待用配对码计数
   - `obsremote-hub admin vault rename -vault <id> -name <名称>` → 修改或清空 vault 的识别名称（仅管理标签，协议与插件只认 vault_id）
-  - `obsremote-hub admin vault delete -vault <id> -yes` → 删除 vault 及其密钥包裹、设备、配对码与同步记录（不带 `-yes` 拒绝执行；blob 磁盘文件待 M2 接入后另行清理）
+  - `obsremote-hub admin vault delete -vault <id> -yes` → 删除 vault 及其密钥包裹、设备、配对码与同步记录，并删除该 vault 的密文目录 `data/blobs/<vault_id>`（不带 `-yes` 拒绝执行；密文目录删除失败时数据库记录已删、命令返回 1 并提示手动清理）
   - `obsremote-hub admin pairing create -vault <id> [-ttl 秒]` → 新配对码
   - `obsremote-hub admin pairing list [-vault <id>]` → 配对码状态（active/used/expired）
   - `obsremote-hub admin device list [-vault <id>]` → 设备与吊销状态
@@ -528,7 +528,7 @@ limits:
 ## 12. 里程碑
 
 - **M0 骨架**：git init（main/develop，已完成）、目录结构、CI（lint/test/build）、插件空壳可在 Obsidian 加载、Hub `/healthz` + docker compose 能起。
-- **M1 密钥与接入**：Argon2id/VDK 封装、配对码→设备令牌、wrapped_key 存取、设置页与接入流程。
+- **M1 密钥与接入（已完成）**：Argon2id/VDK 封装、配对码→设备令牌、wrapped_key 存取、设置页与接入流程。
 - **M2 单设备同步（已完成）**：blob 存储 `HEAD`/`GET`/`PUT`、`/files` 与 `/revisions` 端点、路径索引、排除规则、状态引擎与手动同步命令。详细设计见 [docs/m2-design.md](./m2-design.md)，实施差异记录见该文档 §9。
 - **M3 实时事件与自动同步（已完成）**：Hub 提供 `/events`、一次性 `ws-ticket` 与 `/events/ws` 推送；插件侧自动同步（事件监听、去抖、指数退避重连、游标补齐、周期对账、状态栏与设置项）已实现并通过端到端验收。详细设计与实施记录见 [docs/m3-design.md](./m3-design.md)。
 - **M4 冲突处理**：三方合并 + 冲突副本 + rename/delete 冲突。已完成，详细设计见 [docs/m4-design.md](./m4-design.md)。
@@ -550,7 +550,7 @@ limits:
 5. **合并库**：`node-diff3` 4.0.0（MIT，无依赖；npm registry 已核实 4.0.0，dependencies 为空）。
 6. **Argon2id 参数**：libsodium MODERATE 档（常数从 libsodium 常量读取）。
 7. **设备名称**：不上送服务端，只存客户端本地。
-8. **管理 CLI 形态**：服务器上跑 `obsremote-hub admin ...` 生成 vault 与配对码（Web 管理界面后续再加）。
+8. **管理 CLI 形态**：服务器上跑 `obsremote-hub admin ...` 生成 vault 与配对码；Web 管理界面已在 M7 实现（见 [docs/webui-design.md](./webui-design.md)）。
 9. **测试策略与覆盖率门槛**：按 §11 执行——整体 ≥80%，核心（crypto/merge/sync）≥90%。
 
 ---

@@ -84,7 +84,7 @@ docker compose exec hub obsremote-hub admin vault rename -vault <vault_id> -name
 docker compose exec hub obsremote-hub admin pairing list [-vault <vault_id>]
 docker compose exec hub obsremote-hub admin device list  [-vault <vault_id>]
 docker compose exec hub obsremote-hub admin device revoke -device-id <device_id>
-docker compose exec hub obsremote-hub admin vault delete -vault <vault_id> -yes   # 只删数据库记录，blob 文件需另行清理
+docker compose exec hub obsremote-hub admin vault delete -vault <vault_id> -yes   # 同时删除数据库记录与该 vault 的密文目录 data/blobs/<vault_id>
 docker compose exec hub obsremote-hub admin gc [-window-days N] [-max-revisions-per-file N] \
     [-events-retention-days N] [-max-events-per-vault N]
 ```
