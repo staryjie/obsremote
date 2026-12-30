@@ -537,4 +537,6 @@ limits:
 - M2 详细设计：`docs/m2-design.md`（AAD 修正、接口字段、store/blob 设计、插件模块拆分、测试与验收清单）
 - CDC 分块详细设计：`docs/cdc-design.md`
 - M5 版本历史详细设计：`docs/m5-design.md`
+- M6 部署与运维详细设计：`docs/m6-design.md`（备份/恢复命令与格式、compose 配置、运维文档）
+- M3 实时事件详细设计：`docs/m3-design.md`；M4 冲突处理详细设计：`docs/m4-design.md`
 - M6 部署详细设计：`docs/m6-design.md`
