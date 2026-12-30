@@ -37,7 +37,7 @@ M7（管理 Web 界面）已完成：Hub 内嵌 `/admin/` 管理页面（原生 
 2. BRAT 设置 → **Add Beta plugin** → 填 `staryjie/obsremote` → 选中 `Obsidian Remote Sync` → Add Plugin。
 3. 启用 Obsidian Remote Sync，按下方「插件接入与同步流程」在设置页填 Hub 地址、配对码和口令。
 
-更新由 BRAT 负责：在 BRAT 里点「Check for updates」或重启 Obsidian。发版规则：`plugin/manifest.json` 的 `version`、Git tag、Release 名称三者一致；推送 tag 后 [`.github/workflows/release.yml`](.github/workflows/release.yml) 自动构建并上传 `main.js`、`manifest.json`、`styles.css` 三个资产。
+更新由 BRAT 负责：在 BRAT 里点「Check for updates」或重启 Obsidian。发版规则：`plugin/manifest.json` 的 `version`、Git tag、Release 名称三者一致；推送 tag 后 [`.github/workflows/release.yml`](.github/workflows/release.yml) 自动构建并上传 `main.js`、`manifest.json`、`styles.css` 三个资产（若 tag 推送未自动触发，可在 GitHub Actions 页面手动 Run workflow 并填入该 tag）。
 
 手动安装（无 BRAT）：把 Release 中的三个文件放进 `<vault>/.obsidian/plugins/obsremote/`，再在 设置 → 第三方插件 启用。
 

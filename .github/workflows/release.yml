@@ -4,6 +4,11 @@ on:
   push:
     tags:
       - "*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "已存在的 tag（例如 0.0.1）"
+        required: true
 
 permissions:
   contents: write
@@ -23,12 +28,17 @@ jobs:
           cache-dependency-path: plugin/package-lock.json
       - run: npm ci
       - run: npm run build
-      - name: Create GitHub Release
+      - name: Create or update GitHub Release
         working-directory: .
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
-            plugin/main.js plugin/manifest.json plugin/styles.css \
-            --title "$GITHUB_REF_NAME" \
-            --notes "Obsidian Remote Sync $GITHUB_REF_NAME"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" plugin/main.js plugin/manifest.json plugin/styles.css --clobber
+          else
+            gh release create "$TAG" \
+              plugin/main.js plugin/manifest.json plugin/styles.css \
+              --title "$TAG" \
+              --notes "Obsidian Remote Sync $TAG"
+          fi
