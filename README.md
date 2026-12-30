@@ -12,6 +12,8 @@ M2（单设备手动同步）已完成：Hub 提供 blob 存储（`HEAD`/`GET`/`
 
 M3（自动同步与实时事件）已完成：Hub 提供事件日志 `GET /api/v1/vaults/{vault_id}/events?since=&limit=`（游标失效时返回 `resyncRequired`）、一次性 `POST /api/v1/vaults/{vault_id}/ws-ticket`、WebSocket 推送 `GET /api/v1/vaults/{vault_id}/events/ws?ticket=&since=`（hello/revision/ping 帧）。插件在解锁后自动建立事件通道与同步调度器：本机/远端事件去抖、断线指数退避重连、重连补齐与周期对账；冲突处理在 M4。
 
+M4（冲突处理）已完成：客户端按修订图 LCA 取 base 做文件级三方合并（`node-diff3`），冲突段本地优先并把远端版本落成冲突副本（新 file_id）；多 head 归并收敛、本地重命名复用 file_id、远端删除+本地修改按修改优先复活、本地删除+远端修改恢复下载、路径被占用时远端文件挪副本；同步提示文案同步更新。
+
 ## 结构
 
 - `plugin/`：Obsidian 插件（TypeScript）
@@ -49,7 +51,7 @@ docker compose -f deploy/docker-compose.yml up -d --build
 
 说明：`OBSREMOTE_DOMAIN=localhost` 仅用于本机调试（Caddy 本地证书）。
 
-## 插件接入与同步流程（M1 + M2 + M3）
+## 插件接入与同步流程（M1 + M2 + M3 + M4）
 
 1. 用 `admin vault create` 创建 vault，记下输出的 `vault_id` 与 `pairing_code`。
 2. Obsidian 设置 → Obsremote：填 Hub 地址与配对码，点「连接并解锁」，输入 vault 口令（≥10 字符）。
@@ -63,7 +65,7 @@ docker compose -f deploy/docker-compose.yml up -d --build
 - 解锁后点设置页「立即同步」，或命令面板执行 `obsremote: 立即同步`（或点状态栏在已解锁时进入设置）。
 - 一轮同步是双向的：本地修改/新增会上传为新修订；远端有新修订且本地未改会下载落地；远端删除会使本地文件移入 Obsidian 回收站；本地删除会上传删除修订。同步状态保存在 `<插件目录>/state/<vault_id>.json`（插件目录 `.obsidian/plugins/obsremote/` 默认被排除，不参与同步）。
 - 排除规则：默认排除 `.obsidian/workspace*.json`、`.obsidian/cache`、`.trash/`、`.git/`、`node_modules/`；设置页可追加 glob（`*`、`**`、`?`、`dir/`）。
-- 同一文件两端都改了或路径被占用时，本轮跳过该文件并在提示/报告里列出冲突原因（不覆盖本地内容）；合并与冲突副本在 M4 实现。
+- 同一文件两端都改了或路径被占用时，按下方 M4 冲突规则处理（自动合并 / 本地优先 + 远端副本 / 远端文件挪副本）。
 - 注意：M2 只支持单 blob 内容（分块上传尚未实现；遇到多块修订会跳过并提示）。
 
 ### 自动同步与实时事件（M3）
@@ -71,7 +73,16 @@ docker compose -f deploy/docker-compose.yml up -d --build
 - 解锁且设置页「自动同步」开启（默认开启）时，插件建立 WebSocket 事件通道（一次性 ticket 握手、30 秒 ping、75 秒看门狗）：本机改动 800ms 去抖后触发上传，远端 revision 事件 500ms 去抖后触发一轮状态对账；另有每 300 秒的周期对账兜底（设置页「周期对账（秒）」，0 = 关闭）。
 - 断线自动重连（退避 1s→60s 含抖动）；重连后按 hello 帧的 `seq` / `resyncRequired` 与本地 `state.cursor` 决定是否立即全量对账，补齐离线期间两端的变化。
 - 锁定或关闭「自动同步」会断开事件通道并停止调度（仍可手动「立即同步」）；重新解锁后自动重连。
-- 限制：冲突仍只报告与跳过（M4 处理）；Hub 单实例（WS ticket 存在进程内存）；触发后做状态驱动的全量对账，不是逐条事件的增量下载。
+- 限制：Hub 单实例（WS ticket 存在进程内存）；触发后做状态驱动的全量对账，不是逐条事件的增量下载。
+
+### 冲突处理（M4）
+
+- 同一文件两端都改过时，插件拉取该文件的修订分页（最多 2 页）求 LCA 作为 base，按行做三方合并：两侧改不同行 → 自动合并并发布 resolution 修订（`parents` = 所有非删除 head + 旧状态 rev），本地与远端收敛到同一内容。
+- 冲突段（同一处两侧都改）取本地版本，绝不写 `<<<<<<<` 标记行；远端版本落成冲突副本 `<原名>.conflict-YYYYMMDD-HHmmss-<设备短名>.md`（保留扩展名，重名加 `-2`/`-3`…），副本是新的 file_id（`parents=[]`）。两侧改成同一内容不算冲突；二进制文件或修订图不可用时整份走「本地优先 + 远端副本」。
+- 删除-修改：远端删除而本地改过 → 修改优先复活（计入 `merged`）；本地删除而远端改过 → 恢复下载。
+- 多 head（多台设备并发写）：以 seq 最大 head 为起点，其余按 seq 升序归并，发布 resolution 收敛为单 head；路径被本地文件占用时，远端文件挪到冲突副本，本地文件占用原路径。
+- 本地重命名复用同一 file_id 发布 path 变化修订；远端重命名目标被本地文件占用时远端文件挪副本；本地重命名 + 远端改内容时以新路径归并。
+- 同步提示：首行「上传 X · 下载 Y · 本地删除 K · 远端删除 W」（有合并时追加 ` · 合并 M`），冲突副本与未解决冲突各占一行（最多列 3 条）；有副本或未解决冲突时提示停留 10 秒，否则 5 秒。未解决的情况（如多 head 内容无法解密）保持跳过，下一轮重试。
 
 ### 本地界面调试
 

@@ -1,7 +1,10 @@
 import { aadFor, blobIdFor, contentHash, decryptBlob, encryptBlob } from '../crypto/aead';
 import type { VaultSubkeys } from '../crypto/keys';
 import type { FileHeads, RevisionCreated, RevisionInfo, RevisionInput } from '../remote/api';
+import { conflictCopyPath } from './conflictNames';
 import { isExcluded } from './exclude';
+import { computeBase, findRevision } from './history';
+import { decodeUtf8, encodeUtf8, mergeText } from './merge';
 import { isSafeVaultPath } from './paths';
 import {
   FileState,
@@ -34,6 +37,11 @@ export interface Manifest {
 /** 引擎用到的 Hub 调用子集（HubClient 满足该接口）。 */
 export interface SyncHubApi {
   listFiles(vaultId: string): Promise<FileHeads[]>;
+  listRevisions(
+    vaultId: string,
+    fileId: string,
+    opts?: { limit?: number; before?: number },
+  ): Promise<RevisionInfo[]>;
   headBlob(vaultId: string, blobId: string): Promise<{ exists: boolean; size: number }>;
   getBlob(vaultId: string, blobId: string): Promise<Uint8Array | null>;
   putBlob(vaultId: string, blobId: string, bytes: Uint8Array): Promise<{ created: boolean; size: number }>;
@@ -55,6 +63,10 @@ export interface SyncReport {
   downloaded: number;
   deletedLocal: number;
   deletedRemote: number;
+  /** 完成冲突解决（发布 resolution 修订）的主文件数 */
+  merged: number;
+  /** 本轮生成的冲突副本相对路径 */
+  copies: string[];
   conflicts: SyncConflict[];
   skipped: SyncSkipped[];
 }
@@ -146,15 +158,46 @@ type DownloadedContent =
   | { ok: true; bytes: Uint8Array }
   | { ok: false; reason: string };
 
+type LiveHeadContent = { rev: RevisionInfo; manifest: Manifest; bytes: Uint8Array };
+
 function emptyReport(): SyncReport {
   return {
     uploaded: 0,
     downloaded: 0,
     deletedLocal: 0,
     deletedRemote: 0,
+    merged: 0,
+    copies: [],
     conflicts: [],
     skipped: [],
   };
+}
+
+function dedupe(ids: readonly string[]): string[] {
+  return Array.from(new Set(ids));
+}
+
+/** 把三份字节做文本三方合并；不可合并（非 text / 非 UTF-8 / diff3 异常）返回 null。 */
+async function tryMergeText(
+  base: Uint8Array | null,
+  baseKind: ManifestKind | null,
+  current: Uint8Array,
+  currentKind: ManifestKind,
+  theirs: Uint8Array,
+  theirsKind: ManifestKind,
+): Promise<{ merged: Uint8Array; hash: string; conflicted: boolean } | null> {
+  if (base === null || baseKind !== 'text' || currentKind !== 'text' || theirsKind !== 'text') return null;
+  const baseText = decodeUtf8(base);
+  const currentText = decodeUtf8(current);
+  const theirsText = decodeUtf8(theirs);
+  if (baseText === null || currentText === null || theirsText === null) return null;
+  try {
+    const result = mergeText(baseText, currentText, theirsText);
+    const merged = encodeUtf8(result.content);
+    return { merged, hash: await contentHash(merged), conflicted: result.conflicted };
+  } catch {
+    return null;
+  }
 }
 
 export class SyncEngine {
@@ -200,127 +243,624 @@ export class SyncEngine {
     const persist = (): Promise<void> => saveState(this.stateAdapter, this.vaultDir, this.vaultId, state);
 
     const remote = await this.api.listFiles(this.vaultId);
-    const headByFile = new Map<string, RevisionInfo>();
-    for (const fh of remote) {
-      if (fh.heads.length === 1) headByFile.set(fh.fileId, fh.heads[0]);
-    }
-    /** 远端已知的 vault 路径（用于本地新文件的 path_collision 判定） */
-    const remotePaths = new Set<string>();
+    const headsByFile = new Map<string, RevisionInfo[]>();
+    for (const fh of remote) if (fh.heads.length > 0) headsByFile.set(fh.fileId, fh.heads);
 
-    // ── 阶段 A：远端 → 本地（快进） ────────────────────────────────
+    const remotePaths = new Set<string>();
+    const remotePathInfo = new Map<string, { fileId: string; head: RevisionInfo; manifest: Manifest }>();
+    const taken = new Set<string>();
+    const initialEntries = await this.vaultIo.list();
+    for (const entry of initialEntries) taken.add(entry.path);
+    const initialLocalPaths = new Set(initialEntries.map((entry) => entry.path));
+
+    // ── 本地重命名推断（§4.6）：按内容 hash 做唯一匹配 ──────────────
+    const renamedTo = new Map<string, string>();
+    {
+      const statePaths = new Set(Object.values(state.files).map((s) => s.path));
+      const missingByHash = new Map<string, string[]>();
+      const missingSizes = new Set<number>();
+      for (const [fileId, st] of Object.entries(state.files)) {
+        if (initialLocalPaths.has(st.path)) continue;
+        const arr = missingByHash.get(st.hash) ?? [];
+        arr.push(fileId);
+        missingByHash.set(st.hash, arr);
+        missingSizes.add(st.size);
+      }
+      if (missingByHash.size > 0) {
+        const untrackedByHash = new Map<string, string[]>();
+        for (const entry of initialEntries) {
+          if (isExcluded(entry.path, this.excludes)) continue;
+          if (!isSafeVaultPath(entry.path)) continue;
+          if (statePaths.has(entry.path)) continue;
+          if (!missingSizes.has(entry.size)) continue;
+          try {
+            const hash = await contentHash(await this.vaultIo.read(entry.path));
+            const arr = untrackedByHash.get(hash) ?? [];
+            arr.push(entry.path);
+            untrackedByHash.set(hash, arr);
+          } catch {
+            // 读不了的文件不参与推断
+          }
+        }
+        for (const [hash, fileIds] of missingByHash) {
+          if (fileIds.length !== 1) continue;
+          const paths = untrackedByHash.get(hash) ?? [];
+          if (paths.length !== 1) continue;
+          renamedTo.set(fileIds[0], paths[0]);
+        }
+      }
+    }
+
+    /** 读取一组非删除 head 的内容（失败的单独收集）。 */
+    const loadLiveContents = async (
+      liveHeads: { rev: RevisionInfo; manifest: Manifest }[],
+    ): Promise<{ ok: LiveHeadContent[]; failed: { manifest: Manifest; reason: string }[] }> => {
+      const ok: LiveHeadContent[] = [];
+      const failed: { manifest: Manifest; reason: string }[] = [];
+      for (const h of liveHeads) {
+        const content = await this.downloadContent(h.manifest, h.rev);
+        if (content.ok) ok.push({ rev: h.rev, manifest: h.manifest, bytes: content.bytes });
+        else failed.push({ manifest: h.manifest, reason: content.reason });
+      }
+      return { ok, failed };
+    };
+
+    /**
+     * 把远端单 head 文件挪到冲突副本路径（§4.5.4）：发布 path 变化修订（内容不变），
+     * 本地写副本、更新状态、登记 report.copies 与 remotePaths。
+     */
+    const relocateRemoteToCopy = async (
+      info: { fileId: string; head: RevisionInfo; manifest: Manifest },
+      removeLocalPath: string | null,
+    ): Promise<{ ok: true; copyPath: string } | { ok: false; reason: string }> => {
+      const nowMs = this.now();
+      const content = await this.downloadContent(info.manifest, info.head);
+      if (!content.ok) return { ok: false, reason: content.reason };
+      const copyPath = conflictCopyPath(info.manifest.path, nowMs, this.deviceShortName, taken);
+      taken.add(copyPath);
+      const res = await this.uploadRevision({
+        fileId: info.fileId,
+        parents: [info.head.revId],
+        path: copyPath,
+        bytes: content.bytes,
+        hash: info.manifest.contentHash,
+        deleted: false,
+        mtime: nowMs,
+      });
+      await this.vaultIo.write(copyPath, content.bytes);
+      if (removeLocalPath && removeLocalPath !== copyPath && (await this.vaultIo.exists(removeLocalPath))) {
+        await this.vaultIo.remove(removeLocalPath);
+      }
+      state.files[info.fileId] = {
+        path: copyPath,
+        rev: res.revId,
+        hash: info.manifest.contentHash,
+        size: content.bytes.length,
+        mtimeMs: nowMs,
+      };
+      report.copies.push(copyPath);
+      remotePaths.delete(info.manifest.path);
+      remotePaths.add(copyPath);
+      remotePathInfo.delete(info.manifest.path);
+      await persist();
+      return { ok: true, copyPath };
+    };
+
+    /**
+     * 冲突解决（§4.5.1/§4.5.2/§4.5.3）：按 seq 升序把 live heads 归并进起点内容，
+     * 发布 resolution 修订（parents = 所有 heads + 必要的 st.rev），再上传冲突副本、落盘、更新状态。
+     */
+    const resolveWithMerge = async (args: {
+      fileId: string;
+      st: FileState | undefined;
+      heads: RevisionInfo[];
+      live: LiveHeadContent[];
+      startFrom: 'local' | 'newest';
+      mine: Uint8Array | null;
+      mainPath: string;
+      removeLocalPath: string | null;
+      countMerged: boolean;
+    }): Promise<void> => {
+      const nowMs = this.now();
+      const liveSorted = [...args.live].sort((a, b) => a.rev.seq - b.rev.seq);
+
+      // 1. 取修订图求 base（失败一律降级为不可合并）
+      let baseBytes: Uint8Array | null = null;
+      let baseKind: ManifestKind | null = null;
+      try {
+        const graph = await this.fetchRevisionGraph(args.fileId);
+        if (graph) {
+          const candidates = liveSorted.map((l) => l.rev.revId);
+          if (args.st) candidates.push(args.st.rev);
+          const baseRevId = computeBase(graph, candidates);
+          if (baseRevId) {
+            const baseRev =
+              findRevision(graph, baseRevId) ?? args.heads.find((h) => h.revId === baseRevId) ?? null;
+            if (baseRev) {
+              const loaded = await this.loadManifest(baseRev.manifestBlobId);
+              if (loaded.ok && !loaded.manifest.deleted) {
+                const content = await this.downloadContent(loaded.manifest, baseRev);
+                if (content.ok) {
+                  baseBytes = content.bytes;
+                  baseKind = loaded.manifest.kind;
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        baseBytes = null;
+        baseKind = null;
+      }
+
+      // 2. 归并起点
+      let merged: Uint8Array;
+      let mergedKind: ManifestKind;
+      let mergedHash: string;
+      if (args.startFrom === 'local' && args.mine) {
+        merged = args.mine;
+        mergedHash = await contentHash(merged);
+        mergedKind = kindOfPath(args.mainPath);
+      } else {
+        const newest = liveSorted[liveSorted.length - 1];
+        if (!newest) throw new Error('冲突解决缺少可用的远端内容');
+        merged = newest.bytes;
+        mergedHash = newest.manifest.contentHash;
+        mergedKind = newest.manifest.kind;
+      }
+
+      // startFrom='newest' 时起点就是 seq 最大的 head 本身，不再把它和自己归并
+      const startHead = args.startFrom === 'newest' ? liveSorted[liveSorted.length - 1] : null;
+      const copyHeads: { manifest: Manifest; bytes: Uint8Array; hash: string }[] = [];
+      for (const h of liveSorted) {
+        if (h === startHead) continue;
+        if (h.manifest.contentHash === mergedHash) continue;
+        const m = await tryMergeText(baseBytes, baseKind, merged, mergedKind, h.bytes, h.manifest.kind);
+        if (m === null) {
+          copyHeads.push({ manifest: h.manifest, bytes: h.bytes, hash: h.manifest.contentHash });
+          continue;
+        }
+        merged = m.merged;
+        mergedKind = 'text';
+        mergedHash = m.hash;
+        if (m.conflicted) copyHeads.push({ manifest: h.manifest, bytes: h.bytes, hash: h.manifest.contentHash });
+      }
+
+      // 3. 发布 resolution 修订（先上传，后写盘）
+      const parentIds = dedupe([
+        ...args.heads.map((h) => h.revId),
+        ...(args.st && !args.heads.some((h) => h.revId === args.st!.rev) ? [args.st.rev] : []),
+      ]);
+      const res = await this.uploadRevision({
+        fileId: args.fileId,
+        parents: parentIds,
+        path: args.mainPath,
+        bytes: merged,
+        hash: mergedHash,
+        deleted: false,
+        mtime: nowMs,
+      });
+
+      // 4. 上传冲突副本（新 file_id，parents=[]）
+      const uploadedCopies: {
+        fileId: string;
+        path: string;
+        revId: string;
+        bytes: Uint8Array;
+        hash: string;
+      }[] = [];
+      for (const c of copyHeads) {
+        const copyPath = conflictCopyPath(c.manifest.path, nowMs, this.deviceShortName, taken);
+        taken.add(copyPath);
+        const copyFileId = this.newUuid();
+        const cres = await this.uploadRevision({
+          fileId: copyFileId,
+          parents: [],
+          path: copyPath,
+          bytes: c.bytes,
+          hash: c.hash,
+          deleted: false,
+          mtime: nowMs,
+        });
+        uploadedCopies.push({ fileId: copyFileId, path: copyPath, revId: cres.revId, bytes: c.bytes, hash: c.hash });
+      }
+
+      // 5. 落盘 + 更新状态
+      await this.vaultIo.write(args.mainPath, merged);
+      if (
+        args.removeLocalPath &&
+        args.removeLocalPath !== args.mainPath &&
+        (await this.vaultIo.exists(args.removeLocalPath))
+      ) {
+        await this.vaultIo.remove(args.removeLocalPath);
+      }
+      state.files[args.fileId] = {
+        path: args.mainPath,
+        rev: res.revId,
+        hash: mergedHash,
+        size: merged.length,
+        mtimeMs: nowMs,
+      };
+      for (const c of uploadedCopies) {
+        await this.vaultIo.write(c.path, c.bytes);
+        state.files[c.fileId] = {
+          path: c.path,
+          rev: c.revId,
+          hash: c.hash,
+          size: c.bytes.length,
+          mtimeMs: nowMs,
+        };
+        report.copies.push(c.path);
+        remotePaths.add(c.path);
+      }
+      if (args.countMerged) report.merged += 1;
+      await persist();
+    };
+
+    // ── 阶段 A：远端 → 本地 ─────────────────────────────────────────
     for (const fh of remote) {
       const fileId = fh.fileId;
       const st: FileState | undefined = state.files[fileId];
-      if (fh.heads.length === 0) continue;
-      if (fh.heads.length > 1) {
-        report.conflicts.push({ path: st?.path ?? fileId, reason: 'multiple_heads' });
-        if (st) remotePaths.add(st.path);
-        continue;
-      }
-      const head = fh.heads[0];
-      if (st && st.rev === head.revId) {
+      const heads = fh.heads;
+      if (heads.length === 0) continue;
+
+      // 单 head 且状态已同步（没有本地重命名待上传）→ 无变化
+      if (heads.length === 1 && st && st.rev === heads[0].revId) {
         remotePaths.add(st.path);
         continue;
       }
-      const loaded = await this.loadManifest(head.manifestBlobId);
-      if (!loaded.ok) {
-        report.skipped.push({ path: st?.path ?? fileId, reason: loaded.reason });
+
+      // 载入所有 head 的 manifest
+      const loadedHeads: { rev: RevisionInfo; manifest: Manifest }[] = [];
+      const loadErrors: { rev: RevisionInfo; reason: string }[] = [];
+      for (const h of heads) {
+        const loaded = await this.loadManifest(h.manifestBlobId);
+        if (!loaded.ok) loadErrors.push({ rev: h, reason: loaded.reason });
+        else loadedHeads.push({ rev: h, manifest: loaded.manifest });
+      }
+      if (loadErrors.length > 0) {
+        report.skipped.push({ path: st?.path ?? fileId, reason: loadErrors[0].reason });
         if (st) remotePaths.add(st.path);
+        if (heads.length > 1) report.conflicts.push({ path: st?.path ?? fileId, reason: 'multiple_heads' });
         continue;
       }
-      const manifest = loaded.manifest;
-      remotePaths.add(manifest.path);
-      if (isExcluded(manifest.path, this.excludes)) continue;
+
+      const live = loadedHeads
+        .filter((h) => !h.manifest.deleted)
+        .sort((a, b) => a.rev.seq - b.rev.seq);
+      for (const h of loadedHeads) {
+        remotePaths.add(h.manifest.path);
+        taken.add(h.manifest.path);
+        if (heads.length === 1 && !h.manifest.deleted) {
+          remotePathInfo.set(h.manifest.path, { fileId, head: h.rev, manifest: h.manifest });
+        }
+      }
+      if (live.length > 0 && live.every((h) => isExcluded(h.manifest.path, this.excludes))) continue;
+
+      // 本地侧（考虑重命名推断）
+      const renamed = renamedTo.get(fileId) ?? null;
+      const lp = renamed ?? st?.path ?? null;
+      let localBytes: Uint8Array | null = null;
+      let localHash: string | null = null;
+      if (lp !== null && (await this.vaultIo.exists(lp))) {
+        try {
+          localBytes = await this.vaultIo.read(lp);
+          localHash = await contentHash(localBytes);
+        } catch {
+          report.skipped.push({ path: lp, reason: 'read_failed' });
+          continue;
+        }
+      }
+      const localExists = localBytes !== null;
+
+      // 本地重命名 + 远端前进（或分歧）→ 以本地新路径为结果路径做归并（§4.6）
+      if (renamed !== null && live.length > 0 && localBytes !== null) {
+        const liveContents = await loadLiveContents(live);
+        for (const f of liveContents.failed) report.skipped.push({ path: f.manifest.path, reason: f.reason });
+        await resolveWithMerge({
+          fileId,
+          st,
+          heads,
+          live: liveContents.ok,
+          startFrom: 'local',
+          mine: localBytes,
+          mainPath: renamed,
+          removeLocalPath: st!.path,
+          countMerged: true,
+        });
+        continue;
+      }
 
       if (!st) {
-        if (manifest.deleted) continue;
-        if (await this.vaultIo.exists(manifest.path)) {
-          report.conflicts.push({ path: manifest.path, reason: 'path_occupied' });
+        // ── 无状态：远端新文件 ──
+        if (live.length === 0) continue; // 全是墓碑，本地也没有该文件
+        const newest = live[live.length - 1];
+        const preferredPath = newest.manifest.path;
+
+        if (live.length === 1) {
+          if (await this.vaultIo.exists(preferredPath)) {
+            // §4.5.4 path_occupied：同 hash 静默采纳，否则远端文件挪副本
+            let occHash: string | null = null;
+            try {
+              occHash = await contentHash(await this.vaultIo.read(preferredPath));
+            } catch {
+              occHash = null;
+            }
+            if (occHash !== null && occHash === newest.manifest.contentHash) {
+              state.files[fileId] = {
+                path: preferredPath,
+                rev: newest.rev.revId,
+                hash: occHash,
+                size: newest.manifest.size,
+                mtimeMs: this.now(),
+              };
+              await persist();
+              continue;
+            }
+            const relocated = await relocateRemoteToCopy(
+              { fileId, head: newest.rev, manifest: newest.manifest },
+              null,
+            );
+            if (!relocated.ok) report.skipped.push({ path: preferredPath, reason: relocated.reason });
+            continue;
+          }
+          const content = await this.downloadContent(newest.manifest, newest.rev);
+          if (!content.ok) {
+            report.skipped.push({ path: preferredPath, reason: content.reason });
+            continue;
+          }
+          await this.vaultIo.write(preferredPath, content.bytes);
+          state.files[fileId] = {
+            path: preferredPath,
+            rev: newest.rev.revId,
+            hash: newest.manifest.contentHash,
+            size: content.bytes.length,
+            mtimeMs: this.now(),
+          };
+          report.downloaded += 1;
+          await persist();
           continue;
         }
-        const content = await this.downloadContent(manifest, head);
-        if (!content.ok) {
-          report.skipped.push({ path: manifest.path, reason: content.reason });
+
+        // 多个非删除 head：以 seq 最大 head 为起点归并
+        const liveContents = await loadLiveContents(live);
+        for (const f of liveContents.failed) report.skipped.push({ path: f.manifest.path, reason: f.reason });
+        if (liveContents.ok.length === 0) {
+          report.conflicts.push({ path: preferredPath, reason: 'multiple_heads' });
           continue;
         }
-        await this.vaultIo.write(manifest.path, content.bytes);
-        state.files[fileId] = {
-          path: manifest.path,
-          rev: head.revId,
-          hash: manifest.contentHash,
-          size: manifest.size,
-          mtimeMs: this.now(),
-        };
-        report.downloaded += 1;
-        await persist();
+        let mainPath = preferredPath;
+        if (await this.vaultIo.exists(mainPath)) {
+          mainPath = conflictCopyPath(mainPath, this.now(), this.deviceShortName, taken);
+          taken.add(mainPath);
+          report.copies.push(mainPath);
+          remotePaths.delete(preferredPath);
+        }
+        await resolveWithMerge({
+          fileId,
+          st: undefined,
+          heads,
+          live: liveContents.ok,
+          startFrom: 'newest',
+          mine: null,
+          mainPath,
+          removeLocalPath: null,
+          countMerged: true,
+        });
+        if (mainPath !== preferredPath) remotePaths.add(mainPath);
         continue;
       }
 
-      // 状态里已有该文件：远端前进 / 重命名 / 删除
-      if (manifest.deleted) {
-        const localExists = await this.vaultIo.exists(st.path);
-        let localHash: string | null = null;
-        if (localExists) {
-          try {
-            localHash = await contentHash(await this.vaultIo.read(st.path));
-          } catch {
-            localHash = null;
-          }
-        }
-        if (!localExists || localHash === st.hash) {
-          if (localExists) await this.vaultIo.remove(st.path);
+      // ── 有状态：本地有该文件 ──
+      if (live.length === 0) {
+        // 全部墓碑
+        if (!localExists) {
           delete state.files[fileId];
           report.deletedLocal += 1;
           await persist();
-        } else {
-          report.conflicts.push({ path: st.path, reason: 'delete_vs_modify' });
+          continue;
         }
+        if (localHash === st.hash) {
+          await this.vaultIo.remove(lp!);
+          delete state.files[fileId];
+          report.deletedLocal += 1;
+          await persist();
+          continue;
+        }
+        // 本地已改 → 复活（修改优先，§4.5.3）
+        await resolveWithMerge({
+          fileId,
+          st,
+          heads,
+          live: [],
+          startFrom: 'local',
+          mine: localBytes!,
+          mainPath: lp!,
+          removeLocalPath: null,
+          countMerged: true,
+        });
         continue;
       }
 
-      const localExists = await this.vaultIo.exists(st.path);
       if (!localExists) {
-        report.conflicts.push({ path: st.path, reason: 'remote_changed_while_local_dirty' });
+        // 本地文件缺失（本地删了），远端有非删除 head → 恢复 / 多 head 裁决
+        const newest = live[live.length - 1];
+        if (heads.length === 1) {
+          const content = await this.downloadContent(newest.manifest, newest.rev);
+          if (!content.ok) {
+            report.skipped.push({ path: newest.manifest.path, reason: content.reason });
+            continue;
+          }
+          await this.vaultIo.write(newest.manifest.path, content.bytes);
+          state.files[fileId] = {
+            path: newest.manifest.path,
+            rev: newest.rev.revId,
+            hash: newest.manifest.contentHash,
+            size: content.bytes.length,
+            mtimeMs: this.now(),
+          };
+          report.downloaded += 1;
+          await persist();
+          continue;
+        }
+        const liveContents = await loadLiveContents(live);
+        for (const f of liveContents.failed) report.skipped.push({ path: f.manifest.path, reason: f.reason });
+        if (liveContents.ok.length === 0) {
+          report.conflicts.push({ path: st.path, reason: 'multiple_heads' });
+          continue;
+        }
+        let mainPath = newest.manifest.path;
+        if (await this.vaultIo.exists(mainPath)) {
+          mainPath = conflictCopyPath(mainPath, this.now(), this.deviceShortName, taken);
+          taken.add(mainPath);
+          report.copies.push(mainPath);
+          remotePaths.delete(newest.manifest.path);
+        }
+        await resolveWithMerge({
+          fileId,
+          st,
+          heads,
+          live: liveContents.ok,
+          startFrom: 'newest',
+          mine: null,
+          mainPath,
+          removeLocalPath: null,
+          countMerged: true,
+        });
         continue;
       }
-      let localHash: string;
-      try {
-        localHash = await contentHash(await this.vaultIo.read(st.path));
-      } catch {
-        report.conflicts.push({ path: st.path, reason: 'remote_changed_while_local_dirty' });
+
+      const dirty = localHash !== st.hash;
+      const newest = live[live.length - 1];
+
+      if (!dirty) {
+        if (heads.length === 1) {
+          const manifest = newest.manifest;
+          if (manifest.path !== lp && (await this.vaultIo.exists(manifest.path))) {
+            // §4.5.4：远端 rename 目标被本地文件占 → 远端文件挪副本，本地占用不动
+            const relocated = await relocateRemoteToCopy(
+              { fileId, head: newest.rev, manifest },
+              lp,
+            );
+            if (!relocated.ok) report.skipped.push({ path: manifest.path, reason: relocated.reason });
+            continue;
+          }
+          const content = await this.downloadContent(manifest, newest.rev);
+          if (!content.ok) {
+            report.skipped.push({ path: manifest.path, reason: content.reason });
+            continue;
+          }
+          if (manifest.path !== lp) await this.vaultIo.rename(lp!, manifest.path);
+          await this.vaultIo.write(manifest.path, content.bytes);
+          state.files[fileId] = {
+            path: manifest.path,
+            rev: newest.rev.revId,
+            hash: manifest.contentHash,
+            size: content.bytes.length,
+            mtimeMs: this.now(),
+          };
+          report.downloaded += 1;
+          await persist();
+          continue;
+        }
+        // 多个 head 且本地未改 → 多 head 裁决（§4.5.2）
+        const liveContents = await loadLiveContents(live);
+        for (const f of liveContents.failed) report.skipped.push({ path: f.manifest.path, reason: f.reason });
+        if (liveContents.ok.length === 0) {
+          report.conflicts.push({ path: st.path, reason: 'multiple_heads' });
+          continue;
+        }
+        let mainPath = newest.manifest.path;
+        if (mainPath !== lp && (await this.vaultIo.exists(mainPath))) {
+          mainPath = conflictCopyPath(mainPath, this.now(), this.deviceShortName, taken);
+          taken.add(mainPath);
+          report.copies.push(mainPath);
+          remotePaths.delete(newest.manifest.path);
+        }
+        await resolveWithMerge({
+          fileId,
+          st,
+          heads,
+          live: liveContents.ok,
+          startFrom: 'newest',
+          mine: null,
+          mainPath,
+          removeLocalPath: lp,
+          countMerged: true,
+        });
         continue;
       }
-      if (localHash !== st.hash) {
-        report.conflicts.push({ path: st.path, reason: 'remote_changed_while_local_dirty' });
-        continue;
+
+      // 本地已改 + 远端有 live head → 归并（§4.5.1）
+      const liveContents = await loadLiveContents(live);
+      for (const f of liveContents.failed) report.skipped.push({ path: f.manifest.path, reason: f.reason });
+      let mainPath = renamed ?? newest.manifest.path;
+      if (mainPath !== lp && (await this.vaultIo.exists(mainPath))) {
+        // 远端新路径被本地其他文件占用 → 结果落到冲突副本路径
+        mainPath = conflictCopyPath(mainPath, this.now(), this.deviceShortName, taken);
+        taken.add(mainPath);
+        report.copies.push(mainPath);
+        remotePaths.delete(newest.manifest.path);
       }
-      if (manifest.path !== st.path && (await this.vaultIo.exists(manifest.path))) {
-        report.conflicts.push({ path: manifest.path, reason: 'path_occupied' });
-        continue;
-      }
-      const content = await this.downloadContent(manifest, head);
-      if (!content.ok) {
-        report.skipped.push({ path: manifest.path, reason: content.reason });
-        continue;
-      }
-      if (manifest.path !== st.path) await this.vaultIo.rename(st.path, manifest.path);
-      await this.vaultIo.write(manifest.path, content.bytes);
-      state.files[fileId] = {
-        path: manifest.path,
-        rev: head.revId,
-        hash: manifest.contentHash,
-        size: manifest.size,
-        mtimeMs: this.now(),
-      };
-      report.downloaded += 1;
-      await persist();
+      await resolveWithMerge({
+        fileId,
+        st,
+        heads,
+        live: liveContents.ok,
+        startFrom: 'local',
+        mine: localBytes!,
+        mainPath,
+        removeLocalPath: lp,
+        countMerged: true,
+      });
     }
 
-    // ── 阶段 B：本地 → 远端（上传） ────────────────────────────────
+    // ── 阶段 B：本地 → 远端 ─────────────────────────────────────────
     const entries = await this.vaultIo.list();
     const localPaths = new Set(entries.map((e) => e.path));
+    const entryByPath = new Map(entries.map((e) => [e.path, e]));
     const stateByPath = new Map<string, string>();
     for (const [fileId, st] of Object.entries(state.files)) stateByPath.set(st.path, fileId);
+
+    // B0：本地重命名（远端未前进）→ 发布 path 变化修订
+    for (const [fileId, newPath] of renamedTo) {
+      const st = state.files[fileId];
+      if (!st) continue;
+      if (st.path === newPath) continue; // 阶段 A 已处理（合并/恢复等）
+      const entry = entryByPath.get(newPath);
+      if (!entry) continue;
+      const heads = headsByFile.get(fileId) ?? [];
+      if (heads.length !== 1 || heads[0].revId !== st.rev) continue; // 远端前进/分歧：交由阶段 A
+      let bytes: Uint8Array;
+      let hash: string;
+      try {
+        bytes = await this.vaultIo.read(newPath);
+        hash = await contentHash(bytes);
+      } catch {
+        report.skipped.push({ path: newPath, reason: 'read_failed' });
+        continue;
+      }
+      const res = await this.uploadRevision({
+        fileId,
+        parents: [st.rev],
+        path: newPath,
+        bytes,
+        hash,
+        deleted: false,
+        mtime: entry.mtimeMs,
+      });
+      state.files[fileId] = {
+        path: newPath,
+        rev: res.revId,
+        hash,
+        size: bytes.length,
+        mtimeMs: entry.mtimeMs,
+      };
+      stateByPath.delete(st.path);
+      stateByPath.set(newPath, fileId);
+      report.uploaded += 1;
+      await persist();
+    }
 
     for (const entry of entries) {
       if (isExcluded(entry.path, this.excludes)) continue;
@@ -347,14 +887,14 @@ export class SyncEngine {
           await persist();
           continue;
         }
-        const head = headByFile.get(fileIdForPath);
-        if (head && head.revId !== st.rev) {
+        const heads = headsByFile.get(fileIdForPath);
+        if (heads && (heads.length !== 1 || heads[0].revId !== st.rev)) {
           report.conflicts.push({ path: entry.path, reason: 'remote_ahead' });
           continue;
         }
         const res = await this.uploadRevision({
           fileId: fileIdForPath,
-          parent: st.rev,
+          parents: [st.rev],
           path: entry.path,
           bytes,
           hash,
@@ -375,8 +915,20 @@ export class SyncEngine {
 
       // 无状态：本地新文件
       if (remotePaths.has(entry.path) || stateByPath.has(entry.path)) {
-        report.conflicts.push({ path: entry.path, reason: 'path_collision' });
-        continue;
+        // §4.5.4：先把远端文件挪到冲突副本，再继续上传本地文件
+        const info = remotePathInfo.get(entry.path);
+        let relocated = false;
+        if (info) {
+          const res = await relocateRemoteToCopy(info, null);
+          if (res.ok) {
+            relocated = true;
+            remotePaths.delete(entry.path);
+          }
+        }
+        if (!relocated) {
+          report.conflicts.push({ path: entry.path, reason: 'path_collision' });
+          continue;
+        }
       }
       let bytes: Uint8Array;
       let hash: string;
@@ -390,7 +942,7 @@ export class SyncEngine {
       const fileId = this.newUuid();
       const res = await this.uploadRevision({
         fileId,
-        parent: null,
+        parents: [],
         path: entry.path,
         bytes,
         hash,
@@ -408,17 +960,18 @@ export class SyncEngine {
       await persist();
     }
 
-    // ── 阶段 C：本地删除 → 远端墓碑 ────────────────────────────────
+    // ── 阶段 C：本地删除 → 远端墓碑 ─────────────────────────────────
     for (const [fileId, st] of Object.entries(state.files)) {
       if (localPaths.has(st.path)) continue;
-      const head = headByFile.get(fileId);
-      if (head && head.revId !== st.rev) {
+      const heads = headsByFile.get(fileId) ?? [];
+      const singleHead = heads.length === 1 ? heads[0] : null;
+      if (singleHead && singleHead.revId !== st.rev) {
         report.conflicts.push({ path: st.path, reason: 'remote_changed_while_local_deleted' });
         continue;
       }
       await this.uploadRevision({
         fileId,
-        parent: st.rev,
+        parents: [st.rev],
         path: st.path,
         bytes: new Uint8Array(0),
         hash: '',
@@ -431,6 +984,25 @@ export class SyncEngine {
     }
 
     return report;
+  }
+
+  /** 按文件拉修订图：一页 200 条，最多 2 页（400 条）；失败返回 null。 */
+  private async fetchRevisionGraph(fileId: string): Promise<RevisionInfo[] | null> {
+    try {
+      const all: RevisionInfo[] = [];
+      let before: number | undefined;
+      for (let page = 0; page < 2; page += 1) {
+        const opts = before === undefined ? { limit: 200 } : { limit: 200, before };
+        const batch = await this.api.listRevisions(this.vaultId, fileId, opts);
+        if (batch.length === 0) break;
+        all.push(...batch);
+        if (batch.length < 200) break;
+        before = Math.min(...batch.map((r) => r.seq));
+      }
+      return all;
+    } catch {
+      return null;
+    }
   }
 
   private async loadManifest(manifestBlobId: string): Promise<LoadedManifest> {
@@ -473,14 +1045,14 @@ export class SyncEngine {
 
   private async uploadRevision(input: {
     fileId: string;
-    parent: string | null;
+    parents: string[];
     path: string;
     bytes: Uint8Array;
     hash: string;
     deleted: boolean;
     mtime: number;
   }): Promise<{ revId: string; seq: number }> {
-    const { fileId, parent, path, deleted } = input;
+    const { fileId, parents, path, deleted } = input;
     let blobId: string | null = null;
     let chunks: ManifestChunk[] = [];
     let size = 0;
@@ -532,7 +1104,7 @@ export class SyncEngine {
     const created = await this.api.putRevision(this.vaultId, {
       revId,
       fileId,
-      parents: parent ? [parent] : [],
+      parents: dedupe(parents),
       blobId: deleted ? null : blobId,
       manifestBlobId,
       ciphertextBytes: deleted ? 0 : ciphertextBytes,

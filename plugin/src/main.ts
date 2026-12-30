@@ -7,7 +7,8 @@ import { connectVault } from './session';
 import { DEFAULT_SETTINGS, ObsremoteSettingTab, type ObsremoteSettings } from './settings';
 import { connectionState, type ConnectionState } from './status';
 import { allExcludes, isExcluded } from './sync/exclude';
-import { SyncEngine, type SyncReport } from './sync/engine';
+import { SyncEngine } from './sync/engine';
+import { describeSyncReport, syncNoticeDuration } from './sync/report';
 import { SyncScheduler, type SchedulerState } from './sync/scheduler';
 import { deviceShortNameOf, loadState, saveState } from './sync/state';
 import { createObsidianVaultIo } from './sync/vaultIo';
@@ -18,21 +19,6 @@ import { normalizeServerUrl } from './util/url';
 
 function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function describeSyncReport(report: SyncReport): string {
-  const lines = [
-    `obsremote: 同步完成：上传 ${report.uploaded} · 下载 ${report.downloaded} · 本地删除 ${report.deletedLocal} · 远端删除 ${report.deletedRemote}`,
-  ];
-  if (report.conflicts.length > 0) {
-    lines.push(`${report.conflicts.length} 个文件存在冲突，已在 M4 处理`);
-    for (const conflict of report.conflicts.slice(0, 3)) {
-      lines.push(`- ${conflict.path}（${conflict.reason}）`);
-    }
-    if (report.conflicts.length > 3) lines.push(`… 其余 ${report.conflicts.length - 3} 个`);
-  }
-  if (report.skipped.length > 0) lines.push(`${report.skipped.length} 个文件被跳过`);
-  return lines.join('\n');
 }
 
 export default class ObsremotePlugin extends Plugin {
@@ -283,7 +269,7 @@ export default class ObsremotePlugin extends Plugin {
     try {
       const report = await this.buildEngine().syncOnce();
       this.lastSyncAt = Date.now();
-      new Notice(describeSyncReport(report), report.conflicts.length > 0 ? 10000 : 5000);
+      new Notice(describeSyncReport(report), syncNoticeDuration(report));
     } catch (e) {
       this.syncError = describeError(e);
       new Notice(`obsremote: 同步失败：${this.syncError}`, 8000);
@@ -376,7 +362,7 @@ export default class ObsremotePlugin extends Plugin {
         this.updateStatus();
         this.refreshSettings();
         if (this.manualSyncNotice) {
-          new Notice(describeSyncReport(report), report.conflicts.length > 0 ? 10000 : 5000);
+          new Notice(describeSyncReport(report), syncNoticeDuration(report));
         }
       },
       onState: (state, error) => {

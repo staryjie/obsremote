@@ -1,6 +1,6 @@
 # M4 冲突处理详细设计
 
-- 状态：草案（2026-12-30），待用户确认 §9 决策点后实施。
+- 状态：已完成（2026-12-30）；§9 决策点全部按推荐实施，实施记录见 §10。
 - 依据：`docs/design.md` §5.5 / §5.6 / §12 / §13；现有实现 `plugin/src/sync/engine.ts`（542 行）、`plugin/src/sync/state.ts`（121 行）、`plugin/src/remote/api.ts`（422 行）；Hub 端 `hub/internal/store/store_sync.go`（345 行）。
 - 结论先行：**M4 只改插件端，Hub 不需要新接口/新表**（多父修订已支持，修订图可从已有 `GET /revisions` 取得）；改动集中在冲突解决算法、本地重命名识别、SyncReport 与提示文案。
 
@@ -215,7 +215,7 @@
 - **S5 报告与文档**：`main.ts` 文案、`README.md` M4 小节、`docs/design.md` §12 里程碑改为已完成并链接本文件、本文件 §10 实施记录。
 - **S6（可选，不入库）**：`.dev` 下双设备脚本/真实 Obsidian 手动验收 A1–A9。
 
-## 9. 待用户确认的决策点（每项带推荐）
+## 9. 已确认的决策点（全部按推荐实施）
 
 | 编号 | 决策 | 推荐 | 备选 |
 |---|---|---|---|
@@ -230,6 +230,13 @@
 | D9 | 多 head（>2）合并次序 | seq 升序归并，冲突段取先到者；本地无改动时以 seq 最大 head 为基准 | 只取最新 head 报道其余为副本 |
 | D10 | Hub 改动 | 不改 Hub（不改 schema/端点/GC）；纯插件端实现 | 加服务端 merge/锁接口 |
 
-## 10. 实施记录（待实施后填写）
+## 10. 实施记录
 
-- 待 S1–S5 完成后补充：提交列表、测试数字、验收结果。
+- 分支 `feature/m4-conflicts`（自 `develop@d927648`）：
+  - `fa53fa9` S1 合并与命名工具：`plugin/src/sync/merge.ts`（`mergeText` 包装 `node-diff3` diff3Merge）、`plugin/src/sync/conflictNames.ts`（`formatConflictTimestamp`、`sanitizeDeviceShortName`、`splitFileName`、`conflictCopyPath`）、`tests/merge.test.ts`（13 用例）、`tests/conflictNames.test.ts`（9 用例）。
+  - `f22d445` S2 修订图与 base：`plugin/src/sync/history.ts`（`findRevision` 分页、`computeBase` LCA）、`SyncHubApi.listRevisions`；`tests/history.test.ts`（10 用例）。
+  - `66d2379` S3+S4 引擎冲突解决：`engine.ts` 重写（1097 行）——phase A 快路径、B0 本地重命名复用 file_id、B 删除-修改裁决、C 远端下载、D 冲突解决（自动合并 / 本地优先 + 远端副本 / 路径占用挪副本 / 多 head 归并）、E 本地上传；`uploadRevision` 多 parents 并去重、`fetchRevisionContent`；`merge.ts` 对 unstable 段做内容相等判定；`resolveWithMerge` 以 seq 最大 head 为起点跳过自身。`tests/engine.test.ts` 更新 3 个旧用例 + 新增 12 个 M4 用例。
+  - `8be87ee` S5 报告与文档：`plugin/src/sync/report.ts`（`describeSyncReport`、`syncNoticeDuration`）、`tests/report.test.ts`（4 用例）、`main.ts` 接入、`README.md` M4 小节。
+- 验证：`npx tsc --noEmit` 无输出；`npm test` 20 文件 173 用例全过；`npm run build` 退出 0。Hub 未改动（D10）。
+- 与设计偏差：本地重命名识别并入 S3 同步实现（S4 仅补充测试）；重命名目标被本地占用、`st` 存在时，除把远端文件挪副本外还会移除旧本地路径以避免重复上传；多 head 且仅 1 个存活 head 时可解析时走 resolution 修订而非纯快进，以保证收敛。
+- 验收：A1–A9 由 `tests/engine.test.ts` 对应用例覆盖（自动合并不出副本、冲突段本地优先 + 远端副本、二进制、删除-修改双向、重命名两侧收敛、路径占用、二次同步不动点、base 不可用降级）；真实环境双设备脚本在 `.dev` 下另跑（不入库）。

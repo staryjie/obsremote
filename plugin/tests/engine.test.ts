@@ -79,12 +79,24 @@ class FakeHubApi implements SyncHubApi {
   revisions = new Map<string, RevisionInfo[]>();
   seq = 0;
   failNextPutRevision: Error | null = null;
+  failListRevisions: Error | null = null;
 
   async listFiles(_vaultId: string): Promise<FileHeads[]> {
     return [...this.revisions.entries()].map(([fileId, revs]) => {
       const referenced = new Set(revs.flatMap((r) => r.parents));
       return { fileId, heads: revs.filter((r) => !referenced.has(r.revId)) };
     });
+  }
+  async listRevisions(
+    _vaultId: string,
+    fileId: string,
+    opts?: { limit?: number; before?: number },
+  ): Promise<RevisionInfo[]> {
+    if (this.failListRevisions) throw this.failListRevisions;
+    let revs = [...(this.revisions.get(fileId) ?? [])].sort((a, b) => b.seq - a.seq);
+    const before = opts?.before;
+    if (before !== undefined) revs = revs.filter((r) => r.seq < before);
+    return revs.slice(0, opts?.limit ?? 50);
   }
   async headBlob(_vaultId: string, blobId: string): Promise<{ exists: boolean; size: number }> {
     const blob = this.blobs.get(blobId);
@@ -174,6 +186,11 @@ async function readManifest(api: FakeHubApi, subkeys: VaultSubkeys, rev: Revisio
   return parseManifest(plain);
 }
 
+async function readContent(api: FakeHubApi, subkeys: VaultSubkeys, head: RevisionInfo): Promise<string> {
+  const frame = api.blobs.get(head.blobId!)!;
+  return decode(await decryptBlob(frame, subkeys.contentKey, aadFor('blob', VAULT_ID, head.blobId!)));
+}
+
 interface RemoteFile {
   fileId: string;
   revisions: RevisionInfo[];
@@ -205,7 +222,15 @@ async function findRemote(
 async function seedRemote(
   api: FakeHubApi,
   subkeys: VaultSubkeys,
-  input: { fileId: string; revId: string; path: string; text?: string; deleted?: boolean; parent?: string },
+  input: {
+    fileId: string;
+    revId: string;
+    path: string;
+    text?: string;
+    deleted?: boolean;
+    parent?: string;
+    parents?: string[];
+  },
 ): Promise<void> {
   const { fileId, revId, path } = input;
   const deleted = input.deleted ?? false;
@@ -246,7 +271,7 @@ async function seedRemote(
   await api.putRevision(VAULT_ID, {
     revId,
     fileId,
-    parents: input.parent ? [input.parent] : [],
+    parents: input.parents ?? (input.parent ? [input.parent] : []),
     blobId,
     manifestBlobId,
     ciphertextBytes,
@@ -367,7 +392,7 @@ describe('engine 删除', () => {
     expect(state!.files[remote.fileId]).toBeUndefined();
   });
 
-  it('远端删除 + 本地已改 → 冲突 delete_vs_modify，文件保留', async () => {
+  it('远端删除 + 本地已改 → 复活（修改优先，merged=1）', async () => {
     const ctx = await makeCtx();
     ctx.io.put('notes/a.md', 'hello');
     await ctx.engine.syncOnce();
@@ -383,11 +408,17 @@ describe('engine 删除', () => {
     });
     const report = await ctx.engine.syncOnce();
     expect(report.deletedLocal).toBe(0);
-    expect(report.conflicts.some((c) => c.reason === 'delete_vs_modify')).toBe(true);
+    expect(report.merged).toBe(1);
+    expect(report.conflicts).toEqual([]);
     expect(ctx.io.files.has('notes/a.md')).toBe(true);
     expect(decode(ctx.io.files.get('notes/a.md')!.bytes)).toBe('local edit');
     const state = await stateOf(ctx.io);
     expect(state!.files[remote.fileId]).toBeDefined();
+    const after = await findRemote(ctx.api, ctx.subkeys, 'notes/a.md');
+    expect(after.manifest.deleted).toBe(false);
+    expect(after.head.parents).toContain('rev-delete');
+    expect(after.head.parents).toContain(remote.head.revId);
+    expect(await readContent(ctx.api, ctx.subkeys, after.head)).toBe('local edit');
   });
 });
 
@@ -429,7 +460,7 @@ describe('engine 远端下载', () => {
     expect(state?.files['file-excluded']).toBeUndefined();
   });
 
-  it('本地改 + 远端前进 → 冲突，不覆盖本地', async () => {
+  it('本地改 + 远端前进（整段冲突）→ 本地优先 + 远端落副本', async () => {
     const ctx = await makeCtx();
     ctx.io.put('notes/a.md', 'hello');
     ctx.io.put('notes/b.txt', 'world');
@@ -444,13 +475,21 @@ describe('engine 远端下载', () => {
       text: 'remote edit',
       parent: remote.head.revId,
     });
-    const before = ctx.api.seq;
     const report = await ctx.engine.syncOnce();
     expect(report.uploaded).toBe(0);
     expect(report.downloaded).toBe(0);
-    expect(ctx.api.seq).toBe(before);
-    expect(report.conflicts.some((c) => c.reason === 'remote_changed_while_local_dirty')).toBe(true);
+    expect(report.merged).toBe(1);
+    expect(report.conflicts).toEqual([]);
     expect(decode(ctx.io.files.get('notes/a.md')!.bytes)).toBe('local edit');
+    expect(report.copies).toHaveLength(1);
+    const copyPath = report.copies[0];
+    expect(copyPath).toMatch(/^notes\/a\.conflict-\d{8}-\d{6}-TestDev\.md$/);
+    expect(decode(ctx.io.files.get(copyPath)!.bytes)).toBe('remote edit');
+    const state = await stateOf(ctx.io);
+    expect(state!.files[remote.fileId].path).toBe('notes/a.md');
+    const copyEntry = Object.values(state!.files).find((f) => f.path === copyPath);
+    expect(copyEntry).toBeDefined();
+    expect(copyEntry!.rev).not.toBe(remote.head.revId);
   });
 });
 
@@ -470,26 +509,271 @@ describe('engine 异常与冲突', () => {
     expect(Object.values(state!.files).some((f) => f.path === 'notes/a.md')).toBe(true);
   });
 
-  it('本地新文件与远端路径冲突 → path_collision，远端不变', async () => {
+  it('本地新文件与远端路径冲突（无本地状态）→ 远端挪副本、本地占用原路径上传', async () => {
     const base = await makeCtx();
     base.io.put('notes/a.md', 'remote content');
     await base.engine.syncOnce();
+    const remoteBefore = await findRemote(base.api, base.subkeys, 'notes/a.md');
 
     // 第二台设备：全新本地状态、同一路径已有不同内容的本地文件
     const second = await makeCtx({ api: base.api, subkeys: base.subkeys });
     second.io.put('notes/a.md', 'local other content');
     const report = await second.engine.syncOnce();
 
-    expect(report.uploaded).toBe(0);
     expect(report.downloaded).toBe(0);
-    expect(report.conflicts.some((c) => c.reason === 'path_collision')).toBe(true);
+    expect(report.merged).toBe(0);
+    expect(report.uploaded).toBe(1);
+    expect(report.conflicts).toEqual([]);
+    expect(report.copies).toHaveLength(1);
+    const copyPath = report.copies[0];
+    expect(copyPath).toMatch(/^notes\/a\.conflict-\d{8}-\d{6}-TestDev\.md$/);
     expect(decode(second.io.files.get('notes/a.md')!.bytes)).toBe('local other content');
-    const remote = await findRemote(base.api, base.subkeys, 'notes/a.md');
-    expect(remote.revisions).toHaveLength(1);
-    expect(decode((await (async () => {
-      const frame = base.api.blobs.get(remote.head.blobId!)!;
-      return decryptBlob(frame, base.subkeys.contentKey, aadFor('blob', VAULT_ID, remote.head.blobId!));
-    })()))).toBe('remote content');
+    expect(decode(second.io.files.get(copyPath)!.bytes)).toBe('remote content');
+
+    const files = await remoteFiles(base.api, base.subkeys);
+    expect(files.map((f) => f.manifest.path).sort()).toEqual(['notes/a.md', copyPath].sort());
+    const copy = files.find((f) => f.manifest.path === copyPath)!;
+    expect(copy.fileId).toBe(remoteBefore.fileId);
+    expect(await readContent(base.api, base.subkeys, copy.head)).toBe('remote content');
+    const local = files.find((f) => f.manifest.path === 'notes/a.md')!;
+    expect(local.fileId).not.toBe(remoteBefore.fileId);
+    expect(local.manifest.contentHash).toBe(await contentHash(encode('local other content')));
+  });
+});
+
+describe('M4 冲突解决', () => {
+  it('文本无冲突：两侧改不同行 → 自动合并并发布 resolution', async () => {
+    const ctx = await makeCtx();
+    ctx.io.put('notes/a.md', 'a\nb\nc\nd\n');
+    await ctx.engine.syncOnce();
+    const remote = await findRemote(ctx.api, ctx.subkeys, 'notes/a.md');
+
+    ctx.io.put('notes/a.md', 'a\nB\nc\nd\n');
+    await seedRemote(ctx.api, ctx.subkeys, {
+      fileId: remote.fileId,
+      revId: 'rev-remote-2',
+      path: 'notes/a.md',
+      text: 'a\nb\nc\nD\n',
+      parent: remote.head.revId,
+    });
+    const report = await ctx.engine.syncOnce();
+    expect(report.merged).toBe(1);
+    expect(report.copies).toEqual([]);
+    expect(report.conflicts).toEqual([]);
+    expect(decode(ctx.io.files.get('notes/a.md')!.bytes)).toBe('a\nB\nc\nD\n');
+    const after = await findRemote(ctx.api, ctx.subkeys, 'notes/a.md');
+    expect(after.head.revId).not.toBe(remote.head.revId);
+    expect(after.head.parents).toContain('rev-remote-2');
+    const state = await stateOf(ctx.io);
+    expect(state!.files[remote.fileId].hash).toBe(await contentHash(encode('a\nB\nc\nD\n')));
+  });
+
+  it('文本冲突：同段两侧改 → 本地优先 + 远端落副本（新 fileId）', async () => {
+    const ctx = await makeCtx();
+    ctx.io.put('notes/a.md', 'a\nb\nc\n');
+    await ctx.engine.syncOnce();
+    const remote = await findRemote(ctx.api, ctx.subkeys, 'notes/a.md');
+
+    ctx.io.put('notes/a.md', 'a\nL\nc\n');
+    await seedRemote(ctx.api, ctx.subkeys, {
+      fileId: remote.fileId,
+      revId: 'rev-r',
+      path: 'notes/a.md',
+      text: 'a\nR\nc\n',
+      parent: remote.head.revId,
+    });
+    const report = await ctx.engine.syncOnce();
+    expect(report.merged).toBe(1);
+    expect(report.copies).toHaveLength(1);
+    const copyPath = report.copies[0];
+    expect(copyPath).toMatch(/^notes\/a\.conflict-\d{8}-\d{6}-TestDev\.md$/);
+    expect(decode(ctx.io.files.get('notes/a.md')!.bytes)).toBe('a\nL\nc\n');
+    expect(decode(ctx.io.files.get(copyPath)!.bytes)).toBe('a\nR\nc\n');
+
+    const files = await remoteFiles(ctx.api, ctx.subkeys);
+    expect(files.map((f) => f.manifest.path).sort()).toEqual(['notes/a.md', copyPath].sort());
+    const copy = files.find((f) => f.manifest.path === copyPath)!;
+    expect(copy.head.parents).toEqual([]);
+    expect(copy.fileId).not.toBe(remote.fileId);
+    expect(await readContent(ctx.api, ctx.subkeys, copy.head)).toBe('a\nR\nc\n');
+    const state = await stateOf(ctx.io);
+    expect(state!.files[copy.fileId]).toBeDefined();
+    expect(state!.files[remote.fileId].path).toBe('notes/a.md');
+  });
+
+  it('二进制冲突：本地优先 + 远端整份副本', async () => {
+    const ctx = await makeCtx();
+    ctx.io.put('notes/img.png', 'base-bytes');
+    await ctx.engine.syncOnce();
+    const remote = await findRemote(ctx.api, ctx.subkeys, 'notes/img.png');
+
+    ctx.io.put('notes/img.png', 'local-bytes');
+    await seedRemote(ctx.api, ctx.subkeys, {
+      fileId: remote.fileId,
+      revId: 'rev-bin',
+      path: 'notes/img.png',
+      text: 'remote-bytes',
+      parent: remote.head.revId,
+    });
+    const report = await ctx.engine.syncOnce();
+    expect(report.merged).toBe(1);
+    expect(report.copies).toHaveLength(1);
+    expect(decode(ctx.io.files.get('notes/img.png')!.bytes)).toBe('local-bytes');
+    expect(decode(ctx.io.files.get(report.copies[0])!.bytes)).toBe('remote-bytes');
+  });
+
+  it('本地删 + 远端改 → 恢复下载', async () => {
+    const ctx = await makeCtx();
+    ctx.io.put('notes/a.md', 'v1');
+    await ctx.engine.syncOnce();
+    const remote = await findRemote(ctx.api, ctx.subkeys, 'notes/a.md');
+
+    ctx.io.files.delete('notes/a.md');
+    await seedRemote(ctx.api, ctx.subkeys, {
+      fileId: remote.fileId,
+      revId: 'rev-seed-2',
+      path: 'notes/a.md',
+      text: 'v2',
+      parent: remote.head.revId,
+    });
+    const report = await ctx.engine.syncOnce();
+    expect(report.downloaded).toBe(1);
+    expect(report.conflicts).toEqual([]);
+    expect(decode(ctx.io.files.get('notes/a.md')!.bytes)).toBe('v2');
+    const state = await stateOf(ctx.io);
+    expect(state!.files[remote.fileId].rev).toBe('rev-seed-2');
+  });
+
+  it('多 head（本地未改）：以 seq 最大 head 为基准归并并收敛为单 head', async () => {
+    const ctx = await makeCtx();
+    ctx.io.put('notes/a.md', 'a\nb\nc\nd\ne\n');
+    await ctx.engine.syncOnce();
+    const remote = await findRemote(ctx.api, ctx.subkeys, 'notes/a.md');
+
+    await seedRemote(ctx.api, ctx.subkeys, {
+      fileId: remote.fileId,
+      revId: 'rev-b',
+      path: 'notes/a.md',
+      text: 'a\nB\nc\nd\ne\n',
+      parent: remote.head.revId,
+    });
+    await seedRemote(ctx.api, ctx.subkeys, {
+      fileId: remote.fileId,
+      revId: 'rev-c',
+      path: 'notes/a.md',
+      text: 'a\nb\nc\nd\nE\n',
+      parent: remote.head.revId,
+    });
+    const report = await ctx.engine.syncOnce();
+    expect(report.merged).toBe(1);
+    expect(report.copies).toEqual([]);
+    expect(report.conflicts).toEqual([]);
+    expect(decode(ctx.io.files.get('notes/a.md')!.bytes)).toBe('a\nB\nc\nd\nE\n');
+    const after = await remoteFiles(ctx.api, ctx.subkeys);
+    const file = after.find((f) => f.manifest.path === 'notes/a.md')!;
+    expect([...file.head.parents].sort()).toEqual([remote.head.revId, 'rev-b', 'rev-c'].sort());
+
+    const second = await ctx.engine.syncOnce();
+    expect(second.merged).toBe(0);
+    expect(second.uploaded).toBe(0);
+    expect(second.downloaded).toBe(0);
+  });
+
+  it('远端 rename 目标被本地文件占：远端挪副本、本地占用不动', async () => {
+    const ctx = await makeCtx();
+    ctx.io.put('notes/a.md', 'content');
+    await ctx.engine.syncOnce();
+    const remote = await findRemote(ctx.api, ctx.subkeys, 'notes/a.md');
+
+    await seedRemote(ctx.api, ctx.subkeys, {
+      fileId: remote.fileId,
+      revId: 'rev-rename',
+      path: 'notes/b.md',
+      text: 'content',
+      parent: remote.head.revId,
+    });
+    ctx.io.put('notes/b.md', 'local occupant');
+    const report = await ctx.engine.syncOnce();
+    expect(report.copies).toHaveLength(1);
+    const copyPath = report.copies[0];
+    expect(copyPath).toMatch(/^notes\/b\.conflict-\d{8}-\d{6}-TestDev\.md$/);
+    expect(decode(ctx.io.files.get('notes/b.md')!.bytes)).toBe('local occupant');
+    expect(decode(ctx.io.files.get(copyPath)!.bytes)).toBe('content');
+    expect(ctx.io.files.has('notes/a.md')).toBe(false);
+
+    const files = await remoteFiles(ctx.api, ctx.subkeys);
+    const copy = files.find((f) => f.manifest.path === copyPath)!;
+    expect(copy.fileId).toBe(remote.fileId);
+    expect(files.some((f) => f.manifest.path === 'notes/b.md')).toBe(true);
+  });
+
+  it('本地重命名（远端未前进）：复用 fileId 发布 path 变化修订', async () => {
+    const ctx = await makeCtx();
+    ctx.io.put('notes/a.md', 'hello');
+    await ctx.engine.syncOnce();
+    const remote = await findRemote(ctx.api, ctx.subkeys, 'notes/a.md');
+
+    await ctx.io.rename('notes/a.md', 'archive/b.md');
+    const report = await ctx.engine.syncOnce();
+    expect(report.uploaded).toBe(1);
+    expect(report.deletedRemote).toBe(0);
+    expect(report.merged).toBe(0);
+    const files = await remoteFiles(ctx.api, ctx.subkeys);
+    expect(files).toHaveLength(1);
+    expect(files[0].fileId).toBe(remote.fileId);
+    expect(files[0].manifest.path).toBe('archive/b.md');
+    expect(files[0].revisions).toHaveLength(2);
+    expect(files[0].head.parents).toEqual([remote.head.revId]);
+    const state = await stateOf(ctx.io);
+    expect(state!.files[remote.fileId].path).toBe('archive/b.md');
+  });
+
+  it('本地重命名 + 远端改内容：以新路径归并', async () => {
+    const ctx = await makeCtx();
+    ctx.io.put('notes/a.md', 'a\nb\nc\nd\n');
+    await ctx.engine.syncOnce();
+    const remote = await findRemote(ctx.api, ctx.subkeys, 'notes/a.md');
+
+    await ctx.io.rename('notes/a.md', 'archive/b.md');
+    await seedRemote(ctx.api, ctx.subkeys, {
+      fileId: remote.fileId,
+      revId: 'rev-r',
+      path: 'notes/a.md',
+      text: 'a\nb\nc\nD\n',
+      parent: remote.head.revId,
+    });
+    const report = await ctx.engine.syncOnce();
+    expect(report.merged).toBe(1);
+    expect(report.copies).toEqual([]);
+    expect(decode(ctx.io.files.get('archive/b.md')!.bytes)).toBe('a\nb\nc\nD\n');
+    expect(ctx.io.files.has('notes/a.md')).toBe(false);
+    const files = await remoteFiles(ctx.api, ctx.subkeys);
+    expect(files).toHaveLength(1);
+    expect(files[0].manifest.path).toBe('archive/b.md');
+    const state = await stateOf(ctx.io);
+    expect(state!.files[remote.fileId].path).toBe('archive/b.md');
+  });
+
+  it('修订图不可用 → base 降级：本地优先 + 远端副本', async () => {
+    const ctx = await makeCtx();
+    ctx.io.put('notes/a.md', 'a\nb\n');
+    await ctx.engine.syncOnce();
+    const remote = await findRemote(ctx.api, ctx.subkeys, 'notes/a.md');
+
+    ctx.io.put('notes/a.md', 'a\nB\n');
+    await seedRemote(ctx.api, ctx.subkeys, {
+      fileId: remote.fileId,
+      revId: 'rev-r',
+      path: 'notes/a.md',
+      text: 'a\nb2\n',
+      parent: remote.head.revId,
+    });
+    ctx.api.failListRevisions = new Error('boom');
+    const report = await ctx.engine.syncOnce();
+    expect(report.merged).toBe(1);
+    expect(report.copies).toHaveLength(1);
+    expect(decode(ctx.io.files.get('notes/a.md')!.bytes)).toBe('a\nB\n');
+    expect(decode(ctx.io.files.get(report.copies[0])!.bytes)).toBe('a\nb2\n');
   });
 });
 
