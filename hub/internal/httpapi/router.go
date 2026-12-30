@@ -14,6 +14,7 @@ import (
 
 	"obsremote/hub/internal/auth"
 	"obsremote/hub/internal/blob"
+	"obsremote/hub/internal/events"
 	"obsremote/hub/internal/store"
 )
 
@@ -39,6 +40,10 @@ type Deps struct {
 	MaxBlobBytes  int64
 	Now           func() time.Time
 	RedeemLimiter *Limiter
+	// Broker 是进程内事件广播（M3）；nil 时 WS 端点返回 500。
+	Broker *events.Broker
+	// Tickets 是 WebSocket 一次性 ticket 存储；nil 时 NewRouter 自动创建。
+	Tickets *TicketStore
 }
 
 // NewRouter 构建路由。M1 提供健康检查、配对兑换与 vault 密钥读取/写入。
@@ -51,6 +56,9 @@ func NewRouter(d Deps) *gin.Engine {
 	}
 	if d.RedeemLimiter == nil {
 		d.RedeemLimiter = NewLimiter(DefaultRedeemPerMinute, defaultRedeemWindow, d.Now)
+	}
+	if d.Tickets == nil {
+		d.Tickets = NewTicketStore(wsTicketTTL, d.Now)
 	}
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
@@ -90,6 +98,10 @@ func NewRouter(d Deps) *gin.Engine {
 	vaults.PUT("/blobs/:blob_id", d.handlePutBlob)
 	vaults.HEAD("/blobs/:blob_id", d.handleHeadBlob)
 	vaults.GET("/blobs/:blob_id", d.handleGetBlob)
+	vaults.GET("/events", d.handleListEvents)
+	vaults.POST("/ws-ticket", d.handleCreateWSTicket)
+	// WS 用一次性 ticket 鉴权（浏览器 WebSocket 无法带 Bearer 头），不走 requireDevice。
+	api.GET("/vaults/:vault_id/events/ws", d.handleEventsWS)
 
 	r.NoRoute(func(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "not_implemented"})

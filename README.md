@@ -8,7 +8,9 @@
 
 M1（密钥与接入）已完成：Hub 提供配对码兑换设备令牌、`wrapped_key` 存取与 `admin` 管理命令；插件提供口令解锁/创建 vault 数据密钥（Argon2id → KEK，XChaCha20-Poly1305 包裹 VDK）的接入流程。
 
-M2（单设备手动同步）已完成：Hub 提供 blob 存储（`HEAD`/`GET`/`PUT`）、`/files` 与 `/revisions` 端点、乐观并发（`409`）；插件实现基于状态的单向决策引擎，支持上传/下载/删除与远端删除落地，冲突只报告与跳过。自动同步（事件监听与去抖）将在 M3 实现，新设备首次拉取与冲突处理在后续里程碑。
+M2（单设备手动同步）已完成：Hub 提供 blob 存储（`HEAD`/`GET`/`PUT`）、`/files` 与 `/revisions` 端点、乐观并发（`409`）；插件实现基于状态的单向决策引擎，支持上传/下载/删除与远端删除落地，冲突只报告与跳过。
+
+M3 的 Hub 部分已完成：事件日志 `GET /api/v1/vaults/{vault_id}/events?since=&limit=`（游标失效时返回 `resyncRequired`）、一次性 `POST /api/v1/vaults/{vault_id}/ws-ticket`、WebSocket 推送 `GET /api/v1/vaults/{vault_id}/events/ws?ticket=&since=`（hello/revision/ping 帧）。插件侧自动同步（事件监听、去抖、重连与全量对账）将在 M3 插件部分实现；冲突处理在 M4。
 
 ## 结构
 

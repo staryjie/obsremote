@@ -17,6 +17,7 @@ import (
 	"obsremote/hub/internal/admin"
 	"obsremote/hub/internal/blob"
 	"obsremote/hub/internal/config"
+	"obsremote/hub/internal/events"
 	"obsremote/hub/internal/httpapi"
 	"obsremote/hub/internal/store"
 )
@@ -60,6 +61,8 @@ func main() {
 		fmt.Fprintf(os.Stderr, "open blob store: %v\n", err)
 		os.Exit(1)
 	}
+	broker := events.NewBroker()
+	defer broker.Close()
 	router := httpapi.NewRouter(httpapi.Deps{
 		Version:       version,
 		Logger:        logger,
@@ -68,6 +71,7 @@ func main() {
 		MaxBlobBytes:  cfg.Limits.MaxBlobBytes,
 		Now:           time.Now,
 		RedeemLimiter: httpapi.NewLimiter(redeemPerMinute, time.Minute, time.Now),
+		Broker:        broker,
 	})
 	srv := &http.Server{
 		Addr:              cfg.Listen,
@@ -84,7 +88,7 @@ func main() {
 		MaxRevisionsPerFile: cfg.Retention.MaxRevisionsPerFile,
 		BlobGraceHours:      cfg.Retention.BlobGraceHours,
 	}
-	events := store.EventsPolicy{
+	eventsPolicy := store.EventsPolicy{
 		RetentionDays:     cfg.Events.RetentionDays,
 		MaxEventsPerVault: cfg.Events.MaxEventsPerVault,
 	}
@@ -96,7 +100,7 @@ func main() {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				counts, deleted, err := st.GC(time.Now().UnixMilli(), retention, events)
+				counts, deleted, err := st.GC(time.Now().UnixMilli(), retention, eventsPolicy)
 				if err != nil {
 					logger.Error("daily gc failed", zap.Error(err))
 					continue

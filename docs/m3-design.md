@@ -65,17 +65,17 @@ func (s *Store) ListEvents(vaultID string, since int64, limit int) (EventsPage, 
 |---|---|---|
 | GET | `/api/v1/vaults/{vault_id}/events?since=&limit=` | 补事件；返回 `{seq, since, resyncRequired, events:[{seq,kind,fileId,revId,deviceId,createdAt}]}`；`requireDevice` + `checkVault`；参数非法 400 `invalid_request`；limit 截断到 1..500 |
 | POST | `/api/v1/vaults/{vault_id}/ws-ticket` | 申请一次性 WS ticket；返回 `{ticket, expiresAt}`（unix 秒）；`requireDevice` + `checkVault`；TTL 60 秒，绑定 vaultId+deviceId，只能使用一次 |
-| GET | `/api/v1/vaults/{vault_id}/events/ws?ticket=` | 升级 WebSocket；ticket 校验失败 401 `invalid_ticket`；校验成功即删除 ticket |
+| GET | `/api/v1/vaults/{vault_id}/events/ws?ticket=&since=` | 升级 WebSocket（不走 Bearer，ticket 鉴权）；ticket 校验失败/不属于该 vault → 401 `invalid_ticket`；校验成功即删除 ticket；可选 `since` 仅用于 hello 的 `resyncRequired` 判定（非法值忽略） |
 
 WebSocket 协议（文本帧，JSON）：
 
-- 连接成功先发 `{"type":"hello","seq":<当前 maxSeq>,"resyncRequired":<bool>}`。
+- 连接成功先发 `{"type":"hello","seq":<当前 maxSeq>,"resyncRequired":<bool>}`（客户端带 `since` 时按 §2.1 规则判 resync，不带则 false）。
 - 修订事件：`{"type":"revision","seq":N,"fileId":"...","revId":"...","deviceId":"...","createdAt":<ms>}`（不含内容/路径）。
 - 服务端每 30 秒发应用层心跳 `{"type":"ping"}`；客户端 75 秒收不到任何帧则主动 `close()` 并重连。
 - 服务端 ping 帧用普通 JSON 文本帧而不是 WS 协议 ping：浏览器/Electron 的 WebSocket API 看不到协议级 pong，应用层 ping 才能在客户端做超时判断。
 - 慢消费者：订阅通道（缓冲 64）满 → broker 关闭该连接；客户端重连后靠 hello/全量对账补齐。
 - 实现库：`github.com/coder/websocket`（纯 Go、免 cgo、维护中；gorilla 也可但不再活跃）。
-- 订阅者在连接建立时以 `since = 0` 作为起点；历史上未送达的事件由客户端重连后走 §3.2 的补齐逻辑，不要求 WS 回放。
+- WS 只做实时增量推送；历史未送达的事件由客户端连接后按 §3.2 走 `/events` 补齐。客户端应在连接后先补事件再处理实时帧并按 seq 去重。
 
 ### 2.3 事件广播 broker（`hub/internal/events/events.go`，替换现有占位 doc.go）
 
@@ -83,25 +83,25 @@ WebSocket 协议（文本帧，JSON）：
 type Broker struct { ... }
 func NewBroker() *Broker
 func (b *Broker) Publish(vaultID string, ev Event) // 非阻塞；订阅通道满则关闭该订阅
-func (b *Broker) Subscribe(vaultID string) (<-chan Event, func()) // 第二返回值取消订阅
+func (b *Broker) Subscribe(vaultID string) (*Subscription, func()) // Subscription.Ch；第二返回值取消订阅（幂等）
 func (b *Broker) Close()
 ```
 
 - `httpapi.Deps` 增加 `Broker *events.Broker`；`main.go` 创建并注入。
-- 发布点：`handleCreateRevision` 在 `store.CreateRevision` 返回 `created=true` 时发布 `{seq, kind:"revision", ...}`；幂等重放（`created=false`）不广播。
+- 发布点：`handlePutRevision`（POST `/revisions`）在 `store.CreateRevision` 返回 `created=true` 时发布 `{seq, kind:"revision", ...}`；幂等重放（`created=false`）不广播。
 - 发布必须在 DB 事务提交之后，保证客户端收到的事件 seq 一定可从 `/events` 回放。
 - 事件 From store 的返回结构（`Revision`）取出 seq 与字段，映射为 events.Event。
 
 ### 2.4 配置/其他
 
 - 无新增配置项（WS 与 REST 同端口同超时）；ticket 状态为 Hub 进程内内存（Hub 单实例部署，见 §5）。
-- `/events`、`/ws-ticket`、`/ws` 都要 `checkVault`（令牌绑定的 vault 与路径不一致 → 403 forbidden）。
+- `/events`、`/ws-ticket` 走 `requireDevice` + `checkVault`（令牌绑定的 vault 与路径不一致 → 403 forbidden）；`/events/ws` 用 ticket，ticket 的 vault 必须等于路径中的 vault，否则 401 `invalid_ticket`。
 - 现有 `/healthz`、`/readyz` 不变。
 
 ### 2.5 Hub 测试清单（`go test ./...`）
 
 - store：`ListEvents` 空库/过滤 since/limit/多页 LastSeq/`resyncRequired`（插入事件→GC 删旧行后带旧 since）；跨 vault 事件不混入。
-- httpapi：`/events` 200 形状、since 非法 400、401/403、resyncRequired=true；`ws-ticket` 200 形状、401、一次性（同 ticket 第二次失败）、过期（注入 now，T0+61s）；WS 集成（httptest.Server + coder/websocket 客户端）：hello 帧、`POST /revisions` 后收到 revision 帧、ping 帧、慢消费者断开（可选用小缓冲测试）。
+- httpapi：`/events` 200 形状、since 非法 400、401/403、resyncRequired=true（GC 清旧事件后带旧游标）；`ws-ticket` 200 形状、401；`TicketStore` 单元测试覆盖一次性、过期（注入 now，T0+61s）；WS 集成（httptest.Server + coder/websocket 客户端）：hello 帧、`POST /revisions` 后收到 revision 帧、无效/重复 ticket 401。ping 帧与慢消费者断开由 broker 单测 + 代码路径保证（未做 30s 等待测试）。
 - events broker：发布/订阅/取消订阅/Close 后不再投递；慢订阅者不阻塞 `Publish`。
 - 现有测试保持全绿。
 

@@ -11,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"obsremote/hub/internal/blob"
+	"obsremote/hub/internal/events"
 	"obsremote/hub/internal/store"
 )
 
@@ -132,6 +133,19 @@ func (d Deps) handlePutRevision(c *gin.Context) {
 	status := http.StatusOK
 	if created {
 		status = http.StatusCreated
+		if d.Broker != nil {
+			// DB 事务已提交，再广播；客户端收到 seq 后一定能从 /events 回放。
+			fileID, revID, deviceID := rev.FileID, rev.RevID, rev.DeviceID
+			d.Broker.Publish(c.Param("vault_id"), events.Event{
+				Seq:       rev.Seq,
+				VaultID:   c.Param("vault_id"),
+				Kind:      "revision",
+				FileID:    &fileID,
+				RevID:     &revID,
+				DeviceID:  &deviceID,
+				CreatedAt: rev.CreatedAt,
+			})
+		}
 	}
 	c.JSON(status, gin.H{
 		"revId":   rev.RevID,
