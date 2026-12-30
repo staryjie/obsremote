@@ -10,6 +10,7 @@ type Event struct {
 	FileID    *string
 	RevID     *string
 	DeviceID  *string
+	UpdateID  *string
 	CreatedAt int64
 }
 
@@ -59,7 +60,7 @@ func (s *Store) ListEvents(vaultID string, since int64, limit int) (EventsPage, 
 		page.ResyncRequired = count == 0
 	}
 
-	rows, err := s.db.Query(`SELECT seq, vault_id, kind, file_id, rev_id, device_id, created_at
+	rows, err := s.db.Query(`SELECT seq, vault_id, kind, file_id, rev_id, device_id, update_id, created_at
 		FROM events WHERE vault_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?`, vaultID, since, limit)
 	if err != nil {
 		return EventsPage{}, fmt.Errorf("list events: %w", err)
@@ -69,7 +70,7 @@ func (s *Store) ListEvents(vaultID string, since int64, limit int) (EventsPage, 
 	events := make([]Event, 0, 8)
 	for rows.Next() {
 		var ev Event
-		if err := rows.Scan(&ev.Seq, &ev.VaultID, &ev.Kind, &ev.FileID, &ev.RevID, &ev.DeviceID, &ev.CreatedAt); err != nil {
+		if err := rows.Scan(&ev.Seq, &ev.VaultID, &ev.Kind, &ev.FileID, &ev.RevID, &ev.DeviceID, &ev.UpdateID, &ev.CreatedAt); err != nil {
 			return EventsPage{}, fmt.Errorf("scan event: %w", err)
 		}
 		events = append(events, ev)

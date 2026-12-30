@@ -22,6 +22,8 @@ M6（部署与运维）已完成：`deploy/docker-compose.yml` 改为绑定目�
 
 M7（管理 Web 界面）已完成：Hub 内嵌 `/admin/` 管理页面（原生 HTML/CSS/JS，无外部 CDN），配置 `OBSREMOTE_ADMIN_TOKEN`（或 `admin.token`，≥16 字符）后用令牌登录，可在浏览器里完成 vault 新建/删除、配对码签发、设备查看/吊销、GC、备份创建/下载；设备 API 与管理面鉴权隔离，未配置令牌时 `/admin/` 整体 404。恢复仍需停 Hub 走 CLI。详见 [docs/webui-design.md](docs/webui-design.md)。
 
+M8（笔记级 CRDT 协同）已完成：在 vault 级「协同编辑」开关（默认关闭）下，对 `.md` 用 Yjs 文档层做字符级合并；`doc_updates` 以独立事件推送，两端并发改不同位置自动收敛为一份文本；内容仍走现有 blob 加密（AAD 不变），Hub 仍零知识；物化修订与版本历史照常工作，历史恢复通过 CRDT 文本替换完成。详见 [docs/crdt-design.md](docs/crdt-design.md)。
+
 ## 结构
 
 - `plugin/`：Obsidian 插件（TypeScript）
@@ -107,6 +109,15 @@ go run ./cmd/obsremote-hub admin vault create
 - 历史弹窗：每页 20 条，行内显示时间、大小、设备短 ID（本机标「本机」）、路径变化与原路径、当前/删除/不可用徽标；点击行以只读等宽文本预览内容（二进制不预览；被 GC 清理的版本显示不可用原因）。
 - 恢复：选择非删除且可用的版本，确认后把该版本内容作为新修订提交（`parents` = 当前全部 heads），本地写入并触发一次同步；恢复成功会关闭弹窗并提示。已删除文件通过「查看已删除」进入其历史面板，选择最后一个非删除版本即可找回。
 - 保留策略由 Hub GC 执行（默认保留 30 天且每文件最多 50 个修订，删 `revisions` → 减引用 → 删孤儿 blob → 清事件）；被清理的内容在历史面板中标记为不可用。
+
+### 协同编辑（M8）
+
+- 默认关闭。设置页「协同编辑（实验）」打开开关；「协同排除规则」每行一个 glob，命中的 `.md` 不参与协同（非 `.md`、二进制以及被主排除规则排除的文件本来就不参与）。
+- 用命令 `obsremote: 切换当前笔记协同` 把当前笔记加入/移出协同。首次连接会以本地文本种入协作文档（`initDoc`），之后本地编辑按行 diff 转成 Yjs 操作、以 `doc_updates` 加密上传；远端新 update 通过 `doc_update` 事件到达并合并，两人改不同位置会直接收敛成一份文本。
+- 协调器状态存 `state/crdt/<vaultId>/index.json`；每 64 次 update 自动生成快照（`doc_snapshots`）；新设备从快照 + updates 还原。
+- 历史面板仍是物化修订快照：选旧版本恢复时通过 `onRestoreHistory` 把文本替换成旧版本并发布为当前修订。
+- 打开中的笔记若绑定了编辑器（CM6 `yCollab`），远端更新直接作用于编辑器、由 Obsidian 自动保存而不写盘；未打开时直接写入本地文件。
+- 已知限制：`doc_updates`/`doc_snapshots` 暂不清理；无多人光标 UI；仅纯文本 `.md` 参与协同。
 
 ### 本地界面调试
 

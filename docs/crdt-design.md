@@ -279,4 +279,34 @@ ALTER TABLE events ADD COLUMN update_id TEXT;
 
 ## 9. 实施记录
 
-（待实现后填写：分支与提交、测试数、手动验收步骤与结果。）
+### S1–S3（Hub 端）
+
+- 分支 `feature/m8-crdt`；提交 `b6d711f feat(m8): S1 文档协同数据模型…`、`f1ecb12 feat(m8): S2 文档协同 HTTP 端点与 doc_update 广播`。
+- 迁移 `0003_crdt.sql` 与设计一致；`events.update_id` 可空列；`doc_updates.seq` 复用 events 自增 seq 保持事件顺序与游标一致。
+- 实现差异：
+  - `GC` 只重置 `blobs.refcount`（含 doc 两张表），**不删除也不统计** `doc_updates`/`doc_snapshots`（D8 不裁剪）；`admin gc` 输出保持原字段，`admin vault delete` 与 `/admin` 删除结果新增 `docUpdates`/`docSnapshots` 计数。
+  - 备份 schema 版本测试由 2 更新为 3。
+  - `doc_update` 事件在 WS 复用 `type:"revision"` 帧并带 `kind` 与 `updateId`；`GET /events` 的 `doc_update` 事件带 `updateId`（`revId` 为空）。
+- 测试：`go test ./... -count=1` 全部通过（新增 `store_crdt_test.go` 6 项、`httpapi/docs_test.go` 3 项；httpapi 约 4.5s）；`go vet` 无告警。
+
+### S4（插件 API 与纯逻辑/存储）
+
+- 依赖：`yjs@^13.6.33`、`y-codemirror.next@^0.3.6`、`y-protocols@^1.0.7`；devDependencies `@codemirror/state@^6`、`@codemirror/view@^6`（仅 typecheck，esbuild 仍 external）。
+- `remote/api.ts`：新增 `DocInfo/DocSnapshotInfo/DocUpdate/DocUpdateInput/DocSnapshotInput/DocUpdatePage` 与 `getDocInfo/initDoc/listDocUpdates/putDocUpdate/putDocSnapshot`；`EventInfo` 增加 `updateId: string | null`（`listEvents` 与 `wsClient.parseEventFrame` 都把缺失视为 null；`doc_update` 事件可识别）。
+- `crdt/doc.ts`：固定 `Y.Text('content')`；`seedDoc/encodeFullState/newDocFromBytes/applyUpdateBytes/mergeUpdateBytes/docText/encodeStateVector/encodeUpdateSince/diffTextToOps/applyTextChanges/replaceDocText`。diff 基于 `node-diff3` 的 `diffIndices` 行级差异（`buffer1:[offset,length]`），换算为 oldText 字符偏移并带增量补偿应用；单行文本的变更会被合并为整行替换（结果文本正确，粒度较粗）。
+- `crdt/store.ts`：`state/crdt/<vaultId>/index.json`（`{schema:1, vaultId, files:{...}}`）与 `<fileId>.bin`；`loadCrdtIndex` 损坏/格式不合法抛错（不静默重置），`emptyCrdtIndex/loadCrdtIndex/saveCrdtIndex/loadCrdtDocBytes/saveCrdtDocBytes/removeCrdtDoc`。
+- 测试：`tests/crdt-doc.test.ts` 7 项、`tests/crdt-store.test.ts` 4 项、`tests/api-docs.test.ts` 5 项；`tests/api-events.test.ts` 与 `tests/wsClient.test.ts` 期望补 `updateId: null` 并新增 doc_update 帧用例。`npm run typecheck` 通过；`npm test` 26 文件 232 用例全过。
+
+### S5–S6（协调器、引擎桥、编辑器绑定与接线）
+
+- `crdt/coordinator.ts`：`CrdtCoordinator`（`isCrdtFile/crdtFileCount/setEnabled/setExcludes/onDocEvent/onVaultRename/onFileDeleted/onLocalFileTextChange/onRestoreHistory/pull/pullAll/materializeRevision/boundText/editorTarget/dispose`）。索引持久化 `state/crdt/<vaultId>/index.json`；`pull` 按 `sinceSeq` 分页（每页 100，最多 20 页）；`maybeSnapshot` 阈值 64 次 update；`suspended` 集合防止 `pull` 写盘触发的 modify 回环；`uploadPending` 失败以 5s→60s 退避并通知；`uploadDelayMs/pullDelayMs/materializeDelayMs` 可注入以便测试。
+- `crdt/editorBinding.ts`：CM6 `ViewPlugin`，每 250ms 轮询 `editorTarget(activePath)` 与 `workspace.activeEditor?.editorView` 识别编辑器绑定（`isBound/refreshAll`），`yCollab(ytext, awareness, { undoManager })` 挂载，变化通过 `onBoundChange` 通知。
+- `SyncEngine`：`CrdtBridge`（`isCrdtFile/onFileDeleted/onRemoteRenamed/onLocalFileChanged/onRestoreHistory`）；CRDT 文件删除/重命名走协调器钩子；`restoreVersion` 对 CRDT 文件改为 `readVersion → decodeUtf8 → onRestoreHistory → materialize`；`materialize` 内容 hash 与现有 head 一致时只刷新状态。
+- 设置与接线：`crdtEnabled=false`、`crdtExcludePatterns=[]` 默认值；设置页「协同编辑（实验）」开关、排除规则 textarea 与状态提示（`obsremote-crdt-status`）；命令 `obsremote: 切换当前笔记协同`；`main.ts` 的 `adoptVdk` 创建协调器、`onEvent` 收到 `doc_update` 直接 `crdt.onDocEvent(fileId)`、`onReport` 后 `crdt.pullAll()`、`lock/unpair/onunload` 释放协调器与绑定。
+- 依赖 `@codemirror/state@^6`、`@codemirror/view@^6` 仍为 devDependencies（仅 typecheck，esbuild 保持 external）。
+- 测试：`tests/crdt-coordinator.test.ts` 14 项、`tests/engine-crdt.test.ts` 5 项、`tests/crdt-doc.test.ts` 7 项、`tests/crdt-store.test.ts` 4 项、`tests/api-docs.test.ts` 5 项；`npm run typecheck` 通过；`npm test` 28 文件 251 用例全过；`npm run build` 通过（`main.js` 1136263 字节、`styles.css` 5261 字节）。
+
+### S7（端到端验收与合并）
+
+- 真实 Hub（`.dev/bin/obsremote-hub.exe`，127.0.0.1:18794）+ Node 假 vault 验收脚本 `.dev/crdt-acceptance.ts`（打包为 `.dev/crdt-acceptance.cjs`）：A 种入 `line1\nline2\nline3\n`，B 同步；两端并发改不同行后经 `pull` 收敛为 `line1\nline2-A\nline3-B\n`；A 连做 70 次小更新触发快照（`getDocInfo.latestSnapshot.coveredSeq=3`）；新设备 C 空 vault 同步后从快照 + updates 还原完整文本；`onRestoreHistory(fileId, 'line1\nline2-old\nline3\n')` 后双方收敛且 B 磁盘文件写入恢复文本。结果 `ALL CRDT ACCEPTANCE PASSED`。
+- 已知限制（§7）：`doc_updates/doc_snapshots` 暂不清理、历史仍是物化快照、无多人光标 UI、纯文本 `.md` 之外不参与协同。

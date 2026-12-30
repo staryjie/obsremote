@@ -11,6 +11,7 @@ type Event struct {
 	FileID    *string
 	RevID     *string
 	DeviceID  *string
+	UpdateID  *string
 	CreatedAt int64
 }
 

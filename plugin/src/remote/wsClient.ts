@@ -50,6 +50,7 @@ function parseEventFrame(raw: unknown): EventInfo | null {
     (body.fileId !== null && body.fileId !== undefined && typeof body.fileId !== 'string') ||
     (body.revId !== null && body.revId !== undefined && typeof body.revId !== 'string') ||
     (body.deviceId !== null && body.deviceId !== undefined && typeof body.deviceId !== 'string') ||
+    (body.updateId !== null && body.updateId !== undefined && typeof body.updateId !== 'string') ||
     typeof body.createdAt !== 'number'
   ) {
     return null;
@@ -60,6 +61,7 @@ function parseEventFrame(raw: unknown): EventInfo | null {
     fileId: body.fileId ?? null,
     revId: body.revId ?? null,
     deviceId: body.deviceId ?? null,
+    updateId: body.updateId ?? null,
     createdAt: body.createdAt,
   };
 }

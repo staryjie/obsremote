@@ -218,11 +218,35 @@ CREATE TABLE blobs (
 CREATE TABLE events (
   seq        INTEGER PRIMARY KEY AUTOINCREMENT,
   vault_id   TEXT NOT NULL,
-  kind       TEXT NOT NULL,      -- 'revision'
+  kind       TEXT NOT NULL,      -- 'revision' | 'doc_update'（M8）
   file_id    TEXT NOT NULL,
   rev_id     TEXT NOT NULL,
   device_id  TEXT NOT NULL,
+  update_id  TEXT,               -- 仅 doc_update 有值（迁移 0003 加列）
   created_at INTEGER NOT NULL
+);
+
+-- 文档协同（M8，迁移 0003）
+CREATE TABLE doc_updates (
+  seq             INTEGER PRIMARY KEY AUTOINCREMENT,  -- 同时作为 events.seq
+  update_id       TEXT NOT NULL UNIQUE,
+  vault_id        TEXT NOT NULL,
+  file_id         TEXT NOT NULL,
+  device_id       TEXT NOT NULL,
+  blob_id         TEXT NOT NULL,
+  ciphertext_bytes INTEGER NOT NULL,
+  created_at      INTEGER NOT NULL
+);
+
+CREATE TABLE doc_snapshots (
+  snapshot_id      TEXT PRIMARY KEY,
+  vault_id         TEXT NOT NULL,
+  file_id          TEXT NOT NULL,
+  device_id        TEXT NOT NULL,
+  covered_seq      INTEGER NOT NULL,   -- 该快照覆盖到的 update seq
+  blob_id          TEXT NOT NULL,
+  ciphertext_bytes INTEGER NOT NULL,
+  created_at       INTEGER NOT NULL
 );
 
 -- 命令：admin 创建 vault 时生成首个配对码
@@ -232,6 +256,7 @@ CREATE TABLE events (
 - **删除**与**回滚**都是“新修订”：删除 = manifest 内 `deleted:true`；回滚 = 用旧修订内容重新提交新修订（`parents=[当前 head]`）。服务端不理解语义，只存 DAG。
 - 多父节点（`revision_parents` 多行）表示一次合并提交。
 - `seq` 全局单调递增，作为客户端游标与事件顺序。
+- 迁移清单：`0001_init.sql`（上表主体）→ `0002_revision_chunks.sql`（CDC 分块）→ `0003_crdt.sql`（`doc_updates`/`doc_snapshots`/`events.update_id`）；`doc_updates`/`doc_snapshots` 的 blob 计入 `blobs.refcount`，`DeleteVault` 同步清理，GC 不自动清理这两张表（见 crdt-design D8）。
 
 ### 4.2 Blob 存储布局
 ```
@@ -258,12 +283,17 @@ data/
 | GET | `/vaults/{vault_id}/blobs/{blob_id}` | 取密文（manifest 或文件块） |
 | HEAD/PUT | `/vaults/{vault_id}/blobs/{blob_id}` | 幂等上传密文（存在即 200，免重复上传） |
 | POST | `/vaults/{vault_id}/revisions` | 提交新修订 {file_id, parents[], blob_id, manifest_blob_id, ciphertext_bytes} → {rev_id, seq} |
+| GET | `/vaults/{vault_id}/files/{file_id}/doc` | 文档协同状态 {initialized, latestSnapshot, maxUpdateSeq}（M8） |
+| POST | `/vaults/{vault_id}/files/{file_id}/doc` | 初始化文档（snapshot + coveredSeq=0，CAS：已有则 409 doc_exists） |
+| GET | `/vaults/{vault_id}/files/{file_id}/updates?since=&limit=` | 按 seq 升序拉 doc updates（limit 默认 200，上限 500） |
+| POST | `/vaults/{vault_id}/files/{file_id}/updates` | 提交 doc update {updateId, blobId, ciphertextBytes} → 201 {updateId, seq}（同 updateId 重放 200，冲突 400） |
+| POST | `/vaults/{vault_id}/files/{file_id}/snapshots` | 追加压缩快照 {snapshotId, blobId, coveredSeq, ciphertextBytes}（coveredSeq 不得超过当前最大 seq） |
 | GET | `/vaults/{vault_id}/events?since=&limit=` | 补事件（断线重连/落后补齐） |
 | POST | `/vaults/{vault_id}/ws-ticket` | 取一次性短期 WS ticket（避免 token 进 URL） |
 | WS | `/vaults/{vault_id}/events/ws?ticket=&since=` | 实时推送（ticket 鉴权；`since` 用于 hello 的 resyncRequired） |
 
 ### 5.2 事件推送（WS）
-- 连接成功服务端发 `{type:"hello", seq}`；之后推送 `{type:"revision", seq, file_id, rev_id, device_id}`（不含内容）。
+- 连接成功服务端发 `{type:"hello", seq}`；之后推送 `{type:"revision", seq, file_id, rev_id, device_id}`（不含内容）。M8 的 `doc_update` 事件复用 `type:"revision"` 帧，负载额外带 `kind:"doc_update"` 与 `update_id`/`updateId`。
 - 心跳：服务端按 30s 发 ping，确认客户端存活；客户端断线指数退避（1s→2s→4s…→60s + jitter）重连。
 - 重连带 `since=<本地 cursor>`：服务端回缺失事件；若游标已被清理 → 返回 `resync_required: true`，客户端走**全量对账**（拉 `/files` + 全部 head manifest 比对）。
 - 慢消费者：服务端发送缓冲区满 → 断开连接并标记，客户端重连后按游标补齐。
@@ -412,7 +442,7 @@ obsremote/
 - **HTTP**：Gin；中间件：请求 ID（`X-Request-Id` 透传/生成）、访问日志（zap 结构化：方法、路由模板、状态码、耗时、客户端 IP、请求 ID，**不记录**请求体、`Authorization` 与配对码）、panic 恢复、鉴权（Bearer）、限速、请求体大小上限（blob 上传，如 512 MiB 可配）。
 - **运维探针**：`/healthz` 存活（版本 + 协议版本，不依赖存储）；`/readyz` 就绪（检查 SQLite 连通，失败返回 503）。
 - **SQLite 驱动**：优先 `modernc.org/sqlite`（纯 Go，免 CGO，便于静态构建/Docker 小镜像）；如遇性能问题再评估 `mattn/go-sqlite3`。
-- **迁移**：`migrations/*.sql`，启动时检查版本并执行；`schema_migrations` 记录。
+- **迁移**：`migrations/*.sql`，启动时检查版本并执行；`schema_migrations` 记录。当前迁移：`0001_init.sql`、`0002_revision_chunks.sql`、`0003_crdt.sql`。
 - **管理 CLI**（同一二进制）：
   - `obsremote-hub admin vault create [-ttl 秒]` → 输出 vault_id + 一次性配对码（TTL）
   - `obsremote-hub admin vault list` → 各 vault 的密钥/设备/待用配对码计数
@@ -505,7 +535,7 @@ limits:
 - **M6 部署（已完成）**：Docker Compose + Caddy、绑定目录数据卷与可配端口、`admin backup/restore`、`docs/deploy.md` 运维文档。详细设计与实施记录见 [docs/m6-design.md](./m6-design.md)。
 - **M2 补充：CDC 分块（已完成）**：Gear-CDC 固定参数切块、`revision_chunks` 表、`PUT /revisions` 的 `chunkBlobIds`、插件分块上传与逐块校验下载；详细设计与实施记录见 [docs/cdc-design.md](./cdc-design.md)。
 - **M7 管理 Web 界面（已完成）**：Hub 同一二进制内嵌 `/admin/` 页面，用管理令牌登录后完成 vault 新建/删除、配对码生成、设备吊销、GC、备份创建/下载等原 CLI 功能；恢复仍需停 Hub 走 CLI。详细设计与实施记录见 [docs/webui-design.md](./webui-design.md)。
-- **M8 笔记级 CRDT 协同（设计中）**：vault 级开关下对 `.md` 启用 Yjs 文档层（文档级 Y.Text 字符合并、`doc_updates`/`doc_snapshots`、`doc_update` 事件、物化修订快照与历史/恢复联动），Hub 仍零知识。详细设计与决策点见 [docs/crdt-design.md](./crdt-design.md)。
+- **M8 笔记级 CRDT 协同（已完成）**：vault 级「协同编辑」开关（默认关闭）下对 `.md` 启用 Yjs 文档层（文档级 Y.Text 字符合并、`doc_updates`/`doc_snapshots`、`doc_update` 事件、物化修订快照与历史/恢复联动），Hub 仍零知识。插件端协调器、CM6 编辑器绑定、设置与命令均已实现，真实验收通过；详细设计与决策点见 [docs/crdt-design.md](./crdt-design.md)。
 - **后续**：移动端（iOS/Android）。
 
 ---

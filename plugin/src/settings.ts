@@ -21,6 +21,10 @@ export interface ObsremoteSettings {
   /** 周期对账间隔（秒）；0 = 关闭周期对账。 */
   reconcileSeconds: number;
   excludePatterns: string;
+  /** 笔记级 CRDT 协同（Yjs）；默认关闭，开启后已同步的 Markdown 笔记走协同文档。 */
+  crdtEnabled: boolean;
+  /** 协同排除规则：一行一个 glob/路径；命中则该笔记退回普通同步（M4 文件级）。 */
+  crdtExcludePatterns: string[];
 }
 
 export const DEFAULT_SETTINGS: ObsremoteSettings = {
@@ -34,6 +38,8 @@ export const DEFAULT_SETTINGS: ObsremoteSettings = {
   debounceMs: 800,
   autoSyncEnabled: true,
   reconcileSeconds: 300,
+  crdtEnabled: false,
+  crdtExcludePatterns: [],
   excludePatterns: [
     '.obsidian/workspace*.json',
     '.obsidian/cache',
@@ -192,6 +198,49 @@ export class ObsremoteSettingTab extends PluginSettingTab {
           this.plugin.applyAutoSyncSettings();
         }),
       );
+
+    containerEl.createEl('h3', { text: '协同编辑（实验）' });
+    containerEl.createDiv({
+      cls: 'obsremote-hint',
+      text:
+        '开启后，已同步的 Markdown 笔记由 Yjs 在字符级合并多端编辑：文本 update 加密上传（Hub 零知识），' +
+        '历史仍按物化快照记录（不是每次字符编辑）。二进制、非 .md 与命中排除规则的路径不受影响。',
+    });
+    new Setting(containerEl)
+      .setName('协同编辑')
+      .setDesc('默认关闭；关闭时行为与之前版本一致，不发任何协同请求')
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.crdtEnabled).onChange(async (value) => {
+          this.plugin.settings.crdtEnabled = value;
+          await this.plugin.saveSettings();
+          this.plugin.applyCrdtSettings();
+        }),
+      );
+    new Setting(containerEl)
+      .setName('协同排除规则')
+      .setDesc('一行一个 glob 路径；命中的笔记不参与协同（仍按普通文件同步）')
+      .addTextArea((text) =>
+        text
+          .setPlaceholder('例如 templates/')
+          .setValue(this.plugin.settings.crdtExcludePatterns.join('\n'))
+          .onChange(async (value) => {
+            this.plugin.settings.crdtExcludePatterns = value
+              .split(/\r?\n/)
+              .map((line) => line.trim())
+              .filter((line) => line.length > 0);
+            await this.plugin.saveSettings();
+            this.plugin.applyCrdtSettings();
+          }),
+      );
+    const crdtHint = containerEl.createDiv({ cls: 'obsremote-crdt-status' });
+    if (!this.plugin.isUnlocked()) {
+      crdtHint.setText('先解锁 vault，协同编辑才会启动');
+    } else if (!this.plugin.settings.crdtEnabled) {
+      crdtHint.setText('协同编辑已关闭');
+    } else {
+      const count = this.plugin.crdtFileCount();
+      crdtHint.setText(`当前参与协同的文件数：${count}`);
+    }
 
     new Setting(containerEl)
       .setName('周期对账（秒）')

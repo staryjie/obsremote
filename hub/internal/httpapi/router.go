@@ -112,6 +112,13 @@ func NewRouter(d Deps) *gin.Engine {
 	vaults.GET("/blobs/:blob_id", d.handleGetBlob)
 	vaults.GET("/events", d.handleListEvents)
 	vaults.POST("/ws-ticket", d.handleCreateWSTicket)
+	// M8：笔记级 CRDT 文档（文件级端点，需该文件已有 files 行）。
+	files := vaults.Group("/files/:file_id")
+	files.GET("/doc", d.handleGetDoc)
+	files.POST("/doc", d.handleInitDoc)
+	files.GET("/updates", d.handleListDocUpdates)
+	files.POST("/updates", d.handlePutDocUpdate)
+	files.POST("/snapshots", d.handleAddDocSnapshot)
 	// WS 用一次性 ticket 鉴权（浏览器 WebSocket 无法带 Bearer 头），不走 requireDevice。
 	api.GET("/vaults/:vault_id/events/ws", d.handleEventsWS)
 

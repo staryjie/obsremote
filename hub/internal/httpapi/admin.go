@@ -403,6 +403,8 @@ func (d Deps) handleAdminDeleteVault(c *gin.Context) {
 			"revisions":       counts.Revisions,
 			"revisionParents": counts.RevisionParents,
 			"revisionChunks":  counts.RevisionChunks,
+			"docUpdates":      counts.DocUpdates,
+			"docSnapshots":    counts.DocSnapshots,
 			"blobs":           counts.Blobs,
 			"events":          counts.Events,
 		},

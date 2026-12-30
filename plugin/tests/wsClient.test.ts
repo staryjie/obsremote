@@ -141,9 +141,30 @@ describe('HubEventSocket', () => {
     ws.emitMessage({ type: 'unknown' });
 
     expect(events).toEqual([
-      { seq: 3, kind: 'revision', fileId: 'f1', revId: 'r1', deviceId: 'd1', createdAt: 1700000000000 },
+      { seq: 3, kind: 'revision', fileId: 'f1', revId: 'r1', deviceId: 'd1', updateId: null, createdAt: 1700000000000 },
     ]);
     expect(hellos).toEqual([]);
+  });
+
+  it('dispatches doc_update frames with their updateId', async () => {
+    const { socket, events } = setup();
+    socket.start();
+    await flush();
+    const ws = FakeWebSocket.instances[0];
+    ws.emitOpen();
+    ws.emitMessage({
+      type: 'revision',
+      seq: 4,
+      kind: 'doc_update',
+      fileId: 'f1',
+      revId: null,
+      deviceId: 'd2',
+      updateId: 'upd-9',
+      createdAt: 1700000000001,
+    });
+    expect(events).toEqual([
+      { seq: 4, kind: 'doc_update', fileId: 'f1', revId: null, deviceId: 'd2', updateId: 'upd-9', createdAt: 1700000000001 },
+    ]);
   });
 
   it('reconnects with exponential backoff and re-requests a ticket each time', async () => {

@@ -1,4 +1,6 @@
 import { Notice, Plugin, TFile } from 'obsidian';
+import { CrdtCoordinator } from './crdt/coordinator';
+import { CrdtEditorBinding } from './crdt/editorBinding';
 import { deriveSubkeys, wipeBytes, type VaultSubkeys } from './crypto/keys';
 import { HubClient } from './remote/api';
 import { obsidianBinaryTransport, obsidianTransport } from './remote/obsidianTransport';
@@ -8,6 +10,7 @@ import { DEFAULT_SETTINGS, ObsremoteSettingTab, type ObsremoteSettings } from '.
 import { connectionState, type ConnectionState } from './status';
 import { allExcludes, isExcluded } from './sync/exclude';
 import { SyncEngine } from './sync/engine';
+import { decodeUtf8 } from './sync/merge';
 import { describeSyncReport, syncNoticeDuration } from './sync/report';
 import { SyncScheduler, type SchedulerState } from './sync/scheduler';
 import { deviceShortNameOf, loadState, saveState } from './sync/state';
@@ -38,6 +41,8 @@ export default class ObsremotePlugin extends Plugin {
   private lastSyncAt: number | null = null;
   private syncError: string | null = null;
   private manualSyncNotice = false;
+  private crdt: CrdtCoordinator | null = null;
+  private editorBinding: CrdtEditorBinding | null = null;
 
   async onload(): Promise<void> {
     await this.loadSettings();
@@ -51,6 +56,15 @@ export default class ObsremotePlugin extends Plugin {
 
     this.settingTab = new ObsremoteSettingTab(this.app, this);
     this.addSettingTab(this.settingTab);
+
+    // 协同编辑：全局编辑器绑定（打开协同文件时把 yCollab 装进编辑器）
+    this.editorBinding = new CrdtEditorBinding({
+      editorTarget: async (path) => (this.crdt ? this.crdt.editorTarget(path) : null),
+      onBoundChange: () => {
+        // 绑定路径集合由 binding 自己维护；协调器通过 isEditorBound 回调读取
+      },
+    });
+    this.editorBinding.register(this);
 
     this.addRibbonIcon('refresh-cw', 'obsremote: 立即同步', () => {
       void this.syncNow();
@@ -99,6 +113,17 @@ export default class ObsremotePlugin extends Plugin {
       },
     });
 
+    this.addCommand({
+      id: 'toggle-current-file-crdt',
+      name: '切换当前笔记协同',
+      checkCallback: (checking) => {
+        const file = this.app.workspace.getActiveFile();
+        if (!file || !file.path.endsWith('.md')) return false;
+        if (!checking) void this.toggleCrdtForFile(file.path);
+        return true;
+      },
+    });
+
     this.app.workspace.onLayoutReady(() => {
       this.registerEvent(
         this.app.workspace.on('file-menu', (menu, file) => {
@@ -136,6 +161,7 @@ export default class ObsremotePlugin extends Plugin {
 
   onunload(): void {
     this.stopAutoSync();
+    this.disposeCrdt();
     this.dropKeysSync();
   }
 
@@ -149,6 +175,44 @@ export default class ObsremotePlugin extends Plugin {
 
   isSyncing(): boolean {
     return this.schedulerState === 'syncing' || this.schedulerState === 'pending';
+  }
+
+  /** 当前参与协同的本地文件数（设置页展示）。 */
+  crdtFileCount(): number {
+    return this.crdt?.crdtFileCount() ?? 0;
+  }
+
+  /** 单文件加入/移出协同：把路径移出/写入 crdtExcludePatterns。 */
+  async toggleCrdtForFile(path: string): Promise<void> {
+    const patterns = [...this.settings.crdtExcludePatterns];
+    const index = patterns.indexOf(path);
+    if (index >= 0) patterns.splice(index, 1);
+    else patterns.push(path);
+    this.settings.crdtExcludePatterns = patterns;
+    await this.saveSettings();
+    this.applyCrdtSettings();
+    new Notice(index >= 0 ? 'obsremote: 已加入协同' : 'obsremote: 已移出协同');
+  }
+
+  /** 协同开关/排除规则变化后：更新协调器、重评编辑器绑定，必要时拉取。 */
+  applyCrdtSettings(): void {
+    const coordinator = this.crdt;
+    this.editorBinding?.refreshAll();
+    if (!coordinator) {
+      this.refreshSettings();
+      return;
+    }
+    coordinator.setEnabled(this.settings.crdtEnabled);
+    coordinator.setExcludes(this.settings.crdtExcludePatterns);
+    if (this.settings.crdtEnabled && this.isUnlocked()) {
+      void coordinator.pullAll().catch((error) => {
+        this.lastError = describeError(error);
+        new Notice(`obsremote: 协同同步失败：${this.lastError}`, 8000);
+        this.updateStatus();
+      });
+    }
+    this.updateStatus();
+    this.refreshSettings();
   }
 
   getConnectionState(): ConnectionState {
@@ -229,6 +293,7 @@ export default class ObsremotePlugin extends Plugin {
   async lock(): Promise<void> {
     if (!this.vdk) return;
     this.stopAutoSync();
+    this.disposeCrdt();
     await wipeBytes(this.vdk);
     this.vdk = null;
     this.dropSubkeys();
@@ -250,6 +315,7 @@ export default class ObsremotePlugin extends Plugin {
     if (!ok) return;
 
     this.stopAutoSync();
+    this.disposeCrdt();
     this.dropKeysSync();
     this.settings.vaultId = '';
     this.settings.pairingCode = '';
@@ -381,6 +447,19 @@ export default class ObsremotePlugin extends Plugin {
       vaultDir: this.manifest.dir ?? '.obsidian/plugins/obsremote',
       subkeys: this.subkeys,
       excludes: allExcludes(this.settings.excludePatterns),
+      crdt: this.crdt
+        ? {
+            isCrdtFile: (fileId) => this.crdt?.isCrdtFile(fileId) ?? false,
+            onFileDeleted: (fileId) => this.crdt?.onFileDeleted(fileId),
+            onRemoteRenamed: (fileId, oldPath, newPath) =>
+              this.crdt?.onVaultRename(fileId, oldPath, newPath),
+            onLocalFileChanged: (fileId, path, bytes) => {
+              const text = decodeUtf8(bytes);
+              if (text !== null) void this.crdt?.onLocalFileTextChange(fileId, path, text);
+            },
+            onRestoreHistory: (fileId, text) => this.crdt?.onRestoreHistory(fileId, text),
+          }
+        : undefined,
     });
   }
 
@@ -407,6 +486,10 @@ export default class ObsremotePlugin extends Plugin {
           void this.handleHello(seq, resyncRequired, vaultDir, vaultId);
         },
         onEvent: (ev) => {
+          if (ev.kind === 'doc_update' && ev.fileId) {
+            void this.crdt?.onDocEvent(ev.fileId);
+            return;
+          }
           this.scheduler?.notifyRemote(ev.seq);
         },
         onStateChange: (state, _retryInMs, error) => {
@@ -436,6 +519,11 @@ export default class ObsremotePlugin extends Plugin {
       onReport: (report) => {
         this.lastSyncAt = Date.now();
         this.syncError = null;
+        if (this.crdt && this.settings.crdtEnabled) {
+          void this.crdt.pullAll().catch((error) => {
+            this.lastError = describeError(error);
+          });
+        }
         this.updateStatus();
         this.refreshSettings();
         if (this.manualSyncNotice) {
@@ -518,9 +606,56 @@ export default class ObsremotePlugin extends Plugin {
     this.vdk = vdk;
     this.subkeys = await deriveSubkeys(vdk);
     this.lastError = null;
+    this.disposeCrdt();
+    this.crdt = this.createCrdtCoordinator();
+    this.crdt.setEnabled(this.settings.crdtEnabled);
+    this.crdt.setExcludes(this.settings.crdtExcludePatterns);
     this.startAutoSync();
+    this.editorBinding?.refreshAll();
     this.updateStatus();
     this.refreshSettings();
+  }
+
+  /** 构建协同协调器（与 SyncEngine 共享 Hub 客户端参数，但独立的 api/vaultIo 实例）。 */
+  private createCrdtCoordinator(): CrdtCoordinator {
+    if (!this.subkeys) throw new Error('vault 尚未解锁');
+    const hubUrl = normalizeServerUrl(this.settings.hubUrl) ?? this.settings.hubUrl;
+    const api = new HubClient(
+      hubUrl,
+      obsidianTransport,
+      this.settings.deviceToken,
+      obsidianBinaryTransport,
+    );
+    return new CrdtCoordinator({
+      api,
+      vaultIo: createObsidianVaultIo(this.app),
+      vaultId: this.settings.vaultId,
+      deviceId: this.settings.deviceId,
+      deviceShortName: deviceShortNameOf(this.settings.deviceName, this.settings.deviceId),
+      vaultDir: this.manifest.dir ?? '.obsidian/plugins/obsremote',
+      subkeys: this.subkeys,
+      engine: {
+        trackedFiles: () => this.buildEngine().trackedFiles(),
+        materialize: (input) => this.buildEngine().materialize(input),
+      },
+      settings: () => ({
+        enabled: this.settings.crdtEnabled,
+        excludes: allExcludes(this.settings.excludePatterns),
+        crdtExcludes: this.settings.crdtExcludePatterns,
+      }),
+      isEditorBound: (path) => this.editorBinding?.isBound(path) ?? false,
+      notify: (message) => {
+        this.lastError = message;
+        new Notice(`obsremote: ${message}`, 8000);
+        this.updateStatus();
+      },
+    });
+  }
+
+  private disposeCrdt(): void {
+    this.crdt?.dispose();
+    this.crdt = null;
+    this.editorBinding?.refreshAll();
   }
 
   private dropSubkeys(): void {

@@ -42,7 +42,10 @@ describe('HubClient event endpoints', () => {
       seq: 9,
       since: 3,
       resyncRequired: false,
-      events: [json(), { seq: 10, kind: 'delete', fileId: null, revId: null, deviceId: 'd1', createdAt: 1700000000000 }],
+      events: [
+        { ...json(), updateId: null },
+        { seq: 10, kind: 'delete', fileId: null, revId: null, deviceId: 'd1', updateId: null, createdAt: 1700000000000 },
+      ],
     });
   });
 

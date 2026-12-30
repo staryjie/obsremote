@@ -91,6 +91,8 @@ export interface EventInfo {
   fileId: string | null;
   revId: string | null;
   deviceId: string | null;
+  /** 仅 kind='doc_update' 有值（M8）。 */
+  updateId: string | null;
   createdAt: number;
 }
 
@@ -99,6 +101,49 @@ export interface EventsPage {
   since: number;
   resyncRequired: boolean;
   events: EventInfo[];
+}
+
+export interface DocSnapshotInfo {
+  snapshotId: string;
+  coveredSeq: number;
+  blobId: string;
+  ciphertextBytes: number;
+  createdAt: number;
+}
+
+export interface DocInfo {
+  fileId: string;
+  initialized: boolean;
+  latestSnapshot: DocSnapshotInfo | null;
+  maxUpdateSeq: number;
+}
+
+export interface DocUpdate {
+  updateId: string;
+  seq: number;
+  blobId: string;
+  ciphertextBytes: number;
+  deviceId: string;
+  createdAt: number;
+}
+
+export interface DocUpdateInput {
+  updateId: string;
+  blobId: string;
+  ciphertextBytes: number;
+}
+
+export interface DocSnapshotInput {
+  snapshotId: string;
+  blobId: string;
+  coveredSeq: number;
+  ciphertextBytes: number;
+}
+
+export interface DocUpdatePage {
+  updates: DocUpdate[];
+  limit: number;
+  hasMore: boolean;
 }
 
 export class HubApiError extends Error {
@@ -398,6 +443,121 @@ export class HubClient {
     }
     return { ticket: body.ticket, expiresAt: body.expiresAt };
   }
+
+  private docPath(vaultId: string, fileId: string, suffix: string): string {
+    return `${this.vaultPath(vaultId)}/files/${encodeURIComponent(fileId)}/${suffix}`;
+  }
+
+  /** 文档协同意状态（M8）。 */
+  async getDocInfo(vaultId: string, fileId: string): Promise<DocInfo> {
+    const parsed = await this.request('GET', this.docPath(vaultId, fileId, 'doc'));
+    const body = parsed as {
+      fileId?: unknown;
+      initialized?: unknown;
+      latestSnapshot?: unknown;
+      maxUpdateSeq?: unknown;
+    } | null;
+    if (
+      !body ||
+      typeof body.fileId !== 'string' ||
+      typeof body.initialized !== 'boolean' ||
+      typeof body.maxUpdateSeq !== 'number'
+    ) {
+      throw new HubApiError(200, 'bad_response', 'Hub 返回的文档状态不完整');
+    }
+    let latest: DocSnapshotInfo | null = null;
+    if (body.latestSnapshot !== null && body.latestSnapshot !== undefined) {
+      const snap = body.latestSnapshot as Partial<DocSnapshotInfo>;
+      if (
+        typeof snap.snapshotId !== 'string' ||
+        typeof snap.coveredSeq !== 'number' ||
+        typeof snap.blobId !== 'string' ||
+        typeof snap.ciphertextBytes !== 'number' ||
+        typeof snap.createdAt !== 'number'
+      ) {
+        throw new HubApiError(200, 'bad_response', 'Hub 返回的文档快照不完整');
+      }
+      latest = {
+        snapshotId: snap.snapshotId,
+        coveredSeq: snap.coveredSeq,
+        blobId: snap.blobId,
+        ciphertextBytes: snap.ciphertextBytes,
+        createdAt: snap.createdAt,
+      };
+    }
+    return {
+      fileId: body.fileId,
+      initialized: body.initialized,
+      latestSnapshot: latest,
+      maxUpdateSeq: body.maxUpdateSeq,
+    };
+  }
+
+  /** 初始化文档（首个设备；已有文档时 Hub 回 409 doc_exists）。 */
+  async initDoc(vaultId: string, fileId: string, input: DocSnapshotInput): Promise<{ snapshotId: string; coveredSeq: number }> {
+    const parsed = await this.request('POST', this.docPath(vaultId, fileId, 'doc'), input);
+    const body = parsed as { snapshotId?: unknown; coveredSeq?: unknown } | null;
+    if (!body || typeof body.snapshotId !== 'string' || typeof body.coveredSeq !== 'number') {
+      throw new HubApiError(200, 'bad_response', 'Hub 返回的文档初始化结果不完整');
+    }
+    return { snapshotId: body.snapshotId, coveredSeq: body.coveredSeq };
+  }
+
+  /** 按 seq 升序拉取 doc updates 一页。 */
+  async listDocUpdates(vaultId: string, fileId: string, opts: { since?: number; limit?: number } = {}): Promise<DocUpdatePage> {
+    const query = new URLSearchParams({
+      since: String(opts.since ?? 0),
+      limit: String(opts.limit ?? 200),
+    });
+    const parsed = await this.request('GET', `${this.docPath(vaultId, fileId, 'updates')}?${query.toString()}`);
+    const body = parsed as { updates?: unknown; limit?: unknown; hasMore?: unknown } | null;
+    if (!body || !Array.isArray(body.updates) || typeof body.limit !== 'number' || typeof body.hasMore !== 'boolean') {
+      throw new HubApiError(200, 'bad_response', 'Hub 返回的文档更新列表不完整');
+    }
+    const updates: DocUpdate[] = body.updates.map((raw) => {
+      const u = raw as Partial<DocUpdate> | null;
+      if (
+        !u ||
+        typeof u.updateId !== 'string' ||
+        typeof u.seq !== 'number' ||
+        typeof u.blobId !== 'string' ||
+        typeof u.ciphertextBytes !== 'number' ||
+        typeof u.deviceId !== 'string' ||
+        typeof u.createdAt !== 'number'
+      ) {
+        throw new HubApiError(200, 'bad_response', 'Hub 返回的文档更新条目不完整');
+      }
+      return {
+        updateId: u.updateId,
+        seq: u.seq,
+        blobId: u.blobId,
+        ciphertextBytes: u.ciphertextBytes,
+        deviceId: u.deviceId,
+        createdAt: u.createdAt,
+      };
+    });
+    return { updates, limit: body.limit, hasMore: body.hasMore };
+  }
+
+  /** 提交一条 doc update（updateId 幂等）。 */
+  async putDocUpdate(vaultId: string, fileId: string, input: DocUpdateInput): Promise<{ updateId: string; seq: number }> {
+    const parsed = await this.request('POST', this.docPath(vaultId, fileId, 'updates'), input);
+    const body = parsed as { updateId?: unknown; seq?: unknown } | null;
+    if (!body || typeof body.updateId !== 'string' || typeof body.seq !== 'number') {
+      throw new HubApiError(200, 'bad_response', 'Hub 返回的文档更新创建结果不完整');
+    }
+    return { updateId: body.updateId, seq: body.seq };
+  }
+
+  /** 追加一个压缩快照（coveredSeq 不得超过当前最大 update seq）。 */
+  async putDocSnapshot(vaultId: string, fileId: string, input: DocSnapshotInput): Promise<{ snapshotId: string }> {
+    const parsed = await this.request('POST', this.docPath(vaultId, fileId, 'snapshots'), input);
+    const body = parsed as { snapshotId?: unknown } | null;
+    if (!body || typeof body.snapshotId !== 'string') {
+      throw new HubApiError(200, 'bad_response', 'Hub 返回的文档快照创建结果不完整');
+    }
+    return { snapshotId: body.snapshotId };
+  }
 }
 
 function parseEvent(raw: unknown): EventInfo {
@@ -409,6 +569,7 @@ function parseEvent(raw: unknown): EventInfo {
     (body.fileId !== null && typeof body.fileId !== 'string') ||
     (body.revId !== null && typeof body.revId !== 'string') ||
     (body.deviceId !== null && typeof body.deviceId !== 'string') ||
+    (body.updateId !== null && body.updateId !== undefined && typeof body.updateId !== 'string') ||
     typeof body.createdAt !== 'number'
   ) {
     throw new HubApiError(200, 'bad_response', 'Hub 返回的事件条目不完整');
@@ -419,6 +580,7 @@ function parseEvent(raw: unknown): EventInfo {
     fileId: body.fileId ?? null,
     revId: body.revId ?? null,
     deviceId: body.deviceId ?? null,
+    updateId: body.updateId ?? null,
     createdAt: body.createdAt,
   };
 }

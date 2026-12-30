@@ -55,6 +55,21 @@ export interface SyncHubApi {
   putRevision(vaultId: string, input: RevisionInput): Promise<RevisionCreated>;
 }
 
+/**
+ * CRDT 协同桥（M8 §5.6）：引擎通过它判断协同文件并把文本层交还给 CRDT 协调器。
+ * 没有桥或协同关闭时，引擎行为与 M7 一致。
+ */
+export interface CrdtBridge {
+  isCrdtFile(fileId: string): boolean;
+  /** 远端墓碑生效后通知协调器停止该文件拉取 */
+  onFileDeleted?(fileId: string): void;
+  onRemoteRenamed?(fileId: string, oldPath: string, newPath: string): void;
+  /** 本地文件内容已变（不发布文本修订，交给 CRDT 层生成 update） */
+  onLocalFileChanged?(fileId: string, path: string, bytes: Uint8Array): void;
+  /** 历史恢复命中协同文件：由协调器把文本写成 Yjs update（取代发布文本修订） */
+  onRestoreHistory?(fileId: string, text: string): Promise<void> | void;
+}
+
 export interface SyncConflict {
   path: string;
   reason: string;
@@ -89,6 +104,7 @@ export interface SyncEngineOptions {
   excludes: readonly string[];
   newUuid?: () => string;
   now?: () => number;
+  crdt?: CrdtBridge;
 }
 
 export interface ListHistoryOptions {
@@ -301,6 +317,7 @@ export class SyncEngine {
   private readonly newUuid: () => string;
   private readonly now: () => number;
   private readonly stateAdapter: StateAdapter;
+  private readonly crdt: CrdtBridge | null;
 
   constructor(options: SyncEngineOptions) {
     this.api = options.api;
@@ -314,6 +331,7 @@ export class SyncEngine {
     this.newUuid = options.newUuid ?? (() => crypto.randomUUID());
     this.now = options.now ?? (() => Date.now());
     this.stateAdapter = stateAdapterFromVaultIo(options.vaultIo);
+    this.crdt = options.crdt ?? null;
   }
 
   async syncOnce(): Promise<SyncReport> {
@@ -586,12 +604,88 @@ export class SyncEngine {
       await persist();
     };
 
+    /**
+     * 协同文件的远端处理（M8 §5.6）：只同步元数据（路径/rev/hash）与删除，
+     * 文本由 CRDT 层负责；不下载内容、不做 diff3 合并、不产生冲突副本。
+     */
+    const syncCrdtFromRemote = async (
+      fileId: string,
+      st: FileState | undefined,
+      heads: RevisionInfo[],
+    ): Promise<void> => {
+      const loadedHeads: { rev: RevisionInfo; manifest: Manifest }[] = [];
+      for (const h of heads) {
+        const loaded = await this.loadManifest(h.manifestBlobId);
+        if (!loaded.ok) {
+          report.skipped.push({ path: st?.path ?? fileId, reason: loaded.reason });
+          return;
+        }
+        loadedHeads.push({ rev: h, manifest: loaded.manifest });
+      }
+      for (const h of loadedHeads) {
+        remotePaths.add(h.manifest.path);
+        taken.add(h.manifest.path);
+      }
+      const live = loadedHeads.filter((h) => !h.manifest.deleted).sort((a, b) => a.rev.seq - b.rev.seq);
+      if (live.length === 0) {
+        const lp = renamedTo.get(fileId) ?? st?.path ?? null;
+        if (lp !== null && (await this.vaultIo.exists(lp))) {
+          await this.vaultIo.remove(lp);
+        }
+        if (st) {
+          delete state.files[fileId];
+          report.deletedLocal += 1;
+          await persist();
+        }
+        this.crdt?.onFileDeleted?.(fileId);
+        return;
+      }
+      const newest = live[live.length - 1];
+      const newPath = newest.manifest.path;
+      const currentPath = renamedTo.get(fileId) ?? st?.path ?? null;
+      if (st && currentPath !== null && (await this.vaultIo.exists(currentPath))) {
+        let targetPath = currentPath;
+        if (newPath !== currentPath) {
+          if (await this.vaultIo.exists(newPath)) {
+            report.skipped.push({ path: newPath, reason: 'path_collision' });
+          } else {
+            await this.vaultIo.rename(currentPath, newPath);
+            targetPath = newPath;
+            this.crdt?.onRemoteRenamed?.(fileId, currentPath, newPath);
+          }
+        }
+        const stat = await this.vaultIo.stat(targetPath);
+        state.files[fileId] = {
+          path: targetPath,
+          rev: newest.rev.revId,
+          hash: newest.manifest.contentHash,
+          size: newest.manifest.size,
+          mtimeMs: stat?.mtimeMs ?? this.now(),
+        };
+        await persist();
+        return;
+      }
+      // 本地缺失或尚未跟踪：先记元数据，文本由协调器按 doc 物化
+      state.files[fileId] = {
+        path: currentPath ?? newPath,
+        rev: newest.rev.revId,
+        hash: newest.manifest.contentHash,
+        size: newest.manifest.size,
+        mtimeMs: this.now(),
+      };
+      await persist();
+    };
+
     // ── 阶段 A：远端 → 本地 ─────────────────────────────────────────
     for (const fh of remote) {
       const fileId = fh.fileId;
       const st: FileState | undefined = state.files[fileId];
       const heads = fh.heads;
       if (heads.length === 0) continue;
+      if (this.crdt?.isCrdtFile(fileId)) {
+        await syncCrdtFromRemote(fileId, st, heads);
+        continue;
+      }
 
       // 单 head 且状态已同步（没有本地重命名待上传）→ 无变化
       if (heads.length === 1 && st && st.rev === heads[0].revId) {
@@ -970,6 +1064,20 @@ export class SyncEngine {
           report.skipped.push({ path: entry.path, reason: 'read_failed' });
           continue;
         }
+        if (this.crdt?.isCrdtFile(fileIdForPath)) {
+          if (hash === st.hash) {
+            st.mtimeMs = entry.mtimeMs;
+            st.size = entry.size;
+            await persist();
+            continue;
+          }
+          // 协同文件的文本变化交给 CRDT 层（不发布文本修订）
+          st.mtimeMs = entry.mtimeMs;
+          st.size = entry.size;
+          await persist();
+          this.crdt.onLocalFileChanged?.(fileIdForPath, entry.path, bytes);
+          continue;
+        }
         if (hash === st.hash) {
           st.mtimeMs = entry.mtimeMs;
           st.size = entry.size;
@@ -1052,6 +1160,8 @@ export class SyncEngine {
     // ── 阶段 C：本地删除 → 远端墓碑 ─────────────────────────────────
     for (const [fileId, st] of Object.entries(state.files)) {
       if (localPaths.has(st.path)) continue;
+      // 协同文件的本地缺失（例如本地刚删、尚未物化）由 CRDT 层处理，不发布墓碑
+      if (this.crdt?.isCrdtFile(fileId)) continue;
       const heads = headsByFile.get(fileId) ?? [];
       const singleHead = heads.length === 1 ? heads[0] : null;
       if (singleHead && singleHead.revId !== st.rev) {
@@ -1069,6 +1179,7 @@ export class SyncEngine {
       });
       delete state.files[fileId];
       report.deletedRemote += 1;
+      this.crdt?.onFileDeleted?.(fileId);
       await persist();
     }
 
@@ -1207,6 +1318,16 @@ export class SyncEngine {
     const { fileId, rev, manifest, targetPath, heads } = input;
     if (!isSafeVaultPath(targetPath)) return { ok: false, reason: 'invalid_path' };
 
+    if (this.crdt?.isCrdtFile(fileId)) {
+      const downloaded = await this.readVersion(rev, manifest);
+      if (!downloaded.ok) return downloaded;
+      const text = decodeUtf8(downloaded.bytes);
+      if (text === null) return { ok: false, reason: 'integrity_mismatch' };
+      await this.crdt.onRestoreHistory?.(fileId, text);
+      const materialized = await this.materialize({ fileId, path: targetPath, text });
+      return { ok: true, revId: materialized?.revId ?? rev.revId, path: targetPath };
+    }
+
     const loadedState = await loadState(this.stateAdapter, this.vaultDir, this.vaultId);
     let state: SyncState;
     if (loadedState) {
@@ -1248,6 +1369,75 @@ export class SyncEngine {
     };
     await saveState(this.stateAdapter, this.vaultDir, this.vaultId, state);
     return { ok: true, revId: uploaded.revId, path: targetPath };
+  }
+
+  /** 供 CRDT 协调器查询当前同步状态里的文件（file_id → 状态）。 */
+  async trackedFiles(): Promise<Record<string, FileState>> {
+    const loaded = await loadState(this.stateAdapter, this.vaultDir, this.vaultId);
+    return loaded?.files ?? {};
+  }
+
+  /**
+   * 供 CRDT 协调器物化：把 doc 文本上传为一个修订（parents = 当前全部 heads）。
+   * 内容 hash 与某个现有 head 一致时只刷新本地状态，不发布新修订。
+   */
+  async materialize(input: {
+    fileId: string;
+    path: string;
+    text: string;
+  }): Promise<{ revId: string } | null> {
+    if (!isSafeVaultPath(input.path)) return null;
+    const loadedState = await loadState(this.stateAdapter, this.vaultDir, this.vaultId);
+    let state: SyncState;
+    if (loadedState) {
+      if (loadedState.vaultId !== this.vaultId) throw new Error('本地同步状态与当前 vault 不一致');
+      state = loadedState;
+    } else {
+      state = emptyState(this.vaultId, this.deviceId, this.deviceShortName);
+    }
+    state.deviceId = this.deviceId;
+    state.deviceShortName = this.deviceShortName;
+
+    const files = await this.api.listFiles(this.vaultId);
+    const entry = files.find((f) => f.fileId === input.fileId);
+    const heads = entry?.heads ?? [];
+    if (heads.length === 0) return null;
+
+    const bytes = encodeUtf8(input.text);
+    const hash = await contentHash(bytes);
+    for (const head of heads) {
+      const loaded = await this.loadManifest(head.manifestBlobId);
+      if (loaded.ok && !loaded.manifest.deleted && loaded.manifest.contentHash === hash) {
+        state.files[input.fileId] = {
+          path: input.path,
+          rev: head.revId,
+          hash,
+          size: bytes.length,
+          mtimeMs: this.now(),
+        };
+        await saveState(this.stateAdapter, this.vaultDir, this.vaultId, state);
+        return { revId: head.revId };
+      }
+    }
+
+    const res = await this.uploadRevision({
+      fileId: input.fileId,
+      parents: heads.map((h) => h.revId),
+      path: input.path,
+      bytes,
+      hash,
+      deleted: false,
+      mtime: this.now(),
+    });
+    state.files[input.fileId] = {
+      path: input.path,
+      rev: res.revId,
+      hash,
+      size: bytes.length,
+      mtimeMs: this.now(),
+    };
+    await saveState(this.stateAdapter, this.vaultDir, this.vaultId, state);
+    return { revId: res.revId };
   }
 
   private async loadManifest(manifestBlobId: string): Promise<LoadedManifest> {

@@ -124,7 +124,9 @@ func (s *Store) GC(nowMs int64, retention RetentionPolicy, events EventsPolicy) 
 		   WHERE r.blob_id = blobs.blob_id
 		     AND NOT EXISTS (SELECT 1 FROM revision_chunks rc WHERE rc.rev_id = r.rev_id))
 		+ (SELECT COUNT(*) FROM revisions r2 WHERE r2.manifest_blob_id = blobs.blob_id)
-		+ (SELECT COUNT(*) FROM revision_chunks c2 WHERE c2.blob_id = blobs.blob_id)`); err != nil {
+		+ (SELECT COUNT(*) FROM revision_chunks c2 WHERE c2.blob_id = blobs.blob_id)
+		+ (SELECT COUNT(*) FROM doc_updates du WHERE du.blob_id = blobs.blob_id)
+		+ (SELECT COUNT(*) FROM doc_snapshots ds WHERE ds.blob_id = blobs.blob_id)`); err != nil {
 		return c, nil, fmt.Errorf("gc recompute refcount: %w", err)
 	}
 

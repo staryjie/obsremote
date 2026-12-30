@@ -353,6 +353,8 @@ type DeleteCounts struct {
 	RevisionChunks  int64
 	Blobs           int64
 	Events          int64
+	DocUpdates      int64
+	DocSnapshots    int64
 }
 
 // DeleteVault 在一个事务里删除 vault 及其全部从属数据（密钥包裹、设备、配对码、
@@ -385,6 +387,8 @@ func (s *Store) DeleteVault(vaultID string) (DeleteCounts, error) {
 	}{
 		{&c.RevisionParents, `DELETE FROM revision_parents WHERE rev_id IN (SELECT rev_id FROM revisions WHERE vault_id = ?)`},
 		{&c.RevisionChunks, `DELETE FROM revision_chunks WHERE rev_id IN (SELECT rev_id FROM revisions WHERE vault_id = ?)`},
+		{&c.DocUpdates, `DELETE FROM doc_updates WHERE vault_id = ?`},
+		{&c.DocSnapshots, `DELETE FROM doc_snapshots WHERE vault_id = ?`},
 		{&c.Events, `DELETE FROM events WHERE vault_id = ?`},
 		{&c.Blobs, `DELETE FROM blobs WHERE vault_id = ?`},
 		{&c.Revisions, `DELETE FROM revisions WHERE vault_id = ?`},

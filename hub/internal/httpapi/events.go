@@ -96,6 +96,7 @@ type eventJSON struct {
 	FileID    *string `json:"fileId"`
 	RevID     *string `json:"revId"`
 	DeviceID  *string `json:"deviceId"`
+	UpdateID  *string `json:"updateId,omitempty"`
 	CreatedAt int64   `json:"createdAt"`
 }
 
@@ -106,6 +107,7 @@ func eventToJSON(ev store.Event) eventJSON {
 		FileID:    ev.FileID,
 		RevID:     ev.RevID,
 		DeviceID:  ev.DeviceID,
+		UpdateID:  ev.UpdateID,
 		CreatedAt: ev.CreatedAt,
 	}
 }

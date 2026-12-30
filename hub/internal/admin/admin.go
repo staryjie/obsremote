@@ -358,8 +358,8 @@ func runVaultDelete(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "数据库记录已删除，但删除密文目录失败：%v；请手动删除 data/blobs/%s\n", err, *vaultID)
 		return 1
 	}
-	fmt.Fprintf(stdout, "deleted=1 devices=%d pairing_codes=%d files=%d revisions=%d revision_parents=%d revision_chunks=%d blobs=%d events=%d\n",
-		counts.Devices, counts.PairingCodes, counts.Files, counts.Revisions, counts.RevisionParents, counts.RevisionChunks, counts.Blobs, counts.Events)
+	fmt.Fprintf(stdout, "deleted=1 devices=%d pairing_codes=%d files=%d revisions=%d revision_parents=%d revision_chunks=%d doc_updates=%d doc_snapshots=%d blobs=%d events=%d\n",
+		counts.Devices, counts.PairingCodes, counts.Files, counts.Revisions, counts.RevisionParents, counts.RevisionChunks, counts.DocUpdates, counts.DocSnapshots, counts.Blobs, counts.Events)
 	return 0
 }
 
