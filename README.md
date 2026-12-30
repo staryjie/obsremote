@@ -29,6 +29,18 @@ M7（管理 Web 界面）已完成：Hub 内嵌 `/admin/` 管理页面（原生 
 - `deploy/`：Docker Compose + Caddy
 - `docs/`：设计与说明
 
+## 安装插件（GitHub Release + BRAT）
+
+插件以 GitHub Release 分发（<https://github.com/staryjie/obsremote>，当前桌面端）：
+
+1. Obsidian 设置 → 第三方插件 → 浏览 → 搜索并安装 **BRAT**（Beta Reviewers Auto-update Tester），启用。
+2. BRAT 设置 → **Add Beta plugin** → 填 `staryjie/obsremote` → 选中 `Obsidian Remote Sync` → Add Plugin。
+3. 启用 Obsidian Remote Sync，按下方「插件接入与同步流程」在设置页填 Hub 地址、配对码和口令。
+
+更新由 BRAT 负责：在 BRAT 里点「Check for updates」或重启 Obsidian。发版规则：`plugin/manifest.json` 的 `version`、Git tag、Release 名称三者一致；推送 tag 后 [`.github/workflows/release.yml`](.github/workflows/release.yml) 自动构建并上传 `main.js`、`manifest.json`、`styles.css` 三个资产。
+
+手动安装（无 BRAT）：把 Release 中的三个文件放进 `<vault>/.obsidian/plugins/obsremote/`，再在 设置 → 第三方插件 启用。
+
 ## 开发
 
 ```powershell
