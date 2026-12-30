@@ -1,14 +1,18 @@
-# 部署与运维指南（Docker Compose + Caddy）
+# 部署与运维指南（Docker Compose，默认局域网 HTTP）
 
-本文档覆盖自托管部署的完整流程：准备、配置、启动、创建 vault、备份、恢复、升级、回滚、日志与排错。  
+本文档覆盖自托管部署的完整流程：准备、配置、启动、创建 vault、备份、恢复、升级、回滚、日志与排错。
+
+**默认部署只跑 `hub`，直接发布宿主机端口（默认 8787），局域网内用 `http://<服务器IP>:8787` 访问，不经 Caddy、不使用 TLS。**  
+需要 HTTPS 时使用可选配置 `docker-compose.https.yml`（Caddy 反代 + 自动证书），见第 14 节。
+
 命令默认在仓库的 `deploy/` 目录执行（`docker compose` 会读取同目录的 `docker-compose.yml` 与 `.env`）。
 
 ## 1. 准备
 
 - Linux 服务器（x86_64 或 arm64），已安装 Docker Engine 与 Docker Compose v2（`docker compose version` 可用）。
-- 一个域名（或其子域名），DNS 的 A（和/或 AAAA）记录指向服务器公网 IP。
-- 防火墙/安全组放行入站 **TCP 80、TCP 443**；如需要 HTTP/3，再放行 **UDP 443**。
+- 防火墙/安全组放行入站 **TCP 8787**（或你在 `.env` 里自定义的 `OBSREMOTE_LAN_PORT`）。
 - 服务器上有 git（或把仓库内容拷过去）。
+- ⚠️ 默认 HTTP 是明文传输：仅限可信局域网使用，不要把端口映射到公网。
 
 ## 2. 配置
 
@@ -19,15 +23,15 @@ cp .env.example .env
 # 编辑 .env
 ```
 
-`.env` 变量：
+`.env` 变量（默认部署）：
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `OBSREMOTE_DOMAIN` | `localhost` | 对外域名；`localhost` 时 Caddy 用自签证书，仅本地调试，插件通常不信任自签证书；也可填局域网 IP（证书由 Caddy 内部 CA 签发，需要在访问设备安装根证书，见 4.2） |
 | `OBSREMOTE_DATA_PATH` | `./data` | 宿主机数据目录（相对 `deploy/` 或绝对路径），挂载到容器 `/data` |
-| `OBSREMOTE_HTTP_PORT` | `80` | 宿主机发布的 HTTP 端口 |
-| `OBSREMOTE_HTTPS_PORT` | `443` | 宿主机发布的 HTTPS 端口（同时发布 UDP） |
+| `OBSREMOTE_LAN_PORT` | `8787` | 宿主机发布的 hub 端口；局域网内访问 `http://<服务器IP>:<端口>` |
 | `OBSREMOTE_ADMIN_TOKEN` | 空 | 管理 Web 界面 `/admin/` 的登录令牌；留空则管理面禁用（404），非空须 ≥16 个字符 |
+
+> HTTPS 模式还有 `OBSREMOTE_DOMAIN` / `OBSREMOTE_HTTP_PORT` / `OBSREMOTE_HTTPS_PORT`，见第 14 节。
 
 创建数据目录并授权（容器内以 uid 10001 运行；Linux 上必须做，否则 hub 无法写库与 blob）：
 
@@ -43,13 +47,13 @@ sudo chown -R 10001:10001 ./data
 ```bash
 docker compose up -d --build
 docker compose ps
-curl -fsS https://$OBSREMOTE_DOMAIN/healthz   # 期望 200，返回 {"status":"ok",...}
-curl -fsS https://$OBSREMOTE_DOMAIN/readyz    # 期望 200，数据库可连通
+curl -fsS http://127.0.0.1:8787/healthz   # 期望 200，返回 {"status":"ok",...}
+curl -fsS http://127.0.0.1:8787/readyz    # 期望 200，数据库可连通
+curl -fsS http://<服务器IP>:8787/healthz  # 从另一台设备验证局域网可达
 ```
 
-- `hub` 不发布宿主端口，只通过 `expose: 8787` 供 `caddy` 反向代理。
-- `caddy` 自动为域名申请证书。`localhost` 时是自签证书，`curl` 需加 `-k`。
-- 查看日志：`docker compose logs -f hub caddy`。
+- `hub` 是唯一服务，直接发布 `${OBSREMOTE_LAN_PORT:-8787}:8787`。
+- 查看日志：`docker compose logs -f hub`。
 - 停止/重启：`docker compose stop` / `docker compose start` / `docker compose down`（`down` 不删数据目录）。
 
 首次启动时 hub 会自动创建 `data/db/obsremote.sqlite` 并执行数据库迁移。
@@ -87,61 +91,20 @@ docker compose exec hub obsremote-hub admin gc [-window-days N] [-max-revisions-
 ## 4.1 管理 Web 界面（可选）
 
 在 `deploy/.env` 里设置 `OBSREMOTE_ADMIN_TOKEN`（至少 16 个字符）后 `docker compose up -d` 重建 hub，
-然后浏览器打开 `https://$OBSREMOTE_DOMAIN/admin/`，输入该令牌登录：
+然后浏览器打开 `http://<服务器IP>:8787/admin/`，输入该令牌登录：
 
 - 可以创建/删除 vault、签发配对码、查看与吊销设备、手动触发 GC、创建并下载备份。
 - 删除 vault 需要在页面上输入完整的 vault id；操作失败会在页面顶部显示原因。
 - 会话 cookie 为 HttpOnly、12 小时后过期；退出请点右上角「退出」。
 - **恢复（restore）不在 Web 界面里提供**：需要先 `docker compose stop hub` 再用 `admin restore` 命令（见第 7 节）。
-- 令牌只保存在 `deploy/.env`（不要提交 git）；`/admin/` 通过 Caddy 的 HTTPS 提供，不要把 hub 的 8787 直接暴露。
-
-## 4.2 局域网 IP 访问（无域名，Caddy 内部 CA）
-
-没有域名、只在内网使用时，直接用局域网 IP + HTTPS 端口访问：
-
-1. 在 `deploy/.env` 里把 `OBSREMOTE_DOMAIN` 设为该 IP（如 `192.168.0.114`），然后重建 Caddy 让站点地址生效：
-   ```bash
-   docker compose up -d caddy
-   ```
-   Caddy 对 IP 站点自动使用内部 CA 签发带 IP SAN 的证书（`deploy/Caddyfile` 的 `default_sni` 已处理「IP 访问不发 SNI」的握手问题）。
-2. 先确认服务本身正常（忽略证书校验也应返回 200）：
-   ```bash
-   curl -kfsS https://192.168.0.114:18443/healthz
-   ```
-3. 导出内部 CA 根证书（在 `caddy-data` 卷里，容器内路径 `/data/caddy/pki/authorities/local/root.crt`）：
-   ```bash
-   docker compose exec caddy cat /data/caddy/pki/authorities/local/root.crt > obsremote-root.crt
-   ```
-4. 把 `obsremote-root.crt` 装到使用 Obsidian 的设备上，之后客户端（Obsidian 的 `requestUrl` 同样校验证书链）才会信任这张证书：
-   - **Windows**：双击 `obsremote-root.crt` →「安装证书」→ 存储位置选「当前用户」→「将所有的证书都放入下列存储」→「受信任的根证书颁发机构」→ 完成；或在 PowerShell 里执行 `certutil -user -addstore -f Root obsremote-root.crt`。然后**彻底退出并重开 Obsidian**（仅关窗口不够，需从托盘退出）。
-   - **macOS / iOS**：把证书导入「钥匙串访问」并设为「始终信任」（macOS）；iOS 需安装描述文件，再到「设置 → 通用 → 关于本机 → 证书信任设置」启用该根证书的完全信任。
-   - **Android**：用户自行安装的 CA 在 Android 7+ 上默认不被应用信任，Obsidian 可能仍报错；这种情况改用 Cloudflare Quick Tunnel 等受信证书入口。
-5. 验证：浏览器打开 `https://192.168.0.114:18443/healthz` 应无证书警告；插件 Hub 地址填 `https://192.168.0.114:18443`（`normalizeServerUrl` 接受带端口的 http/https 地址）。
-
-> 根证书与私钥一起生成在 `caddy-data` 卷里；Wi-Fi 与有线网卡可能不是同一个 IP，换 IP 后要同步改 `.env` 并重建 Caddy。
-
-## 4.3 局域网 HTTP 测试（不用 Caddy）
-
-只是内网测试时，可以完全不跑 Caddy，让 hub 直接监听宿主机端口（明文 HTTP）：
-
-```bash
-# 先停掉带 Caddy 的那一套（数据目录保留）
-docker compose down
-# 启动仅 hub 的测试栈
-docker compose -f docker-compose.lan.yml up -d --build
-curl -fsS http://192.168.0.114:8787/healthz   # 期望 200
-```
-
-- 插件 Hub 地址填 `http://<NAS_IP>:<端口>`；端口默认 8787，可在 `.env` 里用 `OBSREMOTE_LAN_PORT` 修改（宿主机防火墙需放行该端口）。
-- 与正式配置共用 `OBSREMOTE_DATA_PATH` 指向的数据目录，数据不丢；切回 Caddy：`docker compose -f docker-compose.lan.yml down` 再 `docker compose up -d`。
-- ⚠️ HTTP 不加密：设备令牌、配对码在局域网内明文传输，仅用于可信内网测试，用完即关；不要把该端口映射到公网。需要 HTTPS 请用 4.2（局域网 IP + 根证书）或正式域名部署。
+- 令牌只保存在 `deploy/.env`（不要提交 git）。默认 HTTP 模式下 `/admin/` 为明文传输，**只在可信局域网内使用**；不要把 8787 直接映射到公网。需要 HTTPS 请改用第 14 节的 Caddy 配置。
 
 ## 5. 插件接入
 
 见 [README「插件接入与同步流程」](../README.md#插件接入与同步流程m1--m2--m3--m4)：
 
 1. 拿到 `vault_id`（确认已存在）与 `pairing_code`；
-2. Obsidian 设置 → Obsremote：填 Hub 地址（`https://你的域名`，不要带端口或路径）与配对码，点「连接并解锁」；
+2. Obsidian 设置 → Obsremote：填 Hub 地址 `http://<服务器IP>:8787`（或 HTTP 模式下自定义的端口）与配对码，点「连接并解锁」；
 3. 首台设备输入两次 vault 口令（≥10 字符）并创建 vault 数据密钥；其他设备输入同一口令解锁；
 4. 升级顺序：**先升级 Hub，再升级插件**（例如 CDC 分块要求 Hub 先支持 `chunkBlobIds`，旧 Hub 会丢弃未知字段并导致块被 GC）。
 
@@ -165,6 +128,8 @@ docker compose run --rm --no-deps hub admin backup -out /data/backups/obsremote-
 docker compose start hub
 ```
 
+> 注意 `docker compose run` 时不要再写 `obsremote-hub`（镜像 ENTRYPOINT 已是它，重复写会变成启动服务）。
+
 - 自动备份示例（宿主机 crontab，每天 03:00 备份、04:00 删除 14 天前的本地备份；路径与 `%` 转义按实际调整）：
 
 ```cron
@@ -183,7 +148,7 @@ docker compose stop hub
 docker compose run --rm --no-deps hub admin restore -from /data/backups/obsremote-20261230-160000.tar.gz -yes
 docker compose start hub
 docker compose ps
-curl -fsS https://$OBSREMOTE_DOMAIN/readyz
+curl -fsS http://127.0.0.1:8787/readyz
 ```
 
 - `-yes` 必填（缺省直接拒绝并返回退出码 2）；`-from` 路径在容器内解析，备份需放在数据目录内（如 `/data/backups/`）或额外挂载。
@@ -200,7 +165,7 @@ cd deploy
 docker compose exec -T hub obsremote-hub admin backup -out /data/backups/pre-upgrade-$(date -u +%Y%m%d-%H%M%S).tar.gz
 docker compose up -d --build
 docker compose ps
-curl -fsS https://$OBSREMOTE_DOMAIN/readyz
+curl -fsS http://127.0.0.1:8787/readyz
 ```
 
 - 升级前先备份；数据库迁移在 hub 启动时自动执行。
@@ -217,15 +182,15 @@ docker compose stop hub
 docker compose run --rm --no-deps hub admin restore -from /data/backups/pre-upgrade-XXXX.tar.gz -yes
 cd .. && git checkout <旧版本 tag> && cd deploy
 docker compose up -d --build
-curl -fsS https://$OBSREMOTE_DOMAIN/readyz
+curl -fsS http://127.0.0.1:8787/readyz
 ```
 
 **仅回退代码**（仅在确认本次升级未改变数据库结构或迁移向后兼容时）：`git checkout <旧版本 tag>` 后 `docker compose up -d --build`。
 
 ## 10. 日志、健康检查与日常
 
-- `/healthz`：进程存活；`/readyz`：数据库可连通（compose healthcheck 每 30 秒检查 `/readyz`，连续 3 次失败后 `caddy` 认为 hub 不健康）。
-- `docker compose logs -f hub`、`docker compose logs -f caddy`；日志用 `json-file` 轮转（`max-size 10m`、`max-file 3`）。
+- `/healthz`：进程存活；`/readyz`：数据库可连通（compose healthcheck 每 30 秒检查 `/readyz`，连续 3 次失败后容器标记为不健康）。
+- `docker compose logs -f hub`；日志用 `json-file` 轮转（`max-size 10m`、`max-file 3`）。
 - 每日自动 GC 在 hub 进程内运行（过期修订、孤儿 blob、过期事件）；也可以手动执行 `docker compose exec hub obsremote-hub admin gc`。
 - 定期做恢复演练：把备份恢复到一个临时数据目录/临时容器验证可读，再依赖它作为灾备依据。
 
@@ -250,23 +215,73 @@ docker compose exec hub obsremote-hub admin vault list   # 确认数据可见
 
 | 现象 | 检查与处理 |
 |---|---|
-| 80/443 被占用 | 先停掉占用服务。修改 `OBSREMOTE_HTTP_PORT/HTTPS_PORT` 只改变宿主端口映射，但 Caddy 申请 Let's Encrypt 证书仍需要公网 80/443，所以端口被占时优先腾出 80/443；或改用 DNS 验证（默认 Caddyfile 未配置） |
-| 证书申请失败 | 检查 DNS A/AAAA 是否生效（`dig +short 域名`）、安全组/防火墙是否放行 80/443、域名拼写；`docker compose logs caddy` |
-| 用局域网 IP 打开 `https://<IP>:<HTTPS_PORT>/admin/` 握手失败（Windows 报 `SEC_E_ILLEGAL_MESSAGE`，`curl` 000） | 浏览器对 IP 地址不发 SNI，Caddy 按 SNI 选站点会直接拒绝握手。仓库内 `deploy/Caddyfile` 已带 `default_sni {$OBSREMOTE_DOMAIN:localhost}` 解决；若改了 `.env` 里的 `OBSREMOTE_DOMAIN` 后仍有此现象，先 `docker compose up -d caddy` 让 Caddy 重建（环境变量只在重建时注入），再刷新页面。IP 作为站点地址时证书由 Caddy 内部 CA 签发，浏览器首次访问需点「高级 → 继续前往」 |
-| 插件填 `https://<IP>:<HTTPS_PORT>` 报 `net::ERR_CERT_AUTHORITY_INVALID` | 证书是 Caddy 内部 CA 签发的，设备尚未信任；确认 `.env` 的 `OBSREMOTE_DOMAIN` 已是该 IP（否则证书名是 `localhost`，信任 CA 后仍会报 `ERR_CERT_COMMON_NAME_INVALID`），按 4.2 导出 `root.crt` 装进设备受信任根，再彻底重开 Obsidian |
+| 局域网访问不了 `http://<服务器IP>:8787` | 先在本机 `curl -fsS http://127.0.0.1:8787/healthz`；看 `docker compose ps` 端口映射（应 `0.0.0.0:8787->8787/tcp`）与宿主机防火墙是否放行 TCP 8787；端口冲突时改 `.env` 的 `OBSREMOTE_LAN_PORT` 后 `docker compose up -d` |
 | hub 写入 `/data` 报 permission denied | Linux 上执行 `sudo chown -R 10001:10001 <数据目录>` |
 | hub healthcheck 一直不健康 | `docker compose logs hub`；检查数据目录权限、磁盘空间、`/readyz` 返回值 |
-| 插件连不上 Hub | 用 `curl -fsS https://域名/healthz` 确认；插件 Hub 地址填 `https://域名`（不带端口/路径）；再看 `docker compose logs caddy hub` |
+| 插件连不上 Hub | 用 `curl -fsS http://<服务器IP>:8787/healthz` 确认；插件 Hub 地址填 `http://<服务器IP>:8787`（不带路径）；再看 `docker compose logs hub` |
 | 备份文件找不到 / 恢复报文件不存在 | 容器内路径：备份放 `$OBSREMOTE_DATA_PATH/backups/` 即容器 `/data/backups/`；或 `docker compose run --rm --no-deps -v <宿主机目录>:/backup hub admin restore -from /backup/xxx.tar.gz -yes` |
 | admin 命令不存在 / 参数不对 | 在 `deploy/` 目录执行。`docker compose exec hub obsremote-hub admin ...` 要写完整命令名；`docker compose run ... hub admin ...` 不用写（镜像 ENTRYPOINT 已是 `obsremote-hub`，重复写会变成启动服务） |
 | 恢复后客户端提示重同步 | 正常：设备列表与事件序列来自备份时刻，客户端重连后按事件补齐/对账即可 |
+| 想改用 HTTPS / 已有 Caddy 配置失联 | 见第 14 节；HTTPS 相关排错（80/443 占用、证书申请失败、IP 访问握手失败 `SEC_E_ILLEGAL_MESSAGE`、内部 CA 不受信 `ERR_CERT_AUTHORITY_INVALID`）也列在第 14 节 |
 
 ## 13. 安全基线
 
-- 只对外发布 80/443（及 443/udp），不发布 8787；`hub` 只在 compose 内网用 `expose`。
-- 使用真实域名 + 受信任证书；`localhost` 自签只作本地调试。
+- 默认只跑 hub 并发布 `OBSREMOTE_LAN_PORT`（默认 8787）；仅在可信局域网内使用，**不要把端口映射到公网**。
+- HTTP 是明文传输：设备令牌、配对码、密文都可被内网旁路看到（内容仍为端到端密文，Hub 零知识）；对不可信网络或公网请改用第 14 节的 HTTPS 配置。
 - 数据目录只给 uid 10001 写权限（`chown -R 10001:10001`，必要时 `chmod -R go-rwx`）。
 - 备份文件 `chmod 600`，异地保存；备份没有口令或令牌明文，但含 vault 元数据，按敏感数据管理。
 - 管理命令只在服务器上执行，不要对外暴露任何 admin API。
 - vault 口令 ≥10 字符，请离线保管；零知识设计下口令丢失无法恢复内容。
 - 定期升级基础镜像与镜像内系统包，升级前先备份。
+
+## 14. 可选：HTTPS（Caddy，`docker-compose.https.yml`）
+
+需要 HTTPS 时改用可选配置（数据目录与项目名相同，与默认栈共用数据，切换前先停掉另一套）：
+
+```bash
+# 默认栈 → HTTPS 栈（数据保留）
+docker compose down
+docker compose -f docker-compose.https.yml up -d --build
+docker compose -f docker-compose.https.yml ps
+curl -kfsS https://<域名或IP>:<HTTPS_PORT>/healthz
+```
+
+- `deploy/Caddyfile`：`{$OBSREMOTE_DOMAIN:localhost} { reverse_proxy hub:8787 }`，外加全局 `default_sni {$OBSREMOTE_DOMAIN:localhost}`（见下）。
+- 可选变量：`OBSREMOTE_DOMAIN`（域名，或局域网 IP）、`OBSREMOTE_HTTP_PORT`（默认 80）、`OBSREMOTE_HTTPS_PORT`（默认 443，同时发布 UDP 供 HTTP/3）。
+- `hub` 在 HTTPS 栈里只 `expose: 8787` 不发布宿主端口，由 `caddy` 反代。
+- `caddy` 自动为域名申请证书；`localhost` 时是自签证书（`curl` 需加 `-k`）。
+- 查看日志：`docker compose -f docker-compose.https.yml logs -f hub caddy`。
+- 切回默认栈：`docker compose -f docker-compose.https.yml down` 再 `docker compose up -d`。
+- 管理界面地址相应变为 `https://<域名或IP>:<HTTPS_PORT>/admin/`；插件 Hub 地址填 `https://<域名或IP>:<HTTPS_PORT>`（`normalizeServerUrl` 接受带端口的 http/https 地址）。
+
+### 14.1 局域网 IP + HTTPS（无域名，Caddy 内部 CA）
+
+1. 在 `deploy/.env` 里把 `OBSREMOTE_DOMAIN` 设为该 IP（如 `192.168.0.114`），然后重建 Caddy 让站点地址生效：
+   ```bash
+   docker compose -f docker-compose.https.yml up -d caddy
+   ```
+   Caddy 对 IP 站点自动使用内部 CA 签发带 IP SAN 的证书（`deploy/Caddyfile` 的 `default_sni` 已处理「IP 访问不发 SNI」的握手问题）。
+2. 先确认服务本身正常（忽略证书校验也应返回 200）：
+   ```bash
+   curl -kfsS https://192.168.0.114:18443/healthz
+   ```
+3. 导出内部 CA 根证书（在 `caddy-data` 卷里，容器内路径 `/data/caddy/pki/authorities/local/root.crt`）：
+   ```bash
+   docker compose -f docker-compose.https.yml exec caddy cat /data/caddy/pki/authorities/local/root.crt > obsremote-root.crt
+   ```
+4. 把 `obsremote-root.crt` 装到使用 Obsidian 的设备上，之后客户端（Obsidian 的 `requestUrl` 同样校验证书链）才会信任这张证书：
+   - **Windows**：双击 `obsremote-root.crt` →「安装证书」→ 存储位置选「当前用户」→「将所有的证书都放入下列存储」→「受信任的根证书颁发机构」→ 完成；或在 PowerShell 里执行 `certutil -user -addstore -f Root obsremote-root.crt`。然后**彻底退出并重开 Obsidian**（仅关窗口不够，需从托盘退出）。
+   - **macOS / iOS**：把证书导入「钥匙串访问」并设为「始终信任」（macOS）；iOS 需安装描述文件，再到「设置 → 通用 → 关于本机 → 证书信任设置」启用该根证书的完全信任。
+   - **Android**：用户自行安装的 CA 在 Android 7+ 上默认不被应用信任，Obsidian 可能仍报错；这种情况改用 Cloudflare Quick Tunnel 等受信证书入口。
+5. 验证：浏览器打开 `https://192.168.0.114:18443/healthz` 应无证书警告；插件 Hub 地址填 `https://192.168.0.114:18443`。
+
+> 根证书与私钥一起生成在 `caddy-data` 卷里；Wi-Fi 与有线网卡可能不是同一个 IP，换 IP 后要同步改 `.env` 并重建 Caddy。
+
+### 14.2 HTTPS 排错
+
+| 现象 | 检查与处理 |
+|---|---|
+| 80/443 被占用 | 先停掉占用服务。修改 `OBSREMOTE_HTTP_PORT/HTTPS_PORT` 只改变宿主端口映射，但 Caddy 申请 Let's Encrypt 证书仍需要公网 80/443，所以端口被占时优先腾出 80/443；或改用 DNS 验证（默认 Caddyfile 未配置） |
+| 证书申请失败 | 检查 DNS A/AAAA 是否生效（`dig +short 域名`）、安全组/防火墙是否放行 80/443、域名拼写；`docker compose -f docker-compose.https.yml logs caddy` |
+| 用局域网 IP 打开 `https://<IP>:<HTTPS_PORT>/admin/` 握手失败（Windows 报 `SEC_E_ILLEGAL_MESSAGE`，`curl` 000） | 浏览器对 IP 地址不发 SNI，Caddy 按 SNI 选站点会直接拒绝握手。仓库内 `deploy/Caddyfile` 已带 `default_sni {$OBSREMOTE_DOMAIN:localhost}` 解决；若改了 `.env` 里的 `OBSREMOTE_DOMAIN` 后仍有此现象，先 `docker compose -f docker-compose.https.yml up -d caddy` 让 Caddy 重建（环境变量只在重建时注入），再刷新页面。IP 作为站点地址时证书由 Caddy 内部 CA 签发，浏览器首次访问需点「高级 → 继续前往」 |
+| 插件填 `https://<IP>:<HTTPS_PORT>` 报 `net::ERR_CERT_AUTHORITY_INVALID` | 证书是 Caddy 内部 CA 签发的，设备尚未信任；确认 `.env` 的 `OBSREMOTE_DOMAIN` 已是该 IP（否则证书名是 `localhost`，信任 CA 后仍会报 `ERR_CERT_COMMON_NAME_INVALID`），按 14.1 导出 `root.crt` 装进设备受信任根，再彻底重开 Obsidian |

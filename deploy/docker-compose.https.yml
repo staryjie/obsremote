@@ -1,0 +1,54 @@
+# 可选 HTTPS 部署（Caddy 反向代理，自动证书）。
+# 默认部署是局域网 HTTP（docker-compose.yml）；需要 HTTPS 时改用本文件：
+#   docker compose down                                        # 先停掉默认栈（数据保留）
+#   docker compose -f docker-compose.https.yml up -d --build
+# 配置见 docs/deploy.md「可选：HTTPS（Caddy）」一节。
+services:
+  hub:
+    build: ../hub
+    environment:
+      OBSREMOTE_DATA_DIR: /data
+      OBSREMOTE_ADMIN_TOKEN: ${OBSREMOTE_ADMIN_TOKEN:-}
+    volumes:
+      # 数据放在宿主机目录（db/ 与 blobs/），便于备份和迁移。
+      # Linux 上首次部署前需： mkdir -p ./data && sudo chown -R 10001:10001 ./data
+      - ${OBSREMOTE_DATA_PATH:-./data}:/data
+    expose:
+      - "8787"
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8787/readyz || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  caddy:
+    image: caddy:2-alpine
+    depends_on:
+      hub:
+        condition: service_healthy
+    environment:
+      OBSREMOTE_DOMAIN: ${OBSREMOTE_DOMAIN:-localhost}
+    ports:
+      - "${OBSREMOTE_HTTP_PORT:-80}:80"
+      - "${OBSREMOTE_HTTPS_PORT:-443}:443"
+      - "${OBSREMOTE_HTTPS_PORT:-443}:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  caddy-data:
+  caddy-config:

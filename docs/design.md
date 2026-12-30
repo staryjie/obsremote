@@ -19,7 +19,7 @@
 | 项 | 决定 |
 |---|---|
 | 插件 | TypeScript + esbuild 打包成 `main.js`；`minAppVersion` 1.8.7；桌面 Electron 优先 |
-| 服务端 | Go + Gin + SQLite（WAL）+ 本地目录存密文 blob；部署 Docker Compose + Caddy 自动 HTTPS |
+| 服务端 | Go + Gin + SQLite（WAL）+ 本地目录存密文 blob；部署 Docker Compose（默认仅局域网 HTTP；可选 Caddy HTTPS） |
 | 加密 | `libsodium-wrappers-sumo` 0.9.0（ISC）：Argon2id 派生 KEK，XChaCha20-Poly1305 AEAD |
 | 分块 | 协议从 v0.1 就预留 chunk 列表字段；首版整文件 = 1 个块；CDC 分块已在 M2 之后补上（见 [cdc-design.md](./cdc-design.md)） |
 | 合并 | 文件级三方合并 + 冲突副本；冲突副本命名 `<原名>.conflict-YYYYMMDD-HHmmss-<设备短名>.md` |
@@ -380,7 +380,7 @@ obsremote/
 │  │  └─ config/               # Viper + zap
 │  ├─ migrations/              # SQL 迁移
 │  └─ go.mod
-├─ deploy/                     # docker-compose.yml + Caddyfile + 卷说明
+├─ deploy/                     # docker-compose.yml（局域网 HTTP）+ 可选 docker-compose.https.yml / Caddyfile
 ├─ docs/                       # 设计文档（本文件）等
 ├─ .gitignore                  # 含 .research/
 └─ README.md
@@ -459,7 +459,7 @@ obsremote/
 - 配对码：随机 8–10 位 base32（去易混字符），只存哈希，TTL 10 分钟、一次性、失败限速。
 - 设备令牌：32 字节随机，`Authorization: Bearer`，服务端存 SHA-256 哈希，可吊销。
 - WS：用一次性 ticket（30s TTL）换连接，避免 token 出现在 URL。
-- 强制 HTTPS（Caddy 自动签发）；内网自签 + 指纹固定作为后续可选项。
+- 默认仅局域网 HTTP（明文，限可信内网）；可选 Caddy HTTPS（自动签发或内部 CA），见 [docs/deploy.md](./deploy.md) §14。
 
 ### 7.2 保留与 GC
 - `retention.window_days=30`、`retention.max_revisions_per_file=50`；每个文件的全部 head（不被任何修订作为父的修订）恒保留，其余历史修订只保留“窗口内且数量不超过上限”的最新若干个（按 `seq` 从新到旧计数）。
@@ -489,9 +489,9 @@ limits:
 
 ## 8. 部署（Docker Compose）
 
-- 服务：`hub`（单二进制 + SQLite 卷）+ `caddy`（反代 + 自动 HTTPS，`/api/*` → hub，WebSocket 透传）。
+- 默认服务只有 `hub`（单二进制 + SQLite 卷），直接发布宿主机端口（默认 8787，明文 HTTP，仅局域网）；可选 `docker-compose.https.yml` 增加 `caddy`（反代 + 自动 HTTPS）。
 - 数据目录：`${OBSREMOTE_DATA_PATH:-./data}` 绑定挂载到 `/data`，内含 `db/obsremote.sqlite`（SQLite）与 `blobs/`（密文块）；容器以 uid 10001 运行，Linux 宿主机需 `chown -R 10001:10001 ./data`。
-- 端口与健康检查：`caddy` 发布 `${OBSREMOTE_HTTP_PORT:-80}`、`${OBSREMOTE_HTTPS_PORT:-443}`（含 UDP）；`hub` 只 `expose: 8787` 不对外；compose healthcheck 用 `/readyz`。
+- 端口与健康检查：默认 `hub` 发布 `${OBSREMOTE_LAN_PORT:-8787}:8787`，compose healthcheck 用 `/readyz`；HTTPS 模式下 `caddy` 发布 `${OBSREMOTE_HTTP_PORT:-80}`、`${OBSREMOTE_HTTPS_PORT:-443}`（含 UDP），`hub` 只 `expose: 8787` 不对外。
 - 备份/恢复：Hub 内建 `admin backup -out <file.tar.gz>`（`VACUUM INTO` 一致性快照 + blobs + `manifest.json` sha256）与 `admin restore -from <file> -yes`（必须先停 hub；校验后旧目录改名 `*.pre-restore-<时间>` 保留）。细节与命令见 [docs/deploy.md](./deploy.md) 与 [docs/m6-design.md](./m6-design.md)。
 - 配置通过 compose env（`deploy/.env`，示例 `deploy/.env.example`）+ YAML（`hub/config.example.yaml`）。
 
@@ -511,7 +511,7 @@ limits:
 - 强制口令强度（建议 ≥10 字符）+ 明确显示 Argon2id 参数（**已确认 MODERATE 档**；具体 `OPSLIMIT/MEMLIMIT` 常数以 libsodium 官方文档/常量导出为准，实现时从库里读取，不硬编码猜值）。
 - nonce 随机生成禁止复用；AAD 绑定必做。
 - **路径校验**：manifest.path 不接受绝对路径、`..`、盘符等（防目录穿越写到 vault 外）——服务端看不到路径，这道校验在客户端做。
-- 服务端不做解密，但要做：请求大小上限、速率限制、令牌哈希存储、HTTPS。
+- 服务端不做解密，但要做：请求大小上限、速率限制、令牌哈希存储；默认局域网 HTTP 部署按可信内网对待，跨不可信网络/公网时改用可选 Caddy HTTPS。
 
 ---
 
@@ -532,7 +532,7 @@ limits:
 - **M3 实时事件与自动同步（已完成）**：Hub 提供 `/events`、一次性 `ws-ticket` 与 `/events/ws` 推送；插件侧自动同步（事件监听、去抖、指数退避重连、游标补齐、周期对账、状态栏与设置项）已实现并通过端到端验收。详细设计与实施记录见 [docs/m3-design.md](./m3-design.md)。
 - **M4 冲突处理**：三方合并 + 冲突副本 + rename/delete 冲突。已完成，详细设计见 [docs/m4-design.md](./m4-design.md)。
 - **M5 历史与回滚（已完成）**：修订列表、只读预览与恢复（以当前全部 heads 为 parents 提交新修订）、已删除文件入口；历史弹窗、命令/右键菜单与设置页入口已实现。详细设计与实施记录见 [docs/m5-design.md](./m5-design.md)。
-- **M6 部署（已完成）**：Docker Compose + Caddy、绑定目录数据卷与可配端口、`admin backup/restore`、`docs/deploy.md` 运维文档。详细设计与实施记录见 [docs/m6-design.md](./m6-design.md)。
+- **M6 部署（已完成）**：Docker Compose（默认仅局域网 HTTP，可选 Caddy HTTPS）、绑定目录数据卷与可配端口、`admin backup/restore`、`docs/deploy.md` 运维文档。详细设计与实施记录见 [docs/m6-design.md](./m6-design.md)。
 - **M2 补充：CDC 分块（已完成）**：Gear-CDC 固定参数切块、`revision_chunks` 表、`PUT /revisions` 的 `chunkBlobIds`、插件分块上传与逐块校验下载；详细设计与实施记录见 [docs/cdc-design.md](./cdc-design.md)。
 - **M7 管理 Web 界面（已完成）**：Hub 同一二进制内嵌 `/admin/` 页面，用管理令牌登录后完成 vault 新建/删除、配对码生成、设备吊销、GC、备份创建/下载等原 CLI 功能；恢复仍需停 Hub 走 CLI。详细设计与实施记录见 [docs/webui-design.md](./webui-design.md)。
 - **M8 笔记级 CRDT 协同（已完成）**：vault 级「协同编辑」开关（默认关闭）下对 `.md` 启用 Yjs 文档层（文档级 Y.Text 字符合并、`doc_updates`/`doc_snapshots`、`doc_update` 事件、物化修订快照与历史/恢复联动），Hub 仍零知识。插件端协调器、CM6 编辑器绑定、设置与命令均已实现，真实验收通过；详细设计与决策点见 [docs/crdt-design.md](./crdt-design.md)。

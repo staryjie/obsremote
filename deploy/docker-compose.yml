@@ -8,8 +8,9 @@ services:
       # 数据放在宿主机目录（db/ 与 blobs/），便于备份和迁移。
       # Linux 上首次部署前需： mkdir -p ./data && sudo chown -R 10001:10001 ./data
       - ${OBSREMOTE_DATA_PATH:-./data}:/data
-    expose:
-      - "8787"
+    ports:
+      # 默认仅局域网 HTTP 访问：http://<NAS_IP>:<OBSREMOTE_LAN_PORT>（不经 Caddy / TLS）。
+      - "${OBSREMOTE_LAN_PORT:-8787}:8787"
     restart: unless-stopped
     logging:
       driver: json-file
@@ -21,29 +22,3 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-
-  caddy:
-    image: caddy:2-alpine
-    depends_on:
-      hub:
-        condition: service_healthy
-    environment:
-      OBSREMOTE_DOMAIN: ${OBSREMOTE_DOMAIN:-localhost}
-    ports:
-      - "${OBSREMOTE_HTTP_PORT:-80}:80"
-      - "${OBSREMOTE_HTTPS_PORT:-443}:443"
-      - "${OBSREMOTE_HTTPS_PORT:-443}:443/udp"
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy-data:/data
-      - caddy-config:/config
-    restart: unless-stopped
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
-
-volumes:
-  caddy-data:
-  caddy-config:

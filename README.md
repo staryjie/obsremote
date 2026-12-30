@@ -28,7 +28,7 @@ M8（笔记级 CRDT 协同）已完成：在 vault 级「协同编辑」开关�
 
 - `plugin/`：Obsidian 插件（TypeScript）
 - `hub/`：自建同步服务端（Go + Gin + SQLite）
-- `deploy/`：Docker Compose + Caddy
+- `deploy/`：Docker Compose（默认仅局域网 HTTP；`docker-compose.https.yml` 为可选 Caddy HTTPS）
 - `docs/`：设计与说明
 
 ## 安装插件（GitHub Release + BRAT）
@@ -67,7 +67,7 @@ go run ./cmd/obsremote-hub admin vault create
 #       admin gc [-window-days N] [-max-revisions-per-file N] [-events-retention-days N] [-max-events-per-vault N]
 #       admin backup -out <file.tar.gz>、admin restore -from <file.tar.gz> -yes
 
-# 部署：见 docs/deploy.md（Docker Compose + Caddy，自动 HTTPS，备份/恢复/升级/回滚步骤）
+# 部署：见 docs/deploy.md（Docker Compose，默认局域网 HTTP；可选 Caddy HTTPS，备份/恢复/升级/回滚步骤）
 ```
 
 ## 插件接入与同步流程（M1 + M2 + M3 + M4）

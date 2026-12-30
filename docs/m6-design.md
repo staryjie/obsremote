@@ -1,5 +1,7 @@
 # M6 部署详细设计（Docker Compose + Caddy、备份与恢复、运维文档）
 
+> 后续变更（2026-12-30）：默认部署已改为仅局域网 HTTP（`docker-compose.yml` 只跑 hub、发布 8787），Caddy HTTPS 栈移到可选的 `docker-compose.https.yml`，运维步骤以 [docs/deploy.md](./deploy.md) 为准；本文保留 M6 原始设计与实施记录。
+
 状态：决策点待人确认（均带推荐）。对应里程碑见 `docs/design.md` §12「M6 部署」。
 
 ## 1. 目标与验收标准

@@ -1,4 +1,4 @@
-# 默认监听地址（容器内固定 8787，由 Caddy 反代，不要直接对外发布）。
+# 监听地址（容器内固定 8787；默认部署直接发布到宿主机 8787，可选 Caddy HTTPS 时由 Caddy 反代）。
 listen: 0.0.0.0:8787
 # Hub 数据目录：<data_dir>/db/obsremote.sqlite 与 <data_dir>/blobs。
 data_dir: /data
