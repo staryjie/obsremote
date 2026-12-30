@@ -5,6 +5,12 @@ import { splitChunks } from './chunks';
 import { conflictCopyPath } from './conflictNames';
 import { isExcluded } from './exclude';
 import { computeBase, findRevision } from './history';
+import {
+  HistoryEntry,
+  buildHistoryEntry,
+  buildUnavailableEntry,
+  nextCursor,
+} from '../history/model';
 import { decodeUtf8, encodeUtf8, mergeText } from './merge';
 import { isSafeVaultPath } from './paths';
 import {
@@ -84,6 +90,52 @@ export interface SyncEngineOptions {
   newUuid?: () => string;
   now?: () => number;
 }
+
+export interface ListHistoryOptions {
+  limit?: number;
+  before?: number;
+  currentPath?: string;
+}
+
+export interface EngineHistoryPage {
+  entries: HistoryEntry[];
+  nextBefore: number | null;
+  /** 该 fileId 当前全部 head 修订（含墓碑）。 */
+  heads: RevisionInfo[];
+}
+
+export type ReadVersionResult = { ok: true; bytes: Uint8Array } | { ok: false; reason: string };
+
+export interface RestoreHistoryEntryInput {
+  fileId: string;
+  entry: HistoryEntry;
+  targetPath: string;
+  heads: RevisionInfo[];
+}
+
+export interface DeletedFileInfo {
+  fileId: string;
+  /** 墓碑 manifest 里记录的（最后）路径；manifest 不可用时为空串。 */
+  path: string;
+  deletedAt: number;
+  heads: RevisionInfo[];
+}
+
+export interface RestoreVersionInput {
+  fileId: string;
+  /** 要恢复的历史修订（非删除）。 */
+  rev: RevisionInfo;
+  /** 该修订已解密的 manifest。 */
+  manifest: Manifest;
+  /** 目标路径（当前 head 的 path；head 已删除用所选版本 path）。 */
+  targetPath: string;
+  /** 该 fileId 当前全部 heads。 */
+  heads: RevisionInfo[];
+}
+
+export type RestoreVersionResult =
+  | { ok: true; revId: string; path: string }
+  | { ok: false; reason: string };
 
 const TEXT_EXTENSIONS = new Set([
   'md', 'txt', 'json', 'canvas', 'css', 'js', 'ts', 'html', 'xml', 'yaml', 'yml', 'csv', 'toml', 'ini',
@@ -176,6 +228,42 @@ function emptyReport(): SyncReport {
 
 function dedupe(ids: readonly string[]): string[] {
   return Array.from(new Set(ids));
+}
+
+/** 历史条目 → 修订元数据（条目字段是 RevisionInfo 的超集）。 */
+function entryToRevision(entry: HistoryEntry): RevisionInfo {
+  return {
+    revId: entry.revId,
+    fileId: entry.fileId,
+    deviceId: entry.deviceId,
+    createdAt: entry.createdAt,
+    seq: entry.seq,
+    blobId: entry.blobId,
+    manifestBlobId: entry.manifestBlobId,
+    ciphertextBytes: entry.ciphertextBytes,
+    parents: [...entry.parents],
+  };
+}
+
+/** 受限并发 map：保持结果顺序；任一任务抛错则整体抛错。 */
+async function mapLimit<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const workerCount = Math.max(1, Math.min(limit, items.length));
+  const workers = Array.from({ length: workerCount }, async () => {
+    for (;;) {
+      const index = next;
+      if (index >= items.length) return;
+      next += 1;
+      results[index] = await fn(items[index], index);
+    }
+  });
+  await Promise.all(workers);
+  return results;
 }
 
 /** 把三份字节做文本三方合并；不可合并（非 text / 非 UTF-8 / diff3 异常）返回 null。 */
@@ -1004,6 +1092,162 @@ export class SyncEngine {
     } catch {
       return null;
     }
+  }
+
+  /** 一页历史：拉修订列表、补充 heads、解密各修订 manifest 得元数据（受限并发 ≤4）。 */
+  async listHistory(fileId: string, opts: ListHistoryOptions = {}): Promise<EngineHistoryPage> {
+    const limit = opts.limit ?? 20;
+    const revisions = await this.api.listRevisions(
+      this.vaultId,
+      fileId,
+      opts.before === undefined ? { limit } : { limit, before: opts.before },
+    );
+    if (revisions.length === 0) return { entries: [], nextBefore: null, heads: [] };
+
+    let heads: RevisionInfo[] = [];
+    try {
+      const files = await this.api.listFiles(this.vaultId);
+      heads = files.find((f) => f.fileId === fileId)?.heads ?? [];
+    } catch {
+      // 拿不到 heads 不影响列表展示，只是无法标记「当前」
+      heads = [];
+    }
+    const ctx = { heads, localDeviceId: this.deviceId, currentPath: opts.currentPath };
+    const entries = await mapLimit(revisions, 4, async (rev) => {
+      const loaded = await this.loadManifest(rev.manifestBlobId);
+      return loaded.ok
+        ? buildHistoryEntry(rev, loaded.manifest, ctx)
+        : buildUnavailableEntry(rev, ctx, loaded.reason);
+    });
+    return { entries, nextBefore: revisions.length >= limit ? nextCursor(revisions) : null, heads };
+  }
+
+  /** 读取某个历史修订的内容（单 blob 或 CDC 逐块校验，失败 reason 沿用下载语义）。 */
+  readVersion(rev: RevisionInfo, manifest: Manifest): Promise<ReadVersionResult> {
+    return this.downloadContent(manifest, rev);
+  }
+
+  /** 供界面使用：按条目 id 重新取 manifest 再读内容。 */
+  async readHistoryVersion(entry: HistoryEntry): Promise<ReadVersionResult> {
+    const loaded = await this.loadManifest(entry.manifestBlobId);
+    if (!loaded.ok) return { ok: false, reason: loaded.reason };
+    return this.downloadContent(loaded.manifest, entryToRevision(entry));
+  }
+
+  /** 供界面使用：按条目 id 重新取 manifest 再恢复。 */
+  async restoreHistoryVersion(input: RestoreHistoryEntryInput): Promise<RestoreVersionResult> {
+    const loaded = await this.loadManifest(input.entry.manifestBlobId);
+    if (!loaded.ok) return { ok: false, reason: loaded.reason };
+    return this.restoreVersion({
+      fileId: input.fileId,
+      rev: entryToRevision(input.entry),
+      manifest: loaded.manifest,
+      targetPath: input.targetPath,
+      heads: input.heads,
+    });
+  }
+
+  /** 本地目标文件相对同步状态是否有未同步改动（用于恢复前警告）。 */
+  async isHistoryTargetDirty(fileId: string, targetPath: string): Promise<boolean> {
+    const loadedState = await loadState(this.stateAdapter, this.vaultDir, this.vaultId);
+    const tracked = loadedState?.files[fileId];
+    if (!tracked) return false;
+    if (tracked.path !== targetPath) return true;
+    if (!(await this.vaultIo.exists(targetPath))) return false;
+    try {
+      return (await contentHash(await this.vaultIo.read(targetPath))) !== tracked.hash;
+    } catch {
+      return true;
+    }
+  }
+
+  /** 列出 head 全部为墓碑的已同步文件（已删除文件历史入口）。 */
+  async listDeletedFiles(): Promise<DeletedFileInfo[]> {
+    const files = await this.api.listFiles(this.vaultId);
+    const result = await mapLimit(files, 4, async (fh): Promise<DeletedFileInfo | null> => {
+      if (fh.heads.length === 0) return null;
+      let anyLive = false;
+      let anyKnown = false;
+      let path = '';
+      let deletedAt = 0;
+      for (const head of fh.heads) {
+        const loaded = await this.loadManifest(head.manifestBlobId);
+        if (!loaded.ok) continue;
+        anyKnown = true;
+        if (!loaded.manifest.deleted) {
+          anyLive = true;
+          break;
+        }
+        path = loaded.manifest.path;
+        deletedAt = Math.max(deletedAt, loaded.manifest.mtime);
+      }
+      if (!anyKnown || anyLive) return null;
+      return { fileId: fh.fileId, path, deletedAt, heads: fh.heads };
+    });
+    return result.filter((item): item is DeletedFileInfo => item !== null);
+  }
+
+  /** 在远端各 head 的 manifest 中按路径查找 fileId（状态里找不到时的退化匹配）。 */
+  async findFileByPath(path: string): Promise<string | null> {
+    const files = await this.api.listFiles(this.vaultId);
+    for (const fh of files) {
+      for (const head of fh.heads) {
+        const loaded = await this.loadManifest(head.manifestBlobId);
+        if (loaded.ok && !loaded.manifest.deleted && loaded.manifest.path === path) return fh.fileId;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * 把历史版本恢复为同一 fileId 的一次新修订：先上传 → 再写本地 → 最后写状态。
+   * parents 用当前全部 heads（无 heads 时回退到状态里的 last rev）。
+   */
+  async restoreVersion(input: RestoreVersionInput): Promise<RestoreVersionResult> {
+    const { fileId, rev, manifest, targetPath, heads } = input;
+    if (!isSafeVaultPath(targetPath)) return { ok: false, reason: 'invalid_path' };
+
+    const loadedState = await loadState(this.stateAdapter, this.vaultDir, this.vaultId);
+    let state: SyncState;
+    if (loadedState) {
+      if (loadedState.vaultId !== this.vaultId) throw new Error('本地同步状态与当前 vault 不一致');
+      state = loadedState;
+    } else {
+      state = emptyState(this.vaultId, this.deviceId, this.deviceShortName);
+    }
+    state.deviceId = this.deviceId;
+    state.deviceShortName = this.deviceShortName;
+    for (const [otherId, other] of Object.entries(state.files)) {
+      if (otherId !== fileId && other.path === targetPath) return { ok: false, reason: 'path_occupied' };
+    }
+
+    const downloaded = await this.readVersion(rev, manifest);
+    if (!downloaded.ok) return downloaded;
+    const bytes = downloaded.bytes;
+    const parents =
+      heads.length > 0 ? heads.map((h) => h.revId) : state.files[fileId] ? [state.files[fileId].rev] : [];
+    const hash = await contentHash(bytes);
+
+    const uploaded = await this.uploadRevision({
+      fileId,
+      parents,
+      path: targetPath,
+      bytes,
+      hash,
+      deleted: false,
+      mtime: this.now(),
+    });
+    await this.vaultIo.write(targetPath, bytes);
+    const stat = await this.vaultIo.stat(targetPath);
+    state.files[fileId] = {
+      path: targetPath,
+      rev: uploaded.revId,
+      hash,
+      size: bytes.length,
+      mtimeMs: stat?.mtimeMs ?? this.now(),
+    };
+    await saveState(this.stateAdapter, this.vaultDir, this.vaultId, state);
+    return { ok: true, revId: uploaded.revId, path: targetPath };
   }
 
   private async loadManifest(manifestBlobId: string): Promise<LoadedManifest> {

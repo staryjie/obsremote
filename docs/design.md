@@ -11,7 +11,7 @@
 
 > M2（单设备同步）的详细设计见 [docs/m2-design.md](./m2-design.md)。
 > M3（自动同步与实时事件）的详细设计见 [docs/m3-design.md](./m3-design.md)。
-> M5（版本历史与回滚）的详细设计见 [docs/m5-design.md](./m5-design.md)（决策点待确认）。
+> M5（版本历史与回滚）的详细设计见 [docs/m5-design.md](./m5-design.md)（已完成）。
 
 **已确认技术选型**：
 
@@ -303,8 +303,8 @@ data/
 - 重命名：`Vault.on('rename')` 给出 `(file, oldPath)`；用本地状态 `path → file_id` 找到身份；manifest.path 更新为新路径提交新修订；远端收到 path 变化 → `vault.rename`。客户端维护 `file_id ↔ path` 索引。
 
 ### 5.7 版本历史与回滚
-- 历史列表：`/revisions?file_id=` → 客户端逐个解密 manifest 得到（时间、设备、大小、路径）；界面展示在 Modal 中。
-- 回滚：客户端解密旧修订 blob → 作为新修订提交（`parents=[当前 head]`）；服务端无需特殊接口。
+- 历史列表：`/revisions?file_id=` → 客户端分页（每页 20 条）逐个解密 manifest 得到时间、设备短 ID、大小、路径变化、删除/当前/不可用状态；界面展示在 Modal 中（文本只读预览，二进制不预览）。
+- 恢复：客户端解密所选旧修订内容（复用分块下载与校验）→ 作为新修订提交，`parents` 为**当前全部 heads**（与 M4 多 head 收敛一致），`manifest.path` 取当前 head 的路径；成功后写入本地并触发一次同步。删除修订不可作为恢复来源；已删除文件可从 `/files` 列出并恢复到最后一个非删除版本。
 - 保留策略（服务端 GC）：每文件保留“最近 30 天内的修订”且“最多 50 个修订”，**至少保留最新 1 个 head**；GC 时删 revisions → 减 blobs.refcount → 删 0 引用的 blob 文件 → 清 events。每日跑一次（可手动 `admin gc`）。
 
 > 详细设计（Modal 结构、恢复语义 `parents=[当前全部 heads]`、入口、实现拆分与决策点）见 [docs/m5-design.md](./m5-design.md)。
@@ -499,7 +499,7 @@ limits:
 - **M2 单设备同步（已完成）**：blob 存储 `HEAD`/`GET`/`PUT`、`/files` 与 `/revisions` 端点、路径索引、排除规则、状态引擎与手动同步命令。详细设计见 [docs/m2-design.md](./m2-design.md)，实施差异记录见该文档 §9。
 - **M3 实时事件与自动同步（已完成）**：Hub 提供 `/events`、一次性 `ws-ticket` 与 `/events/ws` 推送；插件侧自动同步（事件监听、去抖、指数退避重连、游标补齐、周期对账、状态栏与设置项）已实现并通过端到端验收。详细设计与实施记录见 [docs/m3-design.md](./m3-design.md)。
 - **M4 冲突处理**：三方合并 + 冲突副本 + rename/delete 冲突。已完成，详细设计见 [docs/m4-design.md](./m4-design.md)。
-- **M5 历史与回滚**：修订列表、预览与恢复（保留策略 GC 已提前到 M1 收尾阶段实现）。详细设计见 [docs/m5-design.md](./m5-design.md)（待确认决策点后实施）。
+- **M5 历史与回滚（已完成）**：修订列表、只读预览与恢复（以当前全部 heads 为 parents 提交新修订）、已删除文件入口；历史弹窗、命令/右键菜单与设置页入口已实现。详细设计与实施记录见 [docs/m5-design.md](./m5-design.md)。
 - **M6 部署**：Docker Compose + Caddy + 文档 + 备份指南。
 - **M2 补充：CDC 分块（已完成）**：Gear-CDC 固定参数切块、`revision_chunks` 表、`PUT /revisions` 的 `chunkBlobIds`、插件分块上传与逐块校验下载；详细设计与实施记录见 [docs/cdc-design.md](./cdc-design.md)。
 - **后续**：移动端、笔记 CRDT 协同。

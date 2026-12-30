@@ -134,3 +134,87 @@
   min-height: 1.4em;
   margin: 8px 0 0;
 }
+
+/* 版本历史弹窗 */
+.obsremote-history-modal {
+  width: min(760px, 90vw);
+}
+.obsremote-history-list {
+  max-height: 40vh;
+  overflow-y: auto;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  margin-top: 8px;
+}
+.obsremote-history-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 10px;
+  cursor: pointer;
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+.obsremote-history-row:last-child {
+  border-bottom: none;
+}
+.obsremote-history-row:hover {
+  background: var(--background-modifier-hover);
+}
+.obsremote-history-row.is-selected {
+  background: var(--background-modifier-active-hover);
+}
+.obsremote-history-row.is-deleted .obsremote-history-row-main {
+  color: var(--text-muted);
+}
+.obsremote-history-row-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--font-ui-small);
+}
+.obsremote-history-row-sub {
+  color: var(--text-faint);
+  font-size: var(--font-ui-smaller);
+  overflow-wrap: anywhere;
+}
+.obsremote-badge {
+  font-size: var(--font-ui-smaller);
+  padding: 0 6px;
+  border-radius: var(--radius-s);
+  border: 1px solid var(--background-modifier-border);
+  color: var(--text-muted);
+  flex: none;
+}
+.obsremote-badge-current {
+  color: var(--color-green);
+  border-color: var(--color-green);
+}
+.obsremote-badge-deleted {
+  color: var(--color-red);
+  border-color: var(--color-red);
+}
+.obsremote-badge-unavailable {
+  color: var(--color-yellow);
+  border-color: var(--color-yellow);
+}
+.obsremote-history-preview-wrap {
+  margin-top: 10px;
+}
+.obsremote-history-preview-header {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+.obsremote-history-preview {
+  max-height: 32vh;
+  overflow: auto;
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  background: var(--background-secondary);
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+  white-space: pre-wrap;
+  word-break: break-word;
+}

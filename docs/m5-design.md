@@ -180,7 +180,7 @@ restoreVersion(input: {
 | S4 | `main.ts` 命令、右键菜单、解锁检查、恢复后触发同步、settings 说明 | 手动验证 |
 | S5 | 文档（`design.md` §5.7/§12/README）+ `.dev/m5-acceptance.ts` 端到端 | 脚本：A 上传 v1/v2/v3 → B 查看历史并恢复 v1 → A 收敛为 v1 内容；删除后恢复 |
 
-## 9. 决策点（待确认，均带推荐）
+## 9. 决策点（已确认，均按推荐实施）
 
 | 编号 | 问题 | 推荐 | 备选 |
 |---|---|---|---|
@@ -195,4 +195,14 @@ restoreVersion(input: {
 | D9 | 删除版本能否恢复 | 删除修订（墓碑）不可作为恢复来源、按钮禁用；找回已删除文件用删除前最近的**非删除**历史版本 | 允许恢复墓碑（没有内容，无意义） |
 | D10 | 已删除文件列表来源 | `/files` + 解密各 head manifest 得到（无新接口）；仅在该命令打开时做 | 服务端新增接口（增加明文/密钥面，不必要） |
 
-## 10. 实施记录（待 S1–S5 完成后填写）
+## 10. 实施记录
+
+| 切片 | 结果 |
+|---|---|
+| S1 | `plugin/src/history/model.ts`：`buildHistoryEntry`/`buildUnavailableEntry`/`formatTime`/`formatSize`/`shortDevice`/`nextCursor`/`pageHasMore`；`tests/history-model.test.ts` 13 例（提交 `c0a263a`） |
+| S2 | `engine.ts`：`listHistory`（分页 20 条，每页临时解密 manifest）、`readVersion`（复用 manifest 解密与分块校验下载，失败返回原因）、`restoreVersion`（`parents=全部 heads`、`manifest.path` 用目标路径、本地写+状态更新，上游失败不改本地）；`tests/engine-history.test.ts`（提交 `9eadbf7`） |
+| S3 | `ui/historyModal.ts`（分页、行徽标、只读文本预览、恢复确认与失败原因）、`ui/deletedFilesModal.ts`、`styles.css` 历史弹窗样式；`engine.ts` 增加界面辅助 `heads` 返回、`readHistoryVersion`/`restoreHistoryVersion`/`isHistoryTargetDirty`/`listDeletedFiles`/`findFileByPath`（提交 `c3ec4e8`） |
+| S4 | `main.ts`：命令「查看当前文件历史」「查看已删除文件」、文件右键菜单「查看版本历史」、解锁/同步中保护、恢复后 `syncNow()` 收敛；`settings.ts` 版本历史入口（未解锁或忙禁用） |
+| S5 | `design.md` §5.7/§12 更新、README 补历史入口；端到端脚本见 `.dev/m5-acceptance.ts`（A/B 两设备：v1/v2/v3 → B 恢复 v1 → A 收敛；删除后恢复） |
+
+验证：`npm run typecheck` 退出 0；`npm test` 23 文件 **215 用例全过**（含 history-model 13、engine-history 17、engine 26）；`npm run build` 退出 0（`main.js` 811510 字节）。

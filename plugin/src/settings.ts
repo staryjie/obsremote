@@ -153,6 +153,35 @@ export class ObsremoteSettingTab extends PluginSettingTab {
         });
       });
 
+    containerEl.createEl('h3', { text: '版本历史' });
+    new Setting(containerEl)
+      .setName('当前文件历史')
+      .setDesc('查看当前打开文件的修订历史并恢复任意保留版本')
+      .addButton((button) => {
+        button
+          .setButtonText('查看历史')
+          .setDisabled(
+            !this.plugin.isUnlocked() ||
+              !this.app.workspace.getActiveFile() ||
+              this.plugin.isBusy(),
+          )
+          .onClick(() => {
+            const file = this.app.workspace.getActiveFile();
+            if (file) this.plugin.openFileHistory(file.path);
+          });
+      });
+    new Setting(containerEl)
+      .setName('已删除文件')
+      .setDesc('列出远端可恢复的已删除文件，恢复会写入最后一个版本并保留历史')
+      .addButton((button) => {
+        button
+          .setButtonText('查看已删除')
+          .setDisabled(!this.plugin.isUnlocked() || this.plugin.isBusy())
+          .onClick(() => {
+            this.plugin.openDeletedFiles();
+          });
+      });
+
     new Setting(containerEl)
       .setName('自动同步')
       .setDesc('解锁后通过事件通道实时同步本机与远端改动；只在解锁期间生效')

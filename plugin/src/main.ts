@@ -1,4 +1,4 @@
-import { Notice, Plugin } from 'obsidian';
+import { Notice, Plugin, TFile } from 'obsidian';
 import { deriveSubkeys, wipeBytes, type VaultSubkeys } from './crypto/keys';
 import { HubClient } from './remote/api';
 import { obsidianBinaryTransport, obsidianTransport } from './remote/obsidianTransport';
@@ -13,6 +13,8 @@ import { SyncScheduler, type SchedulerState } from './sync/scheduler';
 import { deviceShortNameOf, loadState, saveState } from './sync/state';
 import { createObsidianVaultIo } from './sync/vaultIo';
 import { confirmAction } from './ui/confirmModal';
+import { DeletedFilesModal } from './ui/deletedFilesModal';
+import { HistoryModal } from './ui/historyModal';
 import { promptPassphrase } from './ui/passphraseModal';
 import { normalizePairingCode } from './util/pairingCode';
 import { normalizeServerUrl } from './util/url';
@@ -78,7 +80,37 @@ export default class ObsremotePlugin extends Plugin {
       },
     });
 
+    this.addCommand({
+      id: 'open-file-history',
+      name: '查看当前文件历史',
+      checkCallback: (checking) => {
+        const file = this.app.workspace.getActiveFile();
+        if (!file) return false;
+        if (!checking) this.openFileHistory(file.path);
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: 'open-deleted-files',
+      name: '查看已删除文件',
+      callback: () => {
+        this.openDeletedFiles();
+      },
+    });
+
     this.app.workspace.onLayoutReady(() => {
+      this.registerEvent(
+        this.app.workspace.on('file-menu', (menu, file) => {
+          if (!(file instanceof TFile)) return;
+          menu.addItem((item) =>
+            item
+              .setTitle('查看版本历史')
+              .setIcon('history')
+              .onClick(() => this.openFileHistory(file.path)),
+          );
+        }),
+      );
       this.registerEvent(
         this.app.vault.on('create', (file) => {
           this.onVaultLocalChange(false, file.path);
@@ -229,6 +261,51 @@ export default class ObsremotePlugin extends Plugin {
     this.updateStatus();
     this.refreshSettings();
     new Notice('obsremote: 已清除本机配对信息');
+  }
+
+  /** 打开某个文件的版本历史（需要已解锁且该文件已在远端有修订）。 */
+  openFileHistory(path: string): void {
+    if (!this.vdk || !this.subkeys) {
+      new Notice('obsremote: 请先解锁 vault');
+      return;
+    }
+    void (async () => {
+      try {
+        const engine = this.buildEngine();
+        const fileId = await engine.findFileByPath(path);
+        if (!fileId) {
+          new Notice('obsremote: 该文件尚未同步到远端，暂无历史');
+          return;
+        }
+        this.openHistoryModal(fileId, path, path);
+      } catch (e) {
+        new Notice(`obsremote: 读取历史失败：${describeError(e)}`, 8000);
+      }
+    })();
+  }
+
+  private openHistoryModal(fileId: string, title: string, currentPath?: string): void {
+    const engine = this.buildEngine();
+    new HistoryModal(this.app, {
+      fileId,
+      title,
+      engine,
+      currentPath,
+      onRestored: () => void this.syncNow(),
+    }).open();
+  }
+
+  /** 打开已删除文件列表，可进入历史面板恢复最后一个版本。 */
+  openDeletedFiles(): void {
+    if (!this.vdk || !this.subkeys) {
+      new Notice('obsremote: 请先解锁 vault');
+      return;
+    }
+    const engine = this.buildEngine();
+    new DeletedFilesModal(this.app, {
+      engine,
+      onOpenHistory: (fileId, title) => this.openHistoryModal(fileId, title, undefined),
+    }).open();
   }
 
   /** 手动同步：自动同步开启时走调度器（单飞），关闭时按 M2 的方式跑一轮。 */
