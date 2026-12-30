@@ -201,7 +201,7 @@ func TestRunGcAndUsage(t *testing.T) {
 	if code := Run([]string{"gc", "-config", cfgPath}, &out, &errBuf); code != 0 {
 		t.Fatalf("gc exit = %d stderr = %s", code, errBuf.String())
 	}
-	if out.String() != "revisions=0 revision_parents=0 revision_chunks=0 blobs=0 events=0 blob_files_deleted=0 blob_file_errors=0\n" {
+	if out.String() != "revisions=0 revision_parents=0 revision_chunks=0 blobs=0 events=0 doc_updates=0 doc_snapshots=0 blob_files_deleted=0 blob_file_errors=0\n" {
 		t.Fatalf("gc stdout = %q", out.String())
 	}
 
@@ -213,7 +213,7 @@ func TestRunGcAndUsage(t *testing.T) {
 		"-events-retention-days", "0", "-max-events-per-vault", "100"}, &out, &errBuf); code != 0 {
 		t.Fatalf("gc with flags exit = %d stderr = %s", code, errBuf.String())
 	}
-	if out.String() != "revisions=0 revision_parents=0 revision_chunks=0 blobs=0 events=0 blob_files_deleted=0 blob_file_errors=0\n" {
+	if out.String() != "revisions=0 revision_parents=0 revision_chunks=0 blobs=0 events=0 doc_updates=0 doc_snapshots=0 blob_files_deleted=0 blob_file_errors=0\n" {
 		t.Fatalf("gc with flags stdout = %q", out.String())
 	}
 

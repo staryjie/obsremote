@@ -86,6 +86,7 @@ func main() {
 			WindowDays:          cfg.Retention.WindowDays,
 			MaxRevisionsPerFile: cfg.Retention.MaxRevisionsPerFile,
 			BlobGraceHours:      cfg.Retention.BlobGraceHours,
+			DocGraceHours:       cfg.Retention.DocGraceHours,
 		},
 		EventsPolicy: store.EventsPolicy{
 			RetentionDays:     cfg.Events.RetentionDays,
@@ -106,6 +107,7 @@ func main() {
 		WindowDays:          cfg.Retention.WindowDays,
 		MaxRevisionsPerFile: cfg.Retention.MaxRevisionsPerFile,
 		BlobGraceHours:      cfg.Retention.BlobGraceHours,
+		DocGraceHours:       cfg.Retention.DocGraceHours,
 	}
 	eventsPolicy := store.EventsPolicy{
 		RetentionDays:     cfg.Events.RetentionDays,

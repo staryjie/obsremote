@@ -555,6 +555,7 @@ async function runGC() {
     const fields = [
       ['修订', res.revisions], ['父子边', res.revisionParents], ['分块关联', res.revisionChunks],
       ['blob 元数据', res.blobs], ['事件', res.events],
+      ['文档更新', res.docUpdates], ['文档快照', res.docSnapshots],
       ['删除密文件', res.blobFilesDeleted], ['删除失败', res.blobFileErrors],
     ];
     $('#gc-result').replaceChildren(...fields.map(([label, value]) => h('div', { text: `${label}: ${value}` })));

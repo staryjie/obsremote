@@ -256,7 +256,7 @@ CREATE TABLE doc_snapshots (
 - **删除**与**回滚**都是“新修订”：删除 = manifest 内 `deleted:true`；回滚 = 用旧修订内容重新提交新修订（`parents=[当前 head]`）。服务端不理解语义，只存 DAG。
 - 多父节点（`revision_parents` 多行）表示一次合并提交。
 - `seq` 全局单调递增，作为客户端游标与事件顺序。
-- 迁移清单：`0001_init.sql`（上表主体）→ `0002_revision_chunks.sql`（CDC 分块）→ `0003_crdt.sql`（`doc_updates`/`doc_snapshots`/`events.update_id`）；`doc_updates`/`doc_snapshots` 的 blob 计入 `blobs.refcount`，`DeleteVault` 同步清理，GC 不自动清理这两张表（见 crdt-design D8）。
+- 迁移清单：`0001_init.sql`（上表主体）→ `0002_revision_chunks.sql`（CDC 分块）→ `0003_crdt.sql`（`doc_updates`/`doc_snapshots`/`events.update_id`）→ `0004_vault_name.sql`；`doc_updates`/`doc_snapshots` 的 blob 计入 `blobs.refcount`，`DeleteVault` 同步清理；GC 按每文件最新快照的 `covered_seq` 与 `retention.doc_grace_hours`（默认 24h）清理已被覆盖且超宽限期的更新与旧快照（见 crdt-design D8）。
 
 ### 4.2 Blob 存储布局
 ```

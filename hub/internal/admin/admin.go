@@ -142,6 +142,7 @@ func runGC(args []string, stdout, stderr io.Writer) int {
 	maxRevisions := fs.Int("max-revisions-per-file", 0, "每文件最多保留的历史修订数（0=用配置，负数=不限制）")
 	eventsRetention := fs.Int("events-retention-days", 0, "事件保留天数（0=用配置，负数=不限制）")
 	maxEvents := fs.Int("max-events-per-vault", 0, "每 vault 事件数上限（0=用配置，负数=不限制）")
+	docGrace := fs.Int("doc-grace-hours", 0, "CRDT 文档层清理宽限期小时数（0=用配置，负数=不清理）")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -155,12 +156,16 @@ func runGC(args []string, stdout, stderr io.Writer) int {
 		WindowDays:          cfg.Retention.WindowDays,
 		MaxRevisionsPerFile: cfg.Retention.MaxRevisionsPerFile,
 		BlobGraceHours:      cfg.Retention.BlobGraceHours,
+		DocGraceHours:       cfg.Retention.DocGraceHours,
 	}
 	if *windowDays != 0 {
 		retention.WindowDays = *windowDays
 	}
 	if *maxRevisions != 0 {
 		retention.MaxRevisionsPerFile = *maxRevisions
+	}
+	if *docGrace != 0 {
+		retention.DocGraceHours = *docGrace
 	}
 	events := store.EventsPolicy{
 		RetentionDays:     cfg.Events.RetentionDays,
@@ -191,8 +196,8 @@ func runGC(args []string, stdout, stderr io.Writer) int {
 		}
 		removed++
 	}
-	fmt.Fprintf(stdout, "revisions=%d revision_parents=%d revision_chunks=%d blobs=%d events=%d blob_files_deleted=%d blob_file_errors=%d\n",
-		counts.Revisions, counts.RevisionParents, counts.RevisionChunks, counts.Blobs, counts.Events, removed, failed)
+	fmt.Fprintf(stdout, "revisions=%d revision_parents=%d revision_chunks=%d blobs=%d events=%d doc_updates=%d doc_snapshots=%d blob_files_deleted=%d blob_file_errors=%d\n",
+		counts.Revisions, counts.RevisionParents, counts.RevisionChunks, counts.Blobs, counts.Events, counts.DocUpdates, counts.DocSnapshots, removed, failed)
 	return 0
 }
 

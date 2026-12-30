@@ -622,6 +622,8 @@ func (d Deps) handleAdminGC(c *gin.Context) {
 		"revisionChunks":   counts.RevisionChunks,
 		"blobs":            counts.Blobs,
 		"events":           counts.Events,
+		"docUpdates":       counts.DocUpdates,
+		"docSnapshots":     counts.DocSnapshots,
 		"blobFilesDeleted": removed,
 		"blobFileErrors":   failed,
 	})

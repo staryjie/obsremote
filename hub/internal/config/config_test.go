@@ -17,6 +17,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Retention.BlobGraceHours != 24 {
 		t.Fatalf("blob grace hours = %d, want 24", cfg.Retention.BlobGraceHours)
 	}
+	if cfg.Retention.DocGraceHours != 24 {
+		t.Fatalf("doc grace hours = %d, want 24", cfg.Retention.DocGraceHours)
+	}
 	if cfg.Limits.MaxBlobBytes != 512*1024*1024 {
 		t.Fatalf("max blob bytes = %d", cfg.Limits.MaxBlobBytes)
 	}
@@ -25,7 +28,7 @@ func TestLoadDefaults(t *testing.T) {
 func TestLoadFileOverridesBlobGraceHours(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
-	if err := os.WriteFile(path, []byte("retention:\n  blob_grace_hours: 6\n  window_days: 7\nlimits:\n  max_blob_bytes: 1024\n"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte("retention:\n  blob_grace_hours: 6\n  doc_grace_hours: 12\n  window_days: 7\nlimits:\n  max_blob_bytes: 1024\n"), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 	cfg, err := Load(path)
@@ -34,6 +37,9 @@ func TestLoadFileOverridesBlobGraceHours(t *testing.T) {
 	}
 	if cfg.Retention.BlobGraceHours != 6 || cfg.Retention.WindowDays != 7 {
 		t.Fatalf("retention = %+v", cfg.Retention)
+	}
+	if cfg.Retention.DocGraceHours != 12 {
+		t.Fatalf("doc grace hours = %d, want 12", cfg.Retention.DocGraceHours)
 	}
 	if cfg.Retention.MaxRevisionsPerFile != 50 {
 		t.Fatalf("max revisions default lost: %+v", cfg.Retention)

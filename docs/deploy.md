@@ -86,7 +86,7 @@ docker compose exec hub obsremote-hub admin device list  [-vault <vault_id>]
 docker compose exec hub obsremote-hub admin device revoke -device-id <device_id>
 docker compose exec hub obsremote-hub admin vault delete -vault <vault_id> -yes   # 同时删除数据库记录与该 vault 的密文目录 data/blobs/<vault_id>
 docker compose exec hub obsremote-hub admin gc [-window-days N] [-max-revisions-per-file N] \
-    [-events-retention-days N] [-max-events-per-vault N]
+    [-events-retention-days N] [-max-events-per-vault N] [-doc-grace-hours N]
 ```
 
 - 配对码一次性使用；过期或已用后重新签发即可。
@@ -195,7 +195,7 @@ curl -fsS http://127.0.0.1:8787/readyz
 
 - `/healthz`：进程存活；`/readyz`：数据库可连通（compose healthcheck 每 30 秒检查 `/readyz`，连续 3 次失败后容器标记为不健康）。
 - `docker compose logs -f hub`；日志用 `json-file` 轮转（`max-size 10m`、`max-file 3`）。
-- 每日自动 GC 在 hub 进程内运行（过期修订、孤儿 blob、过期事件）；也可以手动执行 `docker compose exec hub obsremote-hub admin gc`。
+- 每日自动 GC 在 hub 进程内运行（过期修订、孤儿 blob、过期事件、CRDT 文档层按 `retention.doc_grace_hours` 默认 24 小时清理）；也可以手动执行 `docker compose exec hub obsremote-hub admin gc`。`-doc-grace-hours` 传 0 表示使用配置值、传负数表示本次不清理文档层。
 - 定期做恢复演练：把备份恢复到一个临时数据目录/临时容器验证可读，再依赖它作为灾备依据。
 
 ## 11. 从旧版命名卷（hub-data）迁移

@@ -16,7 +16,7 @@ import {
   type CrdtHubApi,
   type CrdtSettings,
 } from '../src/crdt/coordinator';
-import { docText, newDocFromBytes } from '../src/crdt/doc';
+import { applyTextChanges, diffTextToOps, docText, encodeFullState, newDocFromBytes } from '../src/crdt/doc';
 import { loadCrdtIndex } from '../src/crdt/store';
 import type { FileState } from '../src/sync/state';
 import type { DirEntry, VaultIo } from '../src/sync/vaultIo';
@@ -442,6 +442,44 @@ describe('CrdtCoordinator（M8 §5）', () => {
     expect(index!.files['file-1'].bytesSinceSnapshot).toBe(0);
     const snapshotText = docText(newDocFromBytes(await plainOf(d, doc.snapshot!.blobId)));
     expect(snapshotText).toBe(big);
+  });
+
+  it('本地游标落后于最新快照（服务端已裁剪更新）时用最新快照补齐', async () => {
+    const d = await makeDevice();
+    d.io.put('notes/a.md', 'base');
+    track(d.engine, 'file-1', 'notes/a.md');
+    await d.coordinator.pullAll();
+    const before = await loadCrdtIndex(d.io, VAULT_DIR, VAULT_ID);
+    expect(before!.files['file-1'].cursor).toBe(0);
+
+    // 模拟其他设备推进文档并提交快照，随后服务端 GC 裁掉快照覆盖的旧 updates。
+    const live = (d.coordinator as unknown as { docs: Map<string, import('yjs').Doc> }).docs.get('file-1');
+    expect(live).toBeDefined();
+    const snapDoc = newDocFromBytes(encodeFullState(live!));
+    applyTextChanges(snapDoc, diffTextToOps(docText(snapDoc), 'base\nremote line'), 'remote-test');
+    const snapPlain = encodeFullState(snapDoc);
+    const snapBlobId = await blobIdFor(snapPlain, d.subkeys.blobIdKey);
+    const frame = await encryptBlob(snapPlain, d.subkeys.contentKey, aadFor('blob', VAULT_ID, snapBlobId));
+    d.hub.blobs.set(snapBlobId, frame);
+    await d.hub.putDocSnapshot(VAULT_ID, 'file-1', {
+      snapshotId: 'snap-advanced',
+      blobId: snapBlobId,
+      coveredSeq: 7,
+      ciphertextBytes: frame.length,
+    });
+    d.hub.doc('file-1').updates.length = 0;
+
+    await d.coordinator.pull('file-1');
+    expect(await d.coordinator.boundText('file-1')).toBe('base\nremote line');
+    expect(d.io.text('notes/a.md')).toBe('base\nremote line');
+    const index = await loadCrdtIndex(d.io, VAULT_DIR, VAULT_ID);
+    expect(index!.files['file-1']).toMatchObject({
+      cursor: 7,
+      snapshotId: 'snap-advanced',
+      coveredSeq: 7,
+      updatesSinceSnapshot: 0,
+      bytesSinceSnapshot: 0,
+    });
   });
 
   it('onFileDeleted 停止后续拉取；index 保留', async () => {

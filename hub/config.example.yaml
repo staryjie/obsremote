@@ -9,6 +9,9 @@ retention:
   max_revisions_per_file: 50
   # 孤儿 blob（无引用）保护小时数：创建时间晚于 now-grace 的不删。
   blob_grace_hours: 24
+  # CRDT 文档层清理宽限期小时数（<=0 表示不清理）：每个文件保留最新快照，
+  # 已被最新快照覆盖且创建时间早于 now-grace 的 doc_updates 与旧 doc_snapshots 会被每日 GC 删除。
+  doc_grace_hours: 24
 events:
   # 同步事件保留天数。
   retention_days: 7

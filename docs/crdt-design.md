@@ -255,7 +255,7 @@ ALTER TABLE events ADD COLUMN update_id TEXT;
 ## 7. 已知限制与不在本期做的事
 
 - 历史与回滚的粒度仍是「物化修订快照」，不是每次字符编辑；协同不改变 M5 的展示与恢复语义（只是恢复走 CRDT 替换文本）。
-- `doc_updates` / `doc_snapshots` **不自动清理**（D8）；长期使用会增长，后续版本可按 `coveredSeq` 裁剪并设宽限期。blob 引用计数已计入，不会被 GC 误删。
+- `doc_updates` / `doc_snapshots` 的清理已实现（D8）：每日 GC 对每个文件保留最新快照，删除 `seq <= 最新快照 covered_seq` 且 `created_at` 早于 `now - retention.doc_grace_hours`（默认 24h）的更新与超宽限期的旧快照；引用计数在裁剪之后重算。游标落后于最新快照的设备在 `pull` 时先用最新快照补齐再拉取后续更新。
 - 二进制文件、非 `.md` 文件不参与 CRDT；协同关闭时回到 M4 的文件级冲突合并（可能产生冲突副本）。
 - 外部工具修改按行级 diff 转 update（`node-diff3 diffIndices`），粒度到行/字符区间，不保留工具级编辑轨迹；大文件 diff 的耗时与 `Y.Text` 单事务应用的内存需在验收中观察。
 - 乱序/损坏 update 会使该文件停止收敛（Yjs 依赖因果链，不跳过），只能等待修复或关闭协同；本期不做「从快照重置」命令。
@@ -273,7 +273,7 @@ ALTER TABLE events ADD COLUMN update_id TEXT;
 | D5 | 快照阈值 | 自上次快照 ≥ 64 条 update 或 ≥ 512 KiB 明文累计；成功后计数清零 | 只按条数（阈值 32）：大 update 可能长期不压缩 |
 | D6 | 上传去抖 | 本地变化 300 ms；编辑器保存/切文件/解锁时立即 flush；物化修订在上次变化 3 s 后 | 立即上传：请求多；只在保存时上传：实时性差 |
 | D7 | 删除/恢复语义 | 删除：保留 doc 数据、停止拉取；恢复：`replaceDocText` 产生 update，所有设备收敛恢复文本 | 删除时清除 doc：不可逆、且与「保留数据」精神不符 |
-| D8 | doc 历史保留 | M8 不清理 `doc_updates/doc_snapshots`（仅 GC 重置 blob 引用），列为已知限制 | 按 `coveredSeq` 裁剪 + 宽限期 24 h：留到后续版本 |
+| D8 | doc 历史保留 | M8 初版不清理；已实现：按每文件最新快照 `covered_seq` 裁剪 + `retention.doc_grace_hours`（默认 24 h）宽限期，旧快照只留最新一个 |
 | D9 | 未开编辑器的远端更新 | 直接 `vaultIo.write` 写盘（按文本比较忽略回显）；已绑定编辑器时不写盘，交给 Obsidian 自动保存 | 无论是否绑定都写盘：与编辑器内容双重写入，风险大 |
 | D10 | 加密与存储 | 复用现有 blob 帧与 AAD（role=blob）、`blobId=blobIdFor(明文)`、现有 blob 存储与 GC；不新增密钥/端点 | 新增 role/AAD 变体：协议更复杂，没有收益 |
 
@@ -284,7 +284,7 @@ ALTER TABLE events ADD COLUMN update_id TEXT;
 - 分支 `feature/m8-crdt`；提交 `b6d711f feat(m8): S1 文档协同数据模型…`、`f1ecb12 feat(m8): S2 文档协同 HTTP 端点与 doc_update 广播`。
 - 迁移 `0003_crdt.sql` 与设计一致；`events.update_id` 可空列；`doc_updates.seq` 复用 events 自增 seq 保持事件顺序与游标一致。
 - 实现差异：
-  - `GC` 只重置 `blobs.refcount`（含 doc 两张表），**不删除也不统计** `doc_updates`/`doc_snapshots`（D8 不裁剪）；`admin gc` 输出保持原字段，`admin vault delete` 与 `/admin` 删除结果新增 `docUpdates`/`docSnapshots` 计数。
+  - `GC` 只重置 `blobs.refcount`（含 doc 两张表）；文档层清理为后续补做，见 S8；`admin vault delete` 与 `/admin` 删除结果新增 `docUpdates`/`docSnapshots` 计数。
   - 备份 schema 版本测试由 2 更新为 3。
   - `doc_update` 事件在 WS 复用 `type:"revision"` 帧并带 `kind` 与 `updateId`；`GET /events` 的 `doc_update` 事件带 `updateId`（`revId` 为空）。
 - 测试：`go test ./... -count=1` 全部通过（新增 `store_crdt_test.go` 6 项、`httpapi/docs_test.go` 3 项；httpapi 约 4.5s）；`go vet` 无告警。
@@ -309,4 +309,12 @@ ALTER TABLE events ADD COLUMN update_id TEXT;
 ### S7（端到端验收与合并）
 
 - 真实 Hub（`.dev/bin/obsremote-hub.exe`，127.0.0.1:18794）+ Node 假 vault 验收脚本 `.dev/crdt-acceptance.ts`（打包为 `.dev/crdt-acceptance.cjs`）：A 种入 `line1\nline2\nline3\n`，B 同步；两端并发改不同行后经 `pull` 收敛为 `line1\nline2-A\nline3-B\n`；A 连做 70 次小更新触发快照（`getDocInfo.latestSnapshot.coveredSeq=3`）；新设备 C 空 vault 同步后从快照 + updates 还原完整文本；`onRestoreHistory(fileId, 'line1\nline2-old\nline3\n')` 后双方收敛且 B 磁盘文件写入恢复文本。结果 `ALL CRDT ACCEPTANCE PASSED`。
-- 已知限制（§7）：`doc_updates/doc_snapshots` 暂不清理、历史仍是物化快照、无多人光标 UI、纯文本 `.md` 之外不参与协同。
+- 已知限制（§7）：历史仍是物化快照、无多人光标 UI、纯文本 `.md` 之外不参与协同。
+
+### S8（CRDT 文档层清理，2026-12-31）
+
+- 配置：`retention.doc_grace_hours`（默认 24；`<=0` 表示不清理）；`RetentionPolicy.DocGraceHours`、`GCCounts.DocUpdates/DocSnapshots`。
+- `store/store_gc.go`：在删除过期 revision_chunks 之后、重算 `blobs.refcount` 之前，对每个 `(vault_id, file_id)` 取最新快照（`covered_seq DESC, created_at DESC, snapshot_id DESC`）：删除 `doc_updates` 中 `seq <= covered_seq AND created_at < cutoff`，删除 `doc_snapshots` 中 `snapshot_id <> 最新 AND created_at < cutoff`。
+- `admin gc` 新增 `-doc-grace-hours N`（0=用配置，负数=不清理），输出增加 `doc_updates=`、`doc_snapshots=`；`/admin/api/gc` JSON 增加 `docUpdates`、`docSnapshots`；Web 管理界面 GC 结果表格显示这两项。
+- 插件 `crdt/coordinator.ts pull()`：先 `getDocInfo`，若本地 `entry.cursor < latestSnapshot.coveredSeq` 则取快照（`fetchPlain`）并 `applyUpdateBytes` 重置本地文档、游标与快照计数，再从新游标拉更新；未知文档（404）直接返回。
+- 测试：`store/store_crdt_test.go` 新增 `TestGCDocLayerPruneKeepsLatestSnapshot`（宽限期 0 不清理；24h 后统计与保留集合）；`tests/crdt-coordinator.test.ts` 新增「本地游标落后于最新快照时用最新快照补齐」。

@@ -497,6 +497,29 @@ export class CrdtCoordinator {
     if (!entry) return;
 
     const beforeText = docText(doc);
+
+    // 服务端 GC 可能已裁剪掉旧的 doc_updates（D8）：若本地游标落后于最新快照的
+    // coveredSeq，先把最新快照的完整状态合并进来（保留本地尚未上传的改动），
+    // 再把游标推进到 coveredSeq，避免从被裁剪区间开始拉取。
+    let info: DocInfo;
+    try {
+      info = await this.opts.api.getDocInfo(this.opts.vaultId, fileId);
+    } catch (error) {
+      if (isNotFound(error)) return;
+      throw error;
+    }
+    const latest = info.latestSnapshot;
+    if (latest && entry.cursor < latest.coveredSeq) {
+      const snapshotPlain = await this.fetchPlain(latest.blobId);
+      applyUpdateBytes(doc, snapshotPlain, REMOTE_ORIGIN);
+      entry.cursor = latest.coveredSeq;
+      entry.snapshotId = latest.snapshotId;
+      entry.coveredSeq = latest.coveredSeq;
+      entry.updatesSinceSnapshot = 0;
+      entry.bytesSinceSnapshot = 0;
+      await this.persistEntry(fileId);
+    }
+
     const { cursor } = await this.pullUpdatesInto(fileId, doc, entry.cursor);
     entry.cursor = Math.max(entry.cursor, cursor);
     await this.persistEntry(fileId);

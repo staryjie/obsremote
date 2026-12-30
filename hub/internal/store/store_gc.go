@@ -13,6 +13,9 @@ import (
 // 列表供调用方清理磁盘密文（本方法不触碰文件系统）。
 // 保护期避免删掉“已上传、修订尚未提交”的 blob（每日 GC 与上传并发时）。
 // 事件先按 RetentionDays 删过期行，再按 MaxEventsPerVault 每 vault 只保留最新若干条。
+// CRDT 文档层（D8）：对每个文件保留最新快照；删除已被最新快照覆盖（seq <= covered_seq）
+// 且创建时间早于 now-doc_grace 的 doc_updates，以及超过宽限期的旧 doc_snapshots。
+// 被删除行占用的 blob 在随后的 refcount 重算中变为孤儿，按 blob 保护期另行清理。
 func (s *Store) GC(nowMs int64, retention RetentionPolicy, events EventsPolicy) (GCCounts, []DeletedBlob, error) {
 	var c GCCounts
 	tx, err := s.db.Begin()
@@ -117,6 +120,63 @@ func (s *Store) GC(nowMs int64, retention RetentionPolicy, events EventsPolicy) 
 	}
 	if c.RevisionChunks, err = res.RowsAffected(); err != nil {
 		return c, nil, fmt.Errorf("gc delete revision chunks: %w", err)
+	}
+
+	if retention.DocGraceHours > 0 {
+		docCutoff := nowMs - int64(retention.DocGraceHours)*int64(time.Hour/time.Millisecond)
+		snapRows, err := tx.Query(`SELECT vault_id, file_id, snapshot_id, covered_seq FROM doc_snapshots s
+			WHERE NOT EXISTS (
+				SELECT 1 FROM doc_snapshots s2
+				WHERE s2.vault_id = s.vault_id AND s2.file_id = s.file_id
+				  AND (s2.covered_seq > s.covered_seq
+				    OR (s2.covered_seq = s.covered_seq AND s2.created_at > s.created_at)
+				    OR (s2.covered_seq = s.covered_seq AND s2.created_at = s.created_at AND s2.snapshot_id > s.snapshot_id))
+			)`)
+		if err != nil {
+			return c, nil, fmt.Errorf("gc read latest doc snapshots: %w", err)
+		}
+		type latestSnap struct {
+			vaultID, fileID, snapshotID string
+			coveredSeq                  int64
+		}
+		var snaps []latestSnap
+		for snapRows.Next() {
+			var ls latestSnap
+			if err := snapRows.Scan(&ls.vaultID, &ls.fileID, &ls.snapshotID, &ls.coveredSeq); err != nil {
+				_ = snapRows.Close()
+				return c, nil, fmt.Errorf("gc scan latest doc snapshot: %w", err)
+			}
+			snaps = append(snaps, ls)
+		}
+		if err := snapRows.Err(); err != nil {
+			_ = snapRows.Close()
+			return c, nil, fmt.Errorf("gc read latest doc snapshots: %w", err)
+		}
+		_ = snapRows.Close()
+		for _, ls := range snaps {
+			delUpdates, err := tx.Exec(`DELETE FROM doc_updates
+				WHERE vault_id = ? AND file_id = ? AND seq <= ? AND created_at < ?`,
+				ls.vaultID, ls.fileID, ls.coveredSeq, docCutoff)
+			if err != nil {
+				return c, nil, fmt.Errorf("gc delete doc updates: %w", err)
+			}
+			nUpdates, err := delUpdates.RowsAffected()
+			if err != nil {
+				return c, nil, fmt.Errorf("gc delete doc updates: %w", err)
+			}
+			c.DocUpdates += nUpdates
+			delSnaps, err := tx.Exec(`DELETE FROM doc_snapshots
+				WHERE vault_id = ? AND file_id = ? AND snapshot_id <> ? AND created_at < ?`,
+				ls.vaultID, ls.fileID, ls.snapshotID, docCutoff)
+			if err != nil {
+				return c, nil, fmt.Errorf("gc delete doc snapshots: %w", err)
+			}
+			if n, err := delSnaps.RowsAffected(); err == nil {
+				c.DocSnapshots += n
+			} else {
+				return c, nil, fmt.Errorf("gc delete doc snapshots: %w", err)
+			}
+		}
 	}
 
 	if _, err := tx.Exec(`UPDATE blobs SET refcount =

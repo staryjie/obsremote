@@ -281,3 +281,104 @@ func TestGCAccountsDocBlobRefcountsAndDeleteVault(t *testing.T) {
 		t.Fatalf("doc rows after DeleteVault = %d, want 0", left)
 	}
 }
+
+func TestGCDocLayerPruneKeepsLatestSnapshot(t *testing.T) {
+	st, _ := openTemp(t)
+	defer func() { _ = st.Close() }()
+	t0 := int64(1_700_000_000_000)
+	const hour = int64(3_600_000)
+	const halfHour = int64(1_800_000)
+	seedFileRow(t, st, "v1", "f1", t0)
+	seedFileRow(t, st, "v1", "f2", t0)
+	for _, id := range []string{"s0-blob", "s1-blob", "s2-blob", "u1-blob", "u2-blob", "u3-blob", "u4-blob", "f2-snap-blob"} {
+		seedGCBlob(t, st, id, "v1", 0)
+	}
+	if err := st.InitDocSnapshot("v1", "f1", "d1", DocSnapshotInput{SnapshotID: "s0", BlobID: "s0-blob", CoveredSeq: 0, CiphertextBytes: 1}, t0); err != nil {
+		t.Fatalf("init f1 snapshot: %v", err)
+	}
+	if err := st.InitDocSnapshot("v1", "f2", "d1", DocSnapshotInput{SnapshotID: "f2-s0", BlobID: "f2-snap-blob", CoveredSeq: 0, CiphertextBytes: 1}, t0); err != nil {
+		t.Fatalf("init f2 snapshot: %v", err)
+	}
+	if _, _, err := st.AppendDocUpdate("v1", "f1", "d1", DocUpdateInput{UpdateID: "u1", BlobID: "u1-blob", CiphertextBytes: 1}, t0+hour); err != nil {
+		t.Fatalf("append u1: %v", err)
+	}
+	seq2, _, err := st.AppendDocUpdate("v1", "f1", "d1", DocUpdateInput{UpdateID: "u2", BlobID: "u2-blob", CiphertextBytes: 1}, t0+2*hour)
+	if err != nil {
+		t.Fatalf("append u2: %v", err)
+	}
+	if err := st.AddDocSnapshot("v1", "f1", "d1", DocSnapshotInput{SnapshotID: "s1", BlobID: "s1-blob", CoveredSeq: seq2, CiphertextBytes: 1}, t0+2*hour+halfHour); err != nil {
+		t.Fatalf("add s1: %v", err)
+	}
+	seq3, _, err := st.AppendDocUpdate("v1", "f1", "d1", DocUpdateInput{UpdateID: "u3", BlobID: "u3-blob", CiphertextBytes: 1}, t0+3*hour)
+	if err != nil {
+		t.Fatalf("append u3: %v", err)
+	}
+	if err := st.AddDocSnapshot("v1", "f1", "d1", DocSnapshotInput{SnapshotID: "s2", BlobID: "s2-blob", CoveredSeq: seq3, CiphertextBytes: 1}, t0+3*hour+halfHour); err != nil {
+		t.Fatalf("add s2: %v", err)
+	}
+	if _, _, err := st.AppendDocUpdate("v1", "f1", "d1", DocUpdateInput{UpdateID: "u4", BlobID: "u4-blob", CiphertextBytes: 1}, t0+30*hour); err != nil {
+		t.Fatalf("append u4: %v", err)
+	}
+	now := t0 + 50*hour
+	baseRetention := RetentionPolicy{WindowDays: 30, MaxRevisionsPerFile: 50, BlobGraceHours: 1}
+
+	// DocGraceHours <= 0 时不做文档层清理。
+	noDoc, noDocDeleted, err := st.GC(now, baseRetention, EventsPolicy{})
+	if err != nil {
+		t.Fatalf("gc with doc grace 0: %v", err)
+	}
+	if noDoc.DocUpdates != 0 || noDoc.DocSnapshots != 0 || len(noDocDeleted) != 0 {
+		t.Fatalf("gc with doc grace 0 = %+v deleted=%v, want no doc pruning", noDoc, noDocDeleted)
+	}
+
+	prune := baseRetention
+	prune.DocGraceHours = 24
+	counts, deleted, err := st.GC(now, prune, EventsPolicy{})
+	if err != nil {
+		t.Fatalf("gc with doc grace 24: %v", err)
+	}
+	if counts.DocUpdates != 3 || counts.DocSnapshots != 2 {
+		t.Fatalf("doc counts = %+v, want DocUpdates=3 DocSnapshots=2", counts)
+	}
+	// 被裁掉的 update/快照占用的 blob 变孤儿并按 blob 保护期删除；保留行引用的 blob 保持 refcount=1。
+	deletedIDs := make(map[string]bool)
+	for _, b := range deleted {
+		deletedIDs[b.BlobID] = true
+	}
+	for _, id := range []string{"s0-blob", "s1-blob", "u1-blob", "u2-blob", "u3-blob"} {
+		if !deletedIDs[id] {
+			t.Fatalf("orphan blob %q not deleted; deleted=%v", id, deleted)
+		}
+	}
+	for _, id := range []string{"s2-blob", "u4-blob", "f2-snap-blob"} {
+		if deletedIDs[id] {
+			t.Fatalf("referenced blob %q was deleted", id)
+		}
+		var refcount int
+		if err := st.db.QueryRow(`SELECT refcount FROM blobs WHERE blob_id = ?`, id).Scan(&refcount); err != nil || refcount != 1 {
+			t.Fatalf("%s refcount = (%d, %v), want 1", id, refcount, err)
+		}
+	}
+
+	var f1Updates, f1Snaps, totalSnaps int
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM doc_updates WHERE vault_id = 'v1' AND file_id = 'f1'`).Scan(&f1Updates); err != nil {
+		t.Fatalf("count f1 updates: %v", err)
+	}
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM doc_snapshots WHERE vault_id = 'v1' AND file_id = 'f1'`).Scan(&f1Snaps); err != nil {
+		t.Fatalf("count f1 snapshots: %v", err)
+	}
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM doc_snapshots`).Scan(&totalSnaps); err != nil {
+		t.Fatalf("count snapshots: %v", err)
+	}
+	if f1Updates != 1 || f1Snaps != 1 || totalSnaps != 2 {
+		t.Fatalf("remaining rows = updates(f1)=%d snaps(f1)=%d totalSnaps=%d, want 1/1/2", f1Updates, f1Snaps, totalSnaps)
+	}
+	_, latest, initialized, err := st.GetDocInfo("v1", "f1")
+	if err != nil || !initialized || latest == nil || latest.SnapshotID != "s2" || latest.CoveredSeq != seq3 {
+		t.Fatalf("latest snapshot after gc = (%+v, %v)", latest, err)
+	}
+	_, latest2, _, err := st.GetDocInfo("v1", "f2")
+	if err != nil || latest2 == nil || latest2.SnapshotID != "f2-s0" {
+		t.Fatalf("f2 snapshot after gc = (%+v, %v), want kept latest", latest2, err)
+	}
+}

@@ -452,10 +452,13 @@ const dayMillis = int64(24 * time.Hour / time.Millisecond)
 // RetentionPolicy 描述修订保留策略（对应 config.retention）。
 // WindowDays/MaxRevisionsPerFile <= 0 表示该项不设限。
 // BlobGraceHours 是孤儿 blob（refcount=0）的保护小时数：创建时间晚于 now-grace 的不删。
+// DocGraceHours 是 CRDT 文档层清理宽限期（小时）：只删已被最新快照覆盖且早于 now-grace 的 doc_updates
+// 与超期的旧 doc_snapshots（每文件最新快照恒保留）；<= 0 表示不清理该文档层。
 type RetentionPolicy struct {
 	WindowDays          int
 	MaxRevisionsPerFile int
 	BlobGraceHours      int
+	DocGraceHours       int
 }
 
 // EventsPolicy 描述事件保留策略（对应 config.events）。<= 0 表示不设限。
@@ -471,4 +474,6 @@ type GCCounts struct {
 	RevisionChunks  int64
 	Blobs           int64
 	Events          int64
+	DocUpdates      int64
+	DocSnapshots    int64
 }
