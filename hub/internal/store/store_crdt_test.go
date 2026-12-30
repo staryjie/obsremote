@@ -265,7 +265,7 @@ func TestGCAccountsDocBlobRefcountsAndDeleteVault(t *testing.T) {
 		}
 	}
 
-	if err := st.CreateVault("v1", now); err != nil {
+	if err := st.CreateVault("v1", "", now); err != nil {
 		t.Fatalf("CreateVault: %v", err)
 	}
 	dc, err := st.DeleteVault("v1")

@@ -170,6 +170,7 @@ func (d Deps) registerAdmin(r *gin.Engine) {
 	adminProtected.GET("/status", d.handleAdminStatus)
 	adminProtected.GET("/vaults", d.handleAdminListVaults)
 	adminProtected.POST("/vaults", d.handleAdminCreateVault)
+	adminProtected.PATCH("/vaults/:vault_id", d.handleAdminRenameVault)
 	adminProtected.DELETE("/vaults/:vault_id", d.handleAdminDeleteVault)
 	adminProtected.POST("/vaults/:vault_id/pairings", d.handleAdminCreatePairing)
 	adminProtected.GET("/pairings", d.handleAdminListPairings)
@@ -285,6 +286,7 @@ func (d Deps) handleAdminListVaults(c *gin.Context) {
 	for _, it := range items {
 		out = append(out, gin.H{
 			"vaultId":         it.Vault.VaultID,
+			"name":            it.Vault.Name,
 			"createdAt":       time.UnixMilli(it.Vault.CreatedAt).UTC().Format(time.RFC3339),
 			"keySet":          it.Vault.HasKey(),
 			"devices":         it.Devices,
@@ -331,7 +333,8 @@ func (d Deps) handleAdminCreateVault(c *gin.Context) {
 		return
 	}
 	var req struct {
-		TTLSeconds int `json:"ttlSeconds"`
+		TTLSeconds int    `json:"ttlSeconds"`
+		Name       string `json:"name"`
 	}
 	// 允许空 body（使用配置默认 TTL）。
 	if c.Request.ContentLength != 0 {
@@ -345,9 +348,14 @@ func (d Deps) handleAdminCreateVault(c *gin.Context) {
 		abortJSON(c, http.StatusBadRequest, "invalid_request")
 		return
 	}
+	name, err := store.NormalizeVaultName(req.Name)
+	if err != nil {
+		abortJSON(c, http.StatusBadRequest, "invalid_request")
+		return
+	}
 	now := d.adminNow()
 	vaultID := uuid.NewString()
-	if err := d.Store.CreateVault(vaultID, now.UnixMilli()); err != nil {
+	if err := d.Store.CreateVault(vaultID, name, now.UnixMilli()); err != nil {
 		c.Error(err)
 		abortJSON(c, http.StatusInternalServerError, "internal")
 		return
@@ -360,8 +368,44 @@ func (d Deps) handleAdminCreateVault(c *gin.Context) {
 	}
 	c.JSON(http.StatusCreated, gin.H{
 		"vaultId":     vaultID,
+		"name":        name,
 		"pairingCode": code,
 		"expiresAt":   expiresAt.UTC().Format(time.RFC3339),
+	})
+}
+
+// handleAdminRenameVault 修改 vault 名称（PATCH /admin/api/vaults/:vault_id，body {"name": "..."}）。
+// 名称只做界面识别，协议与插件仍只用 vault_id；允许改名称为空串（清除名称）。
+func (d Deps) handleAdminRenameVault(c *gin.Context) {
+	if d.Store == nil {
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	vaultID := c.Param("vault_id")
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		abortJSON(c, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	name, err := store.NormalizeVaultName(req.Name)
+	if err != nil {
+		abortJSON(c, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	if err := d.Store.RenameVault(vaultID, name); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			abortJSON(c, http.StatusNotFound, "vault_not_found")
+			return
+		}
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"vaultId": vaultID,
+		"name":    name,
 	})
 }
 

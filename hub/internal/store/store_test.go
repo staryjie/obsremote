@@ -3,6 +3,7 @@ package store
 import (
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -26,7 +27,7 @@ func TestOpenIsIdempotent(t *testing.T) {
 		t.Fatalf("reopen: %v", err)
 	}
 	defer func() { _ = st2.Close() }()
-	if err := st2.CreateVault("v1", 1); err != nil {
+	if err := st2.CreateVault("v1", "", 1); err != nil {
 		t.Fatalf("create vault after reopen: %v", err)
 	}
 }
@@ -34,7 +35,7 @@ func TestOpenIsIdempotent(t *testing.T) {
 func TestVaultKeyWrittenOnce(t *testing.T) {
 	st, _ := openTemp(t)
 	defer func() { _ = st.Close() }()
-	if err := st.CreateVault("v", 100); err != nil {
+	if err := st.CreateVault("v", "", 100); err != nil {
 		t.Fatalf("create vault: %v", err)
 	}
 	salt := make([]byte, 16)
@@ -54,6 +55,67 @@ func TestVaultKeyWrittenOnce(t *testing.T) {
 	}
 	if err := st.SetVaultKey("missing", "argon2id13", 3, 262144, salt, wrapped, 1, 1); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing vault err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestVaultNameNormalize(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+		bad  bool
+	}{
+		{"", "", false},
+		{"   ", "", false},
+		{"  Aio 笔记库 ", "Aio 笔记库", false},
+		{strings.Repeat("库", 64), strings.Repeat("库", 64), false},
+		{strings.Repeat("库", 65), "", true},
+		{"bad\nname", "", true},
+		{"bad\x7fname", "", true},
+	}
+	for _, c := range cases {
+		got, err := NormalizeVaultName(c.raw)
+		if c.bad {
+			if !errors.Is(err, ErrInvalidVaultName) {
+				t.Fatalf("NormalizeVaultName(%q) err = %v, want ErrInvalidVaultName", c.raw, err)
+			}
+			continue
+		}
+		if err != nil || got != c.want {
+			t.Fatalf("NormalizeVaultName(%q) = (%q, %v), want (%q, nil)", c.raw, got, err, c.want)
+		}
+	}
+}
+
+func TestVaultNameCreateListRename(t *testing.T) {
+	st, _ := openTemp(t)
+	defer func() { _ = st.Close() }()
+	if err := st.CreateVault("v1", "Aio 笔记库", 100); err != nil {
+		t.Fatalf("create vault: %v", err)
+	}
+	v, err := st.GetVault("v1")
+	if err != nil || v.Name != "Aio 笔记库" {
+		t.Fatalf("GetVault = (%+v, %v)", v, err)
+	}
+	items, err := st.ListVaults(200)
+	if err != nil || len(items) != 1 || items[0].Vault.Name != "Aio 笔记库" {
+		t.Fatalf("ListVaults = (%+v, %v)", items, err)
+	}
+	if err := st.RenameVault("v1", "改名后"); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	v, err = st.GetVault("v1")
+	if err != nil || v.Name != "改名后" {
+		t.Fatalf("GetVault after rename = (%+v, %v)", v, err)
+	}
+	if err := st.RenameVault("v1", ""); err != nil {
+		t.Fatalf("clear name: %v", err)
+	}
+	v, err = st.GetVault("v1")
+	if err != nil || v.Name != "" {
+		t.Fatalf("GetVault after clear = (%+v, %v)", v, err)
+	}
+	if err := st.RenameVault("missing", "x"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("rename missing err = %v, want ErrNotFound", err)
 	}
 }
 
@@ -125,10 +187,10 @@ func TestListVaultsAndAdminLists(t *testing.T) {
 	st, _ := openTemp(t)
 	defer func() { _ = st.Close() }()
 	now := int64(10_000)
-	if err := st.CreateVault("v1", 100); err != nil {
+	if err := st.CreateVault("v1", "", 100); err != nil {
 		t.Fatalf("create v1: %v", err)
 	}
-	if err := st.CreateVault("v2", 200); err != nil {
+	if err := st.CreateVault("v2", "", 200); err != nil {
 		t.Fatalf("create v2: %v", err)
 	}
 	if err := st.SetVaultKey("v1", "argon2id13", 3, 262144, make([]byte, 16), make([]byte, 66), 1, 1); err != nil {
@@ -216,7 +278,7 @@ func TestListVaultsAndAdminLists(t *testing.T) {
 func TestDeleteVaultCascades(t *testing.T) {
 	st, _ := openTemp(t)
 	defer func() { _ = st.Close() }()
-	if err := st.CreateVault("v1", 100); err != nil {
+	if err := st.CreateVault("v1", "", 100); err != nil {
 		t.Fatalf("create vault: %v", err)
 	}
 	if err := st.CreatePairingCode([]byte("h1"), "v1", 1, 2); err != nil {
@@ -226,7 +288,7 @@ func TestDeleteVaultCascades(t *testing.T) {
 		t.Fatalf("create device: %v", err)
 	}
 	// 另建一个 vault，确认删除只影响目标 vault。
-	if err := st.CreateVault("v2", 200); err != nil {
+	if err := st.CreateVault("v2", "", 200); err != nil {
 		t.Fatalf("create v2: %v", err)
 	}
 	if err := st.CreateDevice("d2", "v2", []byte("t2"), 1); err != nil {

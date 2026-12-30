@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
 )
@@ -20,10 +21,11 @@ import (
 var migrationsFS embed.FS
 
 var (
-	ErrNotFound    = errors.New("not found")
-	ErrKeyExists   = errors.New("vault key already exists")
-	ErrInvalidCode = errors.New("invalid pairing code")
-	ErrCodeTaken   = errors.New("pairing code already exists")
+	ErrNotFound         = errors.New("not found")
+	ErrKeyExists        = errors.New("vault key already exists")
+	ErrInvalidCode      = errors.New("invalid pairing code")
+	ErrCodeTaken        = errors.New("pairing code already exists")
+	ErrInvalidVaultName = errors.New("invalid vault name")
 )
 
 type Store struct {
@@ -113,6 +115,7 @@ func (s *Store) migrate() error {
 
 type Vault struct {
 	VaultID    string
+	Name       string
 	CreatedAt  int64
 	KdfAlg     sql.NullString
 	KdfOps     sql.NullInt64
@@ -126,19 +129,49 @@ type Vault struct {
 // HasKey 报告 vault 是否已经存有数据密钥。
 func (v *Vault) HasKey() bool { return len(v.WrappedKey) > 0 }
 
-func (s *Store) CreateVault(vaultID string, createdAt int64) error {
-	_, err := s.db.Exec(`INSERT INTO vaults(vault_id, created_at) VALUES (?, ?)`, vaultID, createdAt)
+// vaultNameMaxRunes 限制 vault 名称长度：它只是管理界面的识别标签，不需要很长。
+const vaultNameMaxRunes = 64
+
+// NormalizeVaultName 校验并规整 vault 名称：去首尾空白、禁止控制字符、最长 64 个字符。
+// 名称是可选的识别标签，协议与插件仍只用 vault_id，因此允许为空串。
+func NormalizeVaultName(raw string) (string, error) {
+	name := strings.TrimSpace(raw)
+	if utf8.RuneCountInString(name) > vaultNameMaxRunes {
+		return "", ErrInvalidVaultName
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return "", ErrInvalidVaultName
+		}
+	}
+	return name, nil
+}
+
+// CreateVault 新建 vault；name 需已通过 NormalizeVaultName 规整（空串表示未命名）。
+func (s *Store) CreateVault(vaultID, name string, createdAt int64) error {
+	_, err := s.db.Exec(`INSERT INTO vaults(vault_id, name, created_at) VALUES (?, ?, ?)`, vaultID, name, createdAt)
 	if err != nil {
 		return fmt.Errorf("create vault: %w", err)
 	}
 	return nil
 }
 
+// RenameVault 修改 vault 名称；name 需已通过 NormalizeVaultName 规整。vault 不存在返回 ErrNotFound。
+func (s *Store) RenameVault(vaultID, name string) error {
+	if _, err := s.db.Exec(`UPDATE vaults SET name = ? WHERE vault_id = ?`, name, vaultID); err != nil {
+		return fmt.Errorf("rename vault: %w", err)
+	}
+	if _, err := s.GetVault(vaultID); err != nil {
+		return err
+	}
+	return nil
+}
+
 func (s *Store) GetVault(vaultID string) (*Vault, error) {
-	row := s.db.QueryRow(`SELECT vault_id, created_at, kdf_alg, kdf_ops, kdf_mem_kib, kdf_salt, wrapped_key, wrapped_ver, key_version
+	row := s.db.QueryRow(`SELECT vault_id, name, created_at, kdf_alg, kdf_ops, kdf_mem_kib, kdf_salt, wrapped_key, wrapped_ver, key_version
 		FROM vaults WHERE vault_id = ?`, vaultID)
 	v := &Vault{}
-	err := row.Scan(&v.VaultID, &v.CreatedAt, &v.KdfAlg, &v.KdfOps, &v.KdfMemKib, &v.KdfSalt, &v.WrappedKey, &v.WrappedVer, &v.KeyVersion)
+	err := row.Scan(&v.VaultID, &v.Name, &v.CreatedAt, &v.KdfAlg, &v.KdfOps, &v.KdfMemKib, &v.KdfSalt, &v.WrappedKey, &v.WrappedVer, &v.KeyVersion)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -264,7 +297,7 @@ type VaultSummary struct {
 
 // ListVaults 列出全部 vault 及设备/待用配对码数量（管理 CLI 用）。
 func (s *Store) ListVaults(nowMs int64) ([]VaultSummary, error) {
-	rows, err := s.db.Query(`SELECT v.vault_id, v.created_at, v.kdf_alg, v.kdf_ops, v.kdf_mem_kib, v.kdf_salt, v.wrapped_key,
+	rows, err := s.db.Query(`SELECT v.vault_id, v.name, v.created_at, v.kdf_alg, v.kdf_ops, v.kdf_mem_kib, v.kdf_salt, v.wrapped_key,
 		v.wrapped_ver, v.key_version,
 		(SELECT COUNT(*) FROM devices d WHERE d.vault_id = v.vault_id),
 		(SELECT COUNT(*) FROM devices d WHERE d.vault_id = v.vault_id AND d.revoked_at IS NULL),
@@ -277,7 +310,7 @@ func (s *Store) ListVaults(nowMs int64) ([]VaultSummary, error) {
 	var out []VaultSummary
 	for rows.Next() {
 		var it VaultSummary
-		if err := rows.Scan(&it.Vault.VaultID, &it.Vault.CreatedAt, &it.Vault.KdfAlg, &it.Vault.KdfOps, &it.Vault.KdfMemKib,
+		if err := rows.Scan(&it.Vault.VaultID, &it.Vault.Name, &it.Vault.CreatedAt, &it.Vault.KdfAlg, &it.Vault.KdfOps, &it.Vault.KdfMemKib,
 			&it.Vault.KdfSalt, &it.Vault.WrappedKey, &it.Vault.WrappedVer, &it.Vault.KeyVersion,
 			&it.Devices, &it.ActiveDevices, &it.PendingPairings); err != nil {
 			return nil, fmt.Errorf("scan vault: %w", err)

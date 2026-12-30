@@ -442,10 +442,11 @@ obsremote/
 - **HTTP**：Gin；中间件：请求 ID（`X-Request-Id` 透传/生成）、访问日志（zap 结构化：方法、路由模板、状态码、耗时、客户端 IP、请求 ID，**不记录**请求体、`Authorization` 与配对码）、panic 恢复、鉴权（Bearer）、限速、请求体大小上限（blob 上传，如 512 MiB 可配）。
 - **运维探针**：`/healthz` 存活（版本 + 协议版本，不依赖存储）；`/readyz` 就绪（检查 SQLite 连通，失败返回 503）。
 - **SQLite 驱动**：优先 `modernc.org/sqlite`（纯 Go，免 CGO，便于静态构建/Docker 小镜像）；如遇性能问题再评估 `mattn/go-sqlite3`。
-- **迁移**：`migrations/*.sql`，启动时检查版本并执行；`schema_migrations` 记录。当前迁移：`0001_init.sql`、`0002_revision_chunks.sql`、`0003_crdt.sql`。
+- **迁移**：`migrations/*.sql`，启动时检查版本并执行；`schema_migrations` 记录。当前迁移：`0001_init.sql`、`0002_revision_chunks.sql`、`0003_crdt.sql`、`0004_vault_name.sql`。
 - **管理 CLI**（同一二进制）：
-  - `obsremote-hub admin vault create [-ttl 秒]` → 输出 vault_id + 一次性配对码（TTL）
-  - `obsremote-hub admin vault list` → 各 vault 的密钥/设备/待用配对码计数
+  - `obsremote-hub admin vault create [-ttl 秒] [-name 名称]` → 输出 vault_id + name + 一次性配对码（TTL）
+  - `obsremote-hub admin vault list` → 各 vault 的名称/密钥/设备/待用配对码计数
+  - `obsremote-hub admin vault rename -vault <id> -name <名称>` → 修改或清空 vault 的识别名称（仅管理标签，协议与插件只认 vault_id）
   - `obsremote-hub admin vault delete -vault <id> -yes` → 删除 vault 及其密钥包裹、设备、配对码与同步记录（不带 `-yes` 拒绝执行；blob 磁盘文件待 M2 接入后另行清理）
   - `obsremote-hub admin pairing create -vault <id> [-ttl 秒]` → 新配对码
   - `obsremote-hub admin pairing list [-vault <id>]` → 配对码状态（active/used/expired）

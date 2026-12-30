@@ -20,7 +20,7 @@ import (
 	"obsremote/hub/internal/store"
 )
 
-const testSchemaVersion = 3
+const testSchemaVersion = 4
 
 func seedData(t *testing.T, dataDir string) (*store.Store, *blob.Store) {
 	t.Helper()
@@ -28,7 +28,7 @@ func seedData(t *testing.T, dataDir string) (*store.Store, *blob.Store) {
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
-	if err := st.CreateVault("vault-1", 1000); err != nil {
+	if err := st.CreateVault("vault-1", "", 1000); err != nil {
 		t.Fatalf("create vault: %v", err)
 	}
 	bl, err := blob.Open(filepath.Join(dataDir, "blobs"))

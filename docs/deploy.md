@@ -63,12 +63,15 @@ curl -fsS http://<服务器IP>:8787/healthz  # 从另一台设备验证局域网
 admin 命令在 hub 容器内执行（命令名是 `obsremote-hub`，`admin` 是子命令）：
 
 ```bash
-docker compose exec hub obsremote-hub admin vault create
+docker compose exec hub obsremote-hub admin vault create -name "我的笔记库"
 # 输出：
 # vault_id=<uuid>
+# name=我的笔记库
 # pairing_code=XXXXX-XXXXX
 # pairing_expires_at=<RFC3339>
 ```
+
+- `-name` 可选：只是给管理界面/命令行看的识别名称（最多 64 个字符，去掉首尾空白），不影响协议与插件——插件、文件路径与数据库外键一律只认 `vault_id`。省略或留空即为未命名。
 
 其他常用管理命令：
 
@@ -77,6 +80,7 @@ docker compose exec hub obsremote-hub admin vault create
 docker compose exec hub obsremote-hub admin pairing create -vault <vault_id> [-ttl 秒]
 
 docker compose exec hub obsremote-hub admin vault list
+docker compose exec hub obsremote-hub admin vault rename -vault <vault_id> -name "我的笔记库"   # 留空即清除名称
 docker compose exec hub obsremote-hub admin pairing list [-vault <vault_id>]
 docker compose exec hub obsremote-hub admin device list  [-vault <vault_id>]
 docker compose exec hub obsremote-hub admin device revoke -device-id <device_id>
@@ -93,7 +97,7 @@ docker compose exec hub obsremote-hub admin gc [-window-days N] [-max-revisions-
 在 `deploy/.env` 里设置 `OBSREMOTE_ADMIN_TOKEN`（至少 16 个字符）后 `docker compose up -d` 重建 hub，
 然后浏览器打开 `http://<服务器IP>:8787/admin/`，输入该令牌登录：
 
-- 可以创建/删除 vault、签发配对码、查看与吊销设备、手动触发 GC、创建并下载备份。
+- 可以创建/改名/删除 vault（创建时可选填一个识别名称，默认留空）、签发配对码、查看与吊销设备、手动触发 GC、创建并下载备份。
 - 删除 vault 需要在页面上输入完整的 vault id；操作失败会在页面顶部显示原因。
 - 会话 cookie 为 HttpOnly、12 小时后过期；退出请点右上角「退出」。
 - **恢复（restore）不在 Web 界面里提供**：需要先 `docker compose stop hub` 再用 `admin restore` 命令（见第 7 节）。

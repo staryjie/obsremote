@@ -60,8 +60,8 @@ go vet ./...
 go test ./...
 go run ./cmd/obsremote-hub
 # 管理命令（另一个终端）：创建 vault 并签发一次性配对码
-go run ./cmd/obsremote-hub admin vault create
-# 其它：admin vault list、admin vault delete -vault <id> -yes（只清数据库记录）、
+go run ./cmd/obsremote-hub admin vault create [-name 名称]
+# 其它：admin vault list、admin vault rename -vault <id> -name <名称>、admin vault delete -vault <id> -yes（只清数据库记录）、
 #       admin pairing create -vault <id> [-ttl 秒]、admin pairing list [-vault <id>]、
 #       admin device list [-vault <id>]、admin device revoke -device-id <id>、
 #       admin gc [-window-days N] [-max-revisions-per-file N] [-events-retention-days N] [-max-events-per-vault N]
@@ -72,7 +72,7 @@ go run ./cmd/obsremote-hub admin vault create
 
 ## 插件接入与同步流程（M1 + M2 + M3 + M4）
 
-1. 用 `admin vault create` 创建 vault，记下输出的 `vault_id` 与 `pairing_code`。
+1. 用 `admin vault create [-name 名称]` 创建 vault，记下输出的 `vault_id` 与 `pairing_code`（名称只是界面识别标签，可留空，之后可改名或清除）。
 2. Obsidian 设置 → Obsremote：填 Hub 地址与配对码，点「连接并解锁」，输入 vault 口令（≥10 字符）。
    首台设备（本机尚无密钥包裹）会要求输入两次口令，随后生成 VDK 并上传包裹密钥；之后每台设备输入同一口令即可解锁同一把 VDK。
 3. 设置页顶部是连接状态卡片（未连接 / 已锁定 / 已解锁 / 连接中… / 连接失败），列出 Hub、vault 与设备短 ID；

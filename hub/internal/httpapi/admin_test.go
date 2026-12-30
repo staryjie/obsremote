@@ -536,5 +536,95 @@ func TestAdminBackupAndGC(t *testing.T) {
 	}
 }
 
+// vault 名称：创建时可选、列表返回、可改名、可清空，非法名称 400，CSRF 与 404 行为。
+func TestAdminVaultName(t *testing.T) {
+	a := newAdminTestEnv(t, nil)
+	cookie := a.login(t)
+
+	w := a.do(http.MethodPost, "/admin/api/vaults", cookie, map[string]any{"ttlSeconds": 600, "name": "  Aio 笔记库 "}, true)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create vault with name = %d %s", w.Code, w.Body.String())
+	}
+	var created struct {
+		VaultID     string `json:"vaultId"`
+		Name        string `json:"name"`
+		PairingCode string `json:"pairingCode"`
+	}
+	decodeJSON(t, w, &created)
+	if created.Name != "Aio 笔记库" || created.VaultID == "" || created.PairingCode == "" {
+		t.Fatalf("created = %+v", created)
+	}
+
+	var list struct {
+		Vaults []struct {
+			VaultID string `json:"vaultId"`
+			Name    string `json:"name"`
+		} `json:"vaults"`
+	}
+	w = a.do(http.MethodGet, "/admin/api/vaults", cookie, nil, false)
+	decodeJSON(t, w, &list)
+	if len(list.Vaults) != 1 || list.Vaults[0].Name != "Aio 笔记库" {
+		t.Fatalf("vault list = %+v", list.Vaults)
+	}
+
+	// 改名。
+	w = a.do(http.MethodPatch, "/admin/api/vaults/"+created.VaultID, cookie, map[string]any{"name": "改名后"}, true)
+	if w.Code != http.StatusOK {
+		t.Fatalf("rename = %d %s", w.Code, w.Body.String())
+	}
+	var renamed struct {
+		VaultID string `json:"vaultId"`
+		Name    string `json:"name"`
+	}
+	decodeJSON(t, w, &renamed)
+	if renamed.VaultID != created.VaultID || renamed.Name != "改名后" {
+		t.Fatalf("rename body = %+v", renamed)
+	}
+
+	// 写方法需要 CSRF 头。
+	w = a.do(http.MethodPatch, "/admin/api/vaults/"+created.VaultID, cookie, map[string]any{"name": "x"}, false)
+	if w.Code != http.StatusForbidden || errorCode(t, w) != "csrf_required" {
+		t.Fatalf("rename without CSRF = %d %s", w.Code, w.Body.String())
+	}
+
+	// 非法名称：过长 / 控制字符 → 400。
+	w = a.do(http.MethodPatch, "/admin/api/vaults/"+created.VaultID, cookie, map[string]any{"name": strings.Repeat("库", 65)}, true)
+	if w.Code != http.StatusBadRequest || errorCode(t, w) != "invalid_request" {
+		t.Fatalf("long name = %d %s", w.Code, w.Body.String())
+	}
+	w = a.do(http.MethodPost, "/admin/api/vaults", cookie, map[string]any{"name": "bad\nname"}, true)
+	if w.Code != http.StatusBadRequest || errorCode(t, w) != "invalid_request" {
+		t.Fatalf("control char name = %d %s", w.Code, w.Body.String())
+	}
+
+	// 清空名称（留空也能建）。
+	w = a.do(http.MethodPatch, "/admin/api/vaults/"+created.VaultID, cookie, map[string]any{"name": ""}, true)
+	if w.Code != http.StatusOK {
+		t.Fatalf("clear name = %d %s", w.Code, w.Body.String())
+	}
+	w = a.do(http.MethodPost, "/admin/api/vaults", cookie, map[string]any{"ttlSeconds": 600}, true)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create vault without name = %d %s", w.Code, w.Body.String())
+	}
+	var unnamed struct {
+		Name string `json:"name"`
+	}
+	decodeJSON(t, w, &unnamed)
+	if unnamed.Name != "" {
+		t.Fatalf("unnamed vault name = %q", unnamed.Name)
+	}
+	w = a.do(http.MethodGet, "/admin/api/vaults", cookie, nil, false)
+	decodeJSON(t, w, &list)
+	if len(list.Vaults) != 2 || list.Vaults[0].Name != "" {
+		t.Fatalf("vault list after clear = %+v", list.Vaults)
+	}
+
+	// 不存在的 vault → 404。
+	w = a.do(http.MethodPatch, "/admin/api/vaults/missing-vault", cookie, map[string]any{"name": "x"}, true)
+	if w.Code != http.StatusNotFound || errorCode(t, w) != "vault_not_found" {
+		t.Fatalf("rename missing = %d %s", w.Code, w.Body.String())
+	}
+}
+
 // 编译期引用 admin.Version 以保持 admin 包对测试的可见性（备份版本注入在 main 中）。
 var _ = admin.Version

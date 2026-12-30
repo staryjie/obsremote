@@ -43,6 +43,18 @@ function shortId(id, len = 8) {
   return String(id || '').slice(0, len);
 }
 
+/** vault 展示名：有名称时「名称（shortId）」，未命名时只显示 shortId；名称仅用于界面识别。 */
+function vaultLabel(vault) {
+  const sid = shortId(vault.vaultId);
+  return vault.name ? `${vault.name}（${sid}）` : sid;
+}
+
+/** 按 vaultId 从已加载的 vault 列表里取展示名，找不到时回退 shortId。 */
+function vaultLabelById(vaultId) {
+  const v = state.vaults.find((x) => x.vaultId === vaultId);
+  return v && v.name ? `${v.name}（${shortId(vaultId)}）` : shortId(vaultId);
+}
+
 function fmtTime(iso) {
   if (!iso) return '—';
   const d = new Date(iso);
@@ -255,7 +267,7 @@ function syncVaultFilters() {
     const current = select.value;
     select.replaceChildren(h('option', { value: '' }, '全部 vaults'));
     for (const v of state.vaults) {
-      select.append(h('option', { value: v.vaultId, title: v.vaultId }, shortId(v.vaultId)));
+      select.append(h('option', { value: v.vaultId, title: v.vaultId }, vaultLabel(v)));
     }
     select.value = state.vaults.some((v) => v.vaultId === current) ? current : '';
   }
@@ -271,13 +283,17 @@ function renderVaults() {
 
   for (const v of state.vaults) {
     tbody.append(h('tr', {},
-      h('td', { class: 'mono', title: v.vaultId }, shortId(v.vaultId), ' ', copyButton(v.vaultId)),
+      h('td', {},
+        v.name ? h('div', { class: 'vault-name', text: v.name }) : null,
+        h('span', { class: 'mono', title: v.vaultId }, shortId(v.vaultId), ' ', copyButton(v.vaultId)),
+      ),
       h('td', { text: fmtTime(v.createdAt) }),
       h('td', {}, h('span', { class: 'badge ' + (v.keySet ? 'ok' : 'warn') }, v.keySet ? '已设置' : '未设置')),
       h('td', { text: `${v.activeDevices}/${v.devices}` }),
       h('td', { text: String(v.pendingPairings) }),
       h('td', { class: 'ops' },
         h('button', { type: 'button', onclick: () => createPairing(v.vaultId) }, '生成配对码'),
+        h('button', { type: 'button', onclick: () => renameVaultModal(v) }, '改名'),
         h('button', { type: 'button', class: 'danger', onclick: () => confirmDeleteVault(v) }, '删除'),
       ),
     ));
@@ -288,11 +304,15 @@ function newVaultModal() {
   const select = h('select', { id: 'vault-ttl' },
     ...TTL_OPTIONS.map((sec) => h('option', { value: String(sec) }, sec === 600 ? '10 分钟' : sec === 3600 ? '1 小时' : '24 小时')),
   );
+  const nameInput = h('input', {
+    id: 'vault-name', type: 'text', maxlength: '64', autocomplete: 'off', spellcheck: 'false',
+    placeholder: '可选，例如 Aio 笔记库（仅用于管理界面识别）',
+  });
   const create = h('button', {
     type: 'button', class: 'primary',
     onclick: async () => {
       try {
-        const res = await api('POST', '/vaults', { ttlSeconds: Number(select.value) });
+        const res = await api('POST', '/vaults', { ttlSeconds: Number(select.value), name: nameInput.value });
         closeModal();
         await loadStatus();
         await loadVaults();
@@ -301,9 +321,11 @@ function newVaultModal() {
     },
   }, '创建');
   openModal('新建 vault', [
+    h('label', { for: 'vault-name' }, '名称（可选）'),
+    nameInput,
     h('label', { for: 'vault-ttl' }, '配对码有效期'),
     select,
-    h('p', { class: 'muted' }, '创建后立即生成一次性配对码，过期需重新生成。'),
+    h('p', { class: 'muted' }, '名称只用于管理界面识别本地 Obsidian 库；协议与插件仍只用 vault id。创建后立即生成一次性配对码，过期需重新生成。'),
   ], [
     h('button', { type: 'button', onclick: closeModal }, '取消'),
     create,
@@ -340,6 +362,36 @@ function showPairingCode(code, expiresAt, vaultId) {
   copy.focus();
 }
 
+/** 弹出改名弹窗：名称只是识别标签，留空即清除名称。 */
+function renameVaultModal(vault) {
+  const input = h('input', {
+    id: 'vault-rename', type: 'text', maxlength: '64', autocomplete: 'off', spellcheck: 'false',
+    placeholder: '留空表示清除名称',
+  });
+  input.value = vault.name || '';
+  const save = h('button', {
+    type: 'button', class: 'primary',
+    onclick: async () => {
+      try {
+        await api('PATCH', '/vaults/' + encodeURIComponent(vault.vaultId), { name: input.value });
+        closeModal();
+        toast('名称已更新');
+        await loadVaults();
+      } catch (err) { handleError(err); }
+    },
+  }, '保存');
+  openModal('修改 vault 名称', [
+    h('label', { for: 'vault-rename' }, '名称（仅用于管理界面识别，协议仍用 vault id）'),
+    input,
+    h('p', { class: 'muted mono break' }, vault.vaultId),
+  ], [
+    h('button', { type: 'button', onclick: closeModal }, '取消'),
+    save,
+  ]);
+  input.focus();
+  input.select();
+}
+
 function confirmDeleteVault(vault) {
   const input = h('input', {
     id: 'delete-confirm', type: 'text', autocomplete: 'off', spellcheck: 'false',
@@ -360,6 +412,7 @@ function confirmDeleteVault(vault) {
   input.addEventListener('input', () => { del.disabled = input.value.trim() !== vault.vaultId; });
   openModal('删除 vault（不可恢复）', [
     h('p', {}, '这会删除该 vault 的密钥包裹、设备、配对码、文件/修订/事件记录，以及密文文件目录。'),
+    vault.name ? h('p', {}, '名称：', vault.name) : null,
     h('p', { class: 'mono break' }, vault.vaultId, ' ', copyButton(vault.vaultId)),
     h('label', { for: 'delete-confirm' }, '输入上面的完整 vault id 以确认'),
     input,
@@ -391,7 +444,7 @@ function renderPairings() {
     const badge = p.status === 'active' ? 'ok' : p.status === 'used' ? 'muted' : 'warn';
     tbody.append(h('tr', {},
       h('td', { class: 'mono', text: p.id }),
-      h('td', { class: 'mono', title: p.vaultId }, shortId(p.vaultId)),
+      h('td', { title: p.vaultId }, vaultLabelById(p.vaultId)),
       h('td', { text: fmtTime(p.createdAt) }),
       h('td', { text: fmtTime(p.expiresAt) }),
       h('td', { text: p.usedAt ? fmtTime(p.usedAt) : '—' }),
@@ -422,7 +475,7 @@ function renderDevices() {
     const active = d.status === 'active';
     tbody.append(h('tr', {},
       h('td', { class: 'mono', title: d.deviceId }, shortId(d.deviceId), ' ', copyButton(d.deviceId)),
-      h('td', { class: 'mono', title: d.vaultId }, shortId(d.vaultId)),
+      h('td', { title: d.vaultId }, vaultLabelById(d.vaultId)),
       h('td', { text: fmtTime(d.createdAt) }),
       h('td', { text: d.lastSeenAt ? fmtTime(d.lastSeenAt) : '—' }),
       h('td', { text: d.revokedAt ? fmtTime(d.revokedAt) : '—' }),

@@ -74,7 +74,7 @@ func newTestEnv(t *testing.T, limiter *Limiter) *testEnv {
 func (e *testEnv) seedVault(t *testing.T, vaultID string) string {
 	t.Helper()
 	now := time.Now()
-	if err := e.store.CreateVault(vaultID, now.UnixMilli()); err != nil {
+	if err := e.store.CreateVault(vaultID, "", now.UnixMilli()); err != nil {
 		t.Fatalf("create vault: %v", err)
 	}
 	return e.issueCode(t, vaultID, now.Add(time.Hour))

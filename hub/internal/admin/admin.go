@@ -24,8 +24,9 @@ import (
 var Version = "0.0.1-dev"
 
 const usageText = `用法:
-  obsremote-hub admin vault create   [-config path] [-ttl seconds]
+  obsremote-hub admin vault create   [-config path] [-name text] [-ttl seconds]
   obsremote-hub admin vault list     [-config path]
+  obsremote-hub admin vault rename   [-config path] -vault <vault_id> -name <text>
   obsremote-hub admin vault delete   [-config path] -vault <vault_id> -yes
   obsremote-hub admin pairing create [-config path] -vault <vault_id> [-ttl seconds]
   obsremote-hub admin pairing list   [-config path] [-vault <vault_id>]
@@ -247,6 +248,8 @@ func runVault(args []string, stdout, stderr io.Writer) int {
 		return runVaultCreate(args[1:], stdout, stderr)
 	case "list":
 		return runVaultList(args[1:], stdout, stderr)
+	case "rename":
+		return runVaultRename(args[1:], stdout, stderr)
 	case "delete":
 		return runVaultDelete(args[1:], stdout, stderr)
 	default:
@@ -260,7 +263,13 @@ func runVaultCreate(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", "", "config yaml path")
 	ttlSec := fs.Int("ttl", 0, "pairing code ttl in seconds (0 = config default)")
+	nameFlag := fs.String("name", "", "human readable vault name (optional, for admin UI only)")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	name, err := store.NormalizeVaultName(*nameFlag)
+	if err != nil {
+		fmt.Fprintf(stderr, "vault create: %v\n", err)
 		return 2
 	}
 	st, cfg, err := openStore(*configPath)
@@ -275,7 +284,7 @@ func runVaultCreate(args []string, stdout, stderr io.Writer) int {
 	}
 	vaultID := uuid.NewString()
 	now := time.Now()
-	if err := st.CreateVault(vaultID, now.UnixMilli()); err != nil {
+	if err := st.CreateVault(vaultID, name, now.UnixMilli()); err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
@@ -284,8 +293,8 @@ func runVaultCreate(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "vault_id=%s\npairing_code=%s\npairing_expires_at=%s\n",
-		vaultID, code, expiresAt.UTC().Format(time.RFC3339))
+	fmt.Fprintf(stdout, "vault_id=%s\nname=%s\npairing_code=%s\npairing_expires_at=%s\n",
+		vaultID, name, code, expiresAt.UTC().Format(time.RFC3339))
 	return 0
 }
 
@@ -312,9 +321,46 @@ func runVaultList(args []string, stdout, stderr io.Writer) int {
 		if it.Vault.HasKey() {
 			key = "yes"
 		}
-		fmt.Fprintf(stdout, "vault_id=%s created_at=%s key=%s devices=%d active_devices=%d pending_pairings=%d\n",
-			it.Vault.VaultID, formatMillis(it.Vault.CreatedAt), key, it.Devices, it.ActiveDevices, it.PendingPairings)
+		fmt.Fprintf(stdout, "vault_id=%s name=%s created_at=%s key=%s devices=%d active_devices=%d pending_pairings=%d\n",
+			it.Vault.VaultID, it.Vault.Name, formatMillis(it.Vault.CreatedAt), key, it.Devices, it.ActiveDevices, it.PendingPairings)
 	}
+	return 0
+}
+
+// runVaultRename 修改 vault 名称：名称只用于管理界面识别，不影响 vault_id 与同步协议。
+func runVaultRename(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("vault rename", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", "", "config yaml path")
+	vaultID := fs.String("vault", "", "vault id")
+	nameFlag := fs.String("name", "", "new human readable vault name")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *vaultID == "" {
+		fmt.Fprintln(stderr, "vault rename: -vault is required")
+		return 2
+	}
+	name, err := store.NormalizeVaultName(*nameFlag)
+	if err != nil {
+		fmt.Fprintf(stderr, "vault rename: %v\n", err)
+		return 2
+	}
+	st, _, err := openStore(*configPath)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	defer func() { _ = st.Close() }()
+	if err := st.RenameVault(*vaultID, name); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			fmt.Fprintln(stderr, "vault rename: vault not found")
+			return 1
+		}
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "vault_id=%s\nname=%s\n", *vaultID, name)
 	return 0
 }
 

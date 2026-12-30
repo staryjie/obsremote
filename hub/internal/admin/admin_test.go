@@ -53,13 +53,16 @@ func openAdminStore(t *testing.T, dataDir string) *store.Store {
 func TestRunVaultCreate(t *testing.T) {
 	cfgPath, dataDir := writeConfig(t)
 	var out, errBuf bytes.Buffer
-	code := Run([]string{"vault", "create", "-config", cfgPath, "-ttl", "120"}, &out, &errBuf)
+	code := Run([]string{"vault", "create", "-config", cfgPath, "-ttl", "120", "-name", " Aio 笔记库 "}, &out, &errBuf)
 	if code != 0 {
 		t.Fatalf("exit = %d stderr = %s", code, errBuf.String())
 	}
 	kv := parseKV(t, out.String())
 	if len(kv["vault_id"]) < 32 {
 		t.Fatalf("vault_id = %q", kv["vault_id"])
+	}
+	if kv["name"] != "Aio 笔记库" {
+		t.Fatalf("name = %q, want trimmed 名称", kv["name"])
 	}
 	if len(kv["pairing_code"]) != 11 || kv["pairing_code"][5] != '-' {
 		t.Fatalf("pairing_code = %q", kv["pairing_code"])
@@ -73,8 +76,12 @@ func TestRunVaultCreate(t *testing.T) {
 	}
 
 	st := openAdminStore(t, dataDir)
-	if _, err := st.GetVault(kv["vault_id"]); err != nil {
+	vault, err := st.GetVault(kv["vault_id"])
+	if err != nil {
 		t.Fatalf("vault not in store: %v", err)
+	}
+	if vault.Name != "Aio 笔记库" {
+		t.Fatalf("stored vault name = %q", vault.Name)
 	}
 	vaultID, err := st.ConsumePairingCode(auth.HashCode(kv["pairing_code"]), time.Now().UnixMilli())
 	if err != nil || vaultID != kv["vault_id"] {
@@ -102,6 +109,60 @@ func TestRunPairingCreateUnknownVault(t *testing.T) {
 	}
 	if !strings.Contains(errBuf.String(), "vault not found") {
 		t.Fatalf("stderr = %q", errBuf.String())
+	}
+}
+
+func TestRunVaultRename(t *testing.T) {
+	cfgPath, dataDir := writeConfig(t)
+	var out, errBuf bytes.Buffer
+	if code := Run([]string{"vault", "create", "-config", cfgPath}, &out, &errBuf); code != 0 {
+		t.Fatalf("create exit = %d stderr = %s", code, errBuf.String())
+	}
+	vaultID := parseKV(t, out.String())["vault_id"]
+
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"vault", "rename", "-config", cfgPath, "-vault", vaultID, "-name", "Obsidian 主库"}, &out, &errBuf); code != 0 {
+		t.Fatalf("rename exit = %d stderr = %s", code, errBuf.String())
+	}
+	kv := parseKV(t, out.String())
+	if kv["vault_id"] != vaultID || kv["name"] != "Obsidian 主库" {
+		t.Fatalf("rename stdout = %+v", kv)
+	}
+	st := openAdminStore(t, dataDir)
+	vault, err := st.GetVault(vaultID)
+	if err != nil || vault.Name != "Obsidian 主库" {
+		t.Fatalf("stored vault = (%+v, %v)", vault, err)
+	}
+
+	// vault 列表应带出名称。
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"vault", "list", "-config", cfgPath}, &out, &errBuf); code != 0 {
+		t.Fatalf("list exit = %d stderr = %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "name=Obsidian 主库 ") {
+		t.Fatalf("list stdout = %q", out.String())
+	}
+
+	// 缺少 -vault → 2；不存在 → 1；非法名称（过长）→ 2。
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"vault", "rename", "-config", cfgPath, "-name", "x"}, &out, &errBuf); code != 2 {
+		t.Fatalf("rename without vault exit = %d", code)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"vault", "rename", "-config", cfgPath, "-vault", "missing", "-name", "x"}, &out, &errBuf); code != 1 {
+		t.Fatalf("rename missing exit = %d", code)
+	}
+	if !strings.Contains(errBuf.String(), "vault not found") {
+		t.Fatalf("rename missing stderr = %q", errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"vault", "rename", "-config", cfgPath, "-vault", vaultID, "-name", strings.Repeat("库", 65)}, &out, &errBuf); code != 2 {
+		t.Fatalf("rename long name exit = %d stderr = %s", code, errBuf.String())
 	}
 }
 
@@ -364,7 +425,7 @@ func TestRunBackupAndRestore(t *testing.T) {
 	cfgPath, dataDir := writeConfig(t)
 	st := openAdminStore(t, dataDir)
 	now := time.Now().UnixMilli()
-	if err := st.CreateVault("vault-b", now); err != nil {
+	if err := st.CreateVault("vault-b", "", now); err != nil {
 		t.Fatalf("create vault: %v", err)
 	}
 	_ = st.Close()
@@ -385,7 +446,7 @@ func TestRunBackupAndRestore(t *testing.T) {
 	if kv["out"] != backupPath {
 		t.Fatalf("out = %q", kv["out"])
 	}
-	if kv["files"] != "2" || kv["blobs"] != "1" || kv["schema"] != "3" {
+	if kv["files"] != "2" || kv["blobs"] != "1" || kv["schema"] != "4" {
 		t.Fatalf("unexpected backup summary: %v", kv)
 	}
 	if _, err := os.Stat(backupPath); err != nil {
@@ -406,7 +467,7 @@ func TestRunBackupAndRestore(t *testing.T) {
 		t.Fatalf("restore exit = %d stderr = %s", code, errBuf.String())
 	}
 	kv = parseKV(t, out.String())
-	if kv["restored_files"] != "2" || kv["schema"] != "3" || kv["previous_db"] == "-" || !strings.Contains(kv["previous_db"], "db.pre-restore-") {
+	if kv["restored_files"] != "2" || kv["schema"] != "4" || kv["previous_db"] == "-" || !strings.Contains(kv["previous_db"], "db.pre-restore-") {
 		t.Fatalf("unexpected restore summary: %v", kv)
 	}
 	if !strings.Contains(kv["previous_blobs"], "blobs.pre-restore-") {
@@ -427,7 +488,7 @@ func TestRunBackupAndRestore(t *testing.T) {
 func TestRunRestoreRequiresYes(t *testing.T) {
 	cfgPath, dataDir := writeConfig(t)
 	st := openAdminStore(t, dataDir)
-	if err := st.CreateVault("vault-k", time.Now().UnixMilli()); err != nil {
+	if err := st.CreateVault("vault-k", "", time.Now().UnixMilli()); err != nil {
 		t.Fatalf("create vault: %v", err)
 	}
 	_ = st.Close()

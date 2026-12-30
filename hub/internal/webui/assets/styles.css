@@ -189,6 +189,9 @@ td.ops { white-space: nowrap; display: flex; align-items: center; gap: 6px; }
 }
 .break { word-break: break-all; }
 
+/* vault 名称是识别标签，放在 shortId 上方并加粗。 */
+.vault-name { font-weight: 600; margin-bottom: 2px; }
+
 @media (max-width: 640px) {
   .layout { padding: 12px 12px 40px; }
   .topbar { padding: 8px 12px; }
