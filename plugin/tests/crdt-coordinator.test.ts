@@ -218,6 +218,9 @@ async function makeDevice(opts?: {
   hub?: FakeCrdtHub;
   deviceId?: string;
   settings?: Partial<CrdtSettings>;
+  sendAwareness?: (fileId: string, payload: Uint8Array) => void;
+  awarenessThrottleMs?: number;
+  awarenessHeartbeatMs?: number;
 }): Promise<Device> {
   const io = opts?.io ?? new MemoryIo();
   const hub = opts?.hub ?? new FakeCrdtHub();
@@ -250,6 +253,9 @@ async function makeDevice(opts?: {
     pullDelayMs: 0,
     uploadDelayMs: 0,
     materializeDelayMs: 0,
+    sendAwareness: opts?.sendAwareness,
+    awarenessThrottleMs: opts?.awarenessThrottleMs,
+    awarenessHeartbeatMs: opts?.awarenessHeartbeatMs ?? 0,
   });
   return { io, hub, engine, subkeys, coordinator, notices, settings };
 }
@@ -268,6 +274,61 @@ async function plainOf(device: Device, blobId: string): Promise<Uint8Array> {
 }
 
 describe('CrdtCoordinator（M8 §5）', () => {
+  it('在线状态：编辑器绑定设置本地 awareness，加密帧对端可解密合并，解绑后移除', async () => {
+    const hub = new FakeCrdtHub();
+    const sent: { fileId: string; payload: Uint8Array }[] = [];
+    let deliverToB: (fileId: string, payload: Uint8Array) => Promise<void> = async () => {};
+    let deliverToA: (fileId: string, payload: Uint8Array) => Promise<void> = async () => {};
+    const a = await makeDevice({
+      hub,
+      deviceId: 'dev-a',
+      awarenessThrottleMs: 0,
+      sendAwareness: (fileId, payload) => {
+        sent.push({ fileId, payload });
+        void deliverToB(fileId, payload);
+      },
+    });
+    const b = await makeDevice({
+      hub,
+      deviceId: 'dev-b',
+      awarenessThrottleMs: 0,
+      sendAwareness: (fileId, payload) => {
+        void deliverToA(fileId, payload);
+      },
+    });
+    deliverToB = (fileId, payload) => b.coordinator.handleAwarenessFrame(fileId, payload);
+    deliverToA = (fileId, payload) => a.coordinator.handleAwarenessFrame(fileId, payload);
+
+    a.io.put('notes/a.md', 'base');
+    track(a.engine, 'file-1', 'notes/a.md');
+    await a.coordinator.pullAll();
+    b.io.put('notes/a.md', 'base');
+    track(b.engine, 'file-1', 'notes/a.md');
+    await b.coordinator.pullAll();
+
+    const aTarget = await a.coordinator.editorTarget('notes/a.md');
+    const bTarget = await b.coordinator.editorTarget('notes/a.md');
+    expect(aTarget?.awareness).toBeDefined();
+    expect(bTarget?.awareness).toBeDefined();
+    const clientA = aTarget!.awareness.clientID;
+
+    a.coordinator.setEditorPresence('file-1', true);
+    expect(aTarget!.awareness.getLocalState()).toMatchObject({ user: { name: 'TestDev' } });
+    // 加密帧通过 sendAwareness 发出；AAD 绑定 vault + fileId，对端可解密并合并
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(sent.length).toBeGreaterThan(0);
+    const plain = await decryptBlob(sent[sent.length - 1].payload, a.subkeys.contentKey, aadFor('awareness', VAULT_ID, 'file-1'));
+    expect(plain.length).toBeGreaterThan(0);
+    expect(bTarget!.awareness.getStates().has(clientA)).toBe(true);
+    expect(bTarget!.awareness.getStates().get(clientA)?.user).toMatchObject({ name: 'TestDev' });
+
+    // 解绑：本地状态清空，移除帧传播到对端
+    a.coordinator.setEditorPresence('file-1', false);
+    expect(aTarget!.awareness.getLocalState()).toBeNull();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(bTarget!.awareness.getStates().has(clientA)).toBe(false);
+  });
+
   it('首次初始化：以本地文本种入快照并落盘 index/doc', async () => {
     const d = await makeDevice();
     d.io.put('notes/a.md', 'hello crdt');

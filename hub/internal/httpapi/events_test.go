@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -326,16 +327,137 @@ func TestEventsWebSocketBroadcastsToAllDevices(t *testing.T) {
 	}
 
 	for name, conn := range map[string]*websocket.Conn{"A": connA, "B": connB} {
-		readCtx, cancelRead := context.WithTimeout(context.Background(), 3*time.Second)
-		var frame map[string]any
-		err := wsjson.Read(readCtx, conn, &frame)
-		cancelRead()
-		if err != nil {
-			t.Fatalf("%s read revision frame: %v", name, err)
-		}
+		frame := readFrameOfType(t, conn, "revision")
 		if frame["type"] != "revision" || frame["revId"] != revID1 {
 			t.Fatalf("%s revision frame = %+v", name, frame)
 		}
+	}
+}
+
+// readFrameOfType 读取 WS 帧直到拿到指定 type（跳过 presence 等无关帧）。
+func readFrameOfType(t *testing.T, conn *websocket.Conn, want string) map[string]any {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		ctx, cancel := context.WithDeadline(context.Background(), deadline)
+		var frame map[string]any
+		err := wsjson.Read(ctx, conn, &frame)
+		cancel()
+		if err != nil {
+			t.Fatalf("read %s frame: %v", want, err)
+		}
+		if frame["type"] == want {
+			return frame
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s frame", want)
+		}
+	}
+}
+
+func TestEventsWebSocketAwarenessRelayAndPresence(t *testing.T) {
+	e := newEventsEnv(t)
+	codeA := e.seedVault(t, syncVault)
+	tokenA, _, deviceA := e.redeem(t, codeA)
+	codeB := e.issueCode(t, syncVault, time.Now().Add(time.Hour))
+	tokenB, _, deviceB := e.redeem(t, codeB)
+
+	now := time.Now().UnixMilli()
+	for _, blobID := range []string{blobA, blobB} {
+		if err := e.store.UpsertBlob(syncVault, blobID, 8, now); err != nil {
+			t.Fatalf("UpsertBlob: %v", err)
+		}
+	}
+
+	srv := httptest.NewServer(e.router)
+	defer srv.Close()
+	base := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	dial := func(token string) (*websocket.Conn, map[string]any) {
+		t.Helper()
+		w := e.doJSON(http.MethodPost, "/api/v1/vaults/"+syncVault+"/ws-ticket", token, nil)
+		if w.Code != http.StatusOK {
+			t.Fatalf("ws-ticket = %d %s", w.Code, w.Body.String())
+		}
+		var tk struct {
+			Ticket string `json:"ticket"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &tk); err != nil || tk.Ticket == "" {
+			t.Fatalf("ticket decode: %v %s", err, w.Body.String())
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn, _, err := websocket.Dial(ctx, base+"/api/v1/vaults/"+syncVault+"/events/ws?ticket="+url.QueryEscape(tk.Ticket), nil)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		var hello map[string]any
+		if err := wsjson.Read(ctx, conn, &hello); err != nil || hello["type"] != "hello" {
+			t.Fatalf("read hello: %v %+v", err, hello)
+		}
+		return conn, hello
+	}
+
+	connA, helloA := dial(tokenA)
+	defer func() { _ = connA.CloseNow() }()
+	devicesA, _ := helloA["devices"].([]any)
+	if len(devicesA) != 1 || devicesA[0] != deviceA {
+		t.Fatalf("helloA devices = %+v, want [%s]", helloA["devices"], deviceA)
+	}
+
+	connB, helloB := dial(tokenB)
+	defer func() { _ = connB.CloseNow() }()
+	devicesB, _ := helloB["devices"].([]any)
+	if len(devicesB) != 2 || !(devicesB[0] == deviceA || devicesB[0] == deviceB) || !(devicesB[1] == deviceA || devicesB[1] == deviceB) || devicesB[0] == devicesB[1] {
+		t.Fatalf("helloB devices = %+v, want [%s %s]", helloB["devices"], deviceA, deviceB)
+	}
+
+	presence := readFrameOfType(t, connA, "presence")
+	if arr, ok := presence["devices"].([]any); !ok || len(arr) != 2 {
+		t.Fatalf("presence frame = %+v", presence)
+	}
+
+	// A 发 awareness → B 收到，且 deviceId 为 A。
+	payload := []byte("ciphertext-awareness")
+	writeCtx, cancelWrite := context.WithTimeout(context.Background(), 3*time.Second)
+	err := wsjson.Write(writeCtx, connA, map[string]any{
+		"type":     "awareness",
+		"fileId":   fileID1,
+		"payload":  base64.StdEncoding.EncodeToString(payload),
+		"deviceId": "should-be-ignored",
+	})
+	cancelWrite()
+	if err != nil {
+		t.Fatalf("write awareness: %v", err)
+	}
+	aw := readFrameOfType(t, connB, "awareness")
+	if aw["fileId"] != fileID1 || aw["deviceId"] != deviceA {
+		t.Fatalf("awareness frame = %+v", aw)
+	}
+	gotPayload, err := base64.StdEncoding.DecodeString(aw["payload"].(string))
+	if err != nil || string(gotPayload) != string(payload) {
+		t.Fatalf("awareness payload = %q err=%v", gotPayload, err)
+	}
+
+	// A 不应收到自己发出的 awareness：下一条帧应为 revision。
+	w := e.doJSON(http.MethodPost, "/api/v1/vaults/"+syncVault+"/revisions", tokenA, map[string]any{
+		"revId": revID1, "fileId": fileID1, "parents": []string{}, "blobId": blobA,
+		"manifestBlobId": blobB, "ciphertextBytes": 8,
+	})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("put revision = %d %s", w.Code, w.Body.String())
+	}
+	next := readFrameOfType(t, connA, "revision")
+	if next["type"] != "revision" {
+		t.Fatalf("A next frame = %+v", next)
+	}
+
+	// B 断开后 A 收到 presence 更新（只剩 A）。
+	_ = connB.CloseNow()
+	presence = readFrameOfType(t, connA, "presence")
+	arr, _ := presence["devices"].([]any)
+	if len(arr) != 1 || arr[0] != deviceA {
+		t.Fatalf("presence after close = %+v, want [%s]", presence, deviceA)
 	}
 }
 

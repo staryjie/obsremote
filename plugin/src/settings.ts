@@ -242,7 +242,10 @@ export class ObsremoteSettingTab extends PluginSettingTab {
     } else {
       const count = this.plugin.crdtFileCount();
       const problem = this.plugin.editorBindingProblem();
-      crdtHint.setText(problem ? `当前参与协同的文件数：${count}\n${problem}` : `当前参与协同的文件数：${count}`);
+      const online = this.plugin.onlineDeviceCount();
+      const lines = [`当前参与协同的文件数：${count}`, `在线设备：${online}`];
+      if (problem) lines.push(problem);
+      crdtHint.setText(lines.join('\n'));
     }
 
     new Setting(containerEl)

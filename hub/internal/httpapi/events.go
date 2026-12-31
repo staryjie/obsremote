@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"strconv"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	"github.com/coder/websocket/wsjson"
 	"github.com/gin-gonic/gin"
 
+	"obsremote/hub/internal/realtime"
 	"obsremote/hub/internal/store"
 )
 
@@ -22,6 +24,10 @@ const (
 	wsWriteTimeout      = 10 * time.Second
 	defaultEventLimit   = 100
 	maxEventLimit       = 500
+	// 单条 WS 消息上限与 awareness 载荷上限（Yjs awareness 更新很小）。
+	maxWSMessageBytes       = 64 * 1024
+	maxAwarenessPayloadSize = 16 * 1024
+	maxAwarenessFileIDLen   = 64
 )
 
 // ---------- 一次性 WS ticket（Hub 进程内，单实例部署） ----------
@@ -116,10 +122,33 @@ type wsHello struct {
 	Type           string `json:"type"`
 	Seq            int64  `json:"seq"`
 	ResyncRequired bool   `json:"resyncRequired"`
+	// Devices 是当前 vault 在线设备 ID 快照（含本连接），用于初始在线状态。
+	Devices []string `json:"devices"`
 }
 
 type wsPing struct {
 	Type string `json:"type"`
+}
+
+// wsAwareness 是服务端转发给客户端的协同在线状态帧（载荷为插件加密后的密文）。
+type wsAwareness struct {
+	Type     string `json:"type"`
+	FileID   string `json:"fileId"`
+	DeviceID string `json:"deviceId"`
+	Payload  string `json:"payload"`
+}
+
+// wsPresence 是服务端广播的在线设备列表帧。
+type wsPresence struct {
+	Type    string   `json:"type"`
+	Devices []string `json:"devices"`
+}
+
+// wsClientFrame 是客户端发往 Hub 的唯一业务帧：awareness 更新。
+type wsClientFrame struct {
+	Type    string `json:"type"`
+	FileID  string `json:"fileId"`
+	Payload string `json:"payload"`
 }
 
 // handleListEvents 返回游标之后的事件（GET /vaults/:vault_id/events?since=&limit=）。
@@ -195,7 +224,7 @@ func (d Deps) handleEventsWS(c *gin.Context) {
 		abortJSON(c, http.StatusUnauthorized, "invalid_ticket")
 		return
 	}
-	gotVault, _, ok := d.Tickets.Consume(ticket)
+	gotVault, deviceID, ok := d.Tickets.Consume(ticket)
 	if !ok || gotVault != vaultID {
 		abortJSON(c, http.StatusUnauthorized, "invalid_ticket")
 		return
@@ -234,12 +263,16 @@ func (d Deps) handleEventsWS(c *gin.Context) {
 		return
 	}
 	defer func() { _ = conn.CloseNow() }()
+	conn.SetReadLimit(maxWSMessageBytes)
 
 	sub, cancel := d.Broker.Subscribe(vaultID)
 	defer cancel()
 
-	// CloseRead 表示服务端不读取业务消息；对端关闭时 ctx 会被取消。
-	ctx := conn.CloseRead(c.Request.Context())
+	rsub, devices, rcancel := d.Realtime.Subscribe(vaultID, deviceID)
+	defer rcancel()
+
+	ctx, cancelConn := context.WithCancel(c.Request.Context())
+	defer cancelConn()
 
 	writeJSON := func(v any) error {
 		wctx, wcancel := context.WithTimeout(ctx, wsWriteTimeout)
@@ -247,9 +280,38 @@ func (d Deps) handleEventsWS(c *gin.Context) {
 		return wsjson.Write(wctx, conn, v)
 	}
 
-	if err := writeJSON(wsHello{Type: "hello", Seq: maxSeq, ResyncRequired: resync}); err != nil {
+	if err := writeJSON(wsHello{Type: "hello", Seq: maxSeq, ResyncRequired: resync, Devices: devices}); err != nil {
 		return
 	}
+
+	// 读取客户端消息（awareness 中继）；读错误即取消连接上下文。
+	go func() {
+		defer cancelConn()
+		for {
+			typ, data, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			if typ != websocket.MessageText {
+				continue
+			}
+			var frame wsClientFrame
+			if err := json.Unmarshal(data, &frame); err != nil {
+				continue
+			}
+			if frame.Type != realtime.KindAwareness {
+				continue
+			}
+			if frame.FileID == "" || len(frame.FileID) > maxAwarenessFileIDLen {
+				continue
+			}
+			payload, err := base64.StdEncoding.DecodeString(frame.Payload)
+			if err != nil || len(payload) == 0 || len(payload) > maxAwarenessPayloadSize {
+				continue
+			}
+			d.Realtime.PublishAwareness(vaultID, rsub, frame.FileID, payload)
+		}
+	}()
 
 	ticker := time.NewTicker(wsHeartbeatInterval)
 	defer ticker.Stop()
@@ -267,6 +329,28 @@ func (d Deps) handleEventsWS(c *gin.Context) {
 			}
 			if err := writeJSON(wsEvent{Type: "revision", eventJSON: eventToJSON(store.Event(ev))}); err != nil {
 				return
+			}
+		case msg, ok := <-rsub.Ch:
+			if !ok {
+				// Broker 关闭（进程退出）或慢消费者被清理。
+				_ = conn.Close(websocket.StatusGoingAway, "")
+				return
+			}
+			switch msg.Kind {
+			case realtime.KindAwareness:
+				err := writeJSON(wsAwareness{
+					Type:     realtime.KindAwareness,
+					FileID:   msg.FileID,
+					DeviceID: msg.DeviceID,
+					Payload:  base64.StdEncoding.EncodeToString(msg.Payload),
+				})
+				if err != nil {
+					return
+				}
+			case realtime.KindPresence:
+				if err := writeJSON(wsPresence{Type: realtime.KindPresence, Devices: msg.Devices}); err != nil {
+					return
+				}
 			}
 		case <-ticker.C:
 			if err := writeJSON(wsPing{Type: "ping"}); err != nil {

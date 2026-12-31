@@ -1,8 +1,8 @@
 # 笔记级 CRDT 协同（M8）详细设计
 
-- 状态：待确认（2026-12-30）；决策点见 §8，均带推荐值。
+- 状态：已实施（2026-12-31）；决策点见 §8，均带推荐值。
 - 依据：`docs/design.md` §1.2（非目标里留下的演进路线）、§3（加密、AAD）、§4.1（数据模型）、§5.2（事件与 WS）、§5.5（冲突与合并）、§5.7（历史与回滚）、§12（里程碑）；现有实现：Hub `hub/internal/store/`（`store_sync.go`、`store_gc.go`、`migrations/0001_init.sql`）、`hub/internal/httpapi/`（`router.go`、`sync.go`、`events.go`）、`hub/internal/events/`；插件 `plugin/src/sync/engine.ts`、`plugin/src/sync/state.ts`、`plugin/src/remote/api.ts`、`plugin/src/remote/wsClient.ts`、`plugin/src/main.ts`、`plugin/src/settings.ts`。
-- 结论先行：**Hub 新增迁移 0003（2 张表 + `events.update_id` 列）、4 个文件级端点（doc / updates / snapshots）与 1 个事件类型 `doc_update`**；不新增 blob 端点、不新增加密 role、不新增客户端密钥。**插件新增 `crdt/` 目录**（Y.Doc、本地状态、同步协调、编辑器绑定），并把 `SyncEngine` 对协同 `.md` 的「文本内容同步与合并」改为「元数据同步 + 物化修订快照」，文本由 CRDT 层负责。默认关闭；开启后按 vault 级开关 + 排除列表控制范围。
+- 结论先行：**Hub 新增迁移 0003（2 张表 + `events.update_id` 列）、4 个文件级端点（doc / updates / snapshots）与 1 个事件类型 `doc_update`**；不新增 blob 端点、不新增子密钥。**插件新增 `crdt/` 目录**（Y.Doc、本地状态、同步协调、编辑器绑定），并把 `SyncEngine` 对协同 `.md` 的「文本内容同步与合并」改为「元数据同步 + 物化修订快照」，文本由 CRDT 层负责。默认关闭；开启后按 vault 级开关 + 排除列表控制范围。协同光标与在线状态走 Hub 内存中继（§4.6），AAD role 为 `awareness`。
 
 ## 1. 目标与验收标准
 
@@ -20,19 +20,21 @@
 | A8 | 历史与回滚 | 协同笔记仍按物化文本提交修订快照，历史 Modal 可看、可恢复；恢复到旧版本 = 把 Y.Text 替换为旧文本并上传一个 update，**所有设备收敛到恢复文本**（不是产生冲突副本）。 |
 | A9 | 删除与重命名 | 协同笔记删除走现有墓碑修订（doc 数据保留、停止拉取）；重命名走现有元数据，file_id 不变，协同状态跟随 file_id。 |
 | A10 | 回归与可测 | 现有测试全绿、`npm run typecheck`/`npm run build` 与 `go test ./...`/`go vet` 全绿；新增测试覆盖 Hub 新端点与插件 CRDT 纯逻辑、协调层（假 API/假 vault）与引擎集成。协同不启用的 vault 行为不变。 |
+| A11 | 在线状态与光标 | 同一 vault 的在线设备列表经 WS `presence` 实时更新（设置页显示在线设备数）；两设备绑定同一协同笔记时互见协作者光标与设备名，解绑/关闭后消失；awareness 只以加密载荷经 Hub 内存转发，不落盘。 |
 
 非目标：见 §7。
 
 ## 2. 对总体设计（design.md）的修正与补充
 
 1. **§1.2 非目标**里的「笔记级字符级协同编辑（CRDT/Yjs）——后续演进路线，v0.1 不做」由本文的 M8 落地，条目改为「已由 M8 支持，默认关闭」。
-2. **§3.3 AAD 与加密不变**：update / snapshot 的明文是 Yjs 编码后的二进制，按现有 blob 帧加密（`version | alg | nonce | 密文+tag`，XChaCha20-Poly1305，随机 24 字节 nonce）；`blob_id` 仍为 `blobIdFor(明文)`（keyed-BLAKE2b，contentKey 不参与 id）。**不新增 role、不新增子密钥。**
+2. **§3.3 AAD 与加密**：update / snapshot 的明文是 Yjs 编码后的二进制，按现有 blob 帧加密（`version | alg | nonce | 密文+tag`，XChaCha20-Poly1305，随机 24 字节 nonce）；`blob_id` 仍为 `blobIdFor(明文)`（keyed-BLAKE2b，contentKey 不参与 id）。**不新增子密钥**；协同光标（awareness）帧复用同一 contentKey，AAD 前缀为 `obsremote:v1:awareness:<vault_id>:<file_id>`（role `awareness`）。
 3. **§4.1 数据模型**：新增 `doc_updates`、`doc_snapshots`（迁移 `0003_crdt.sql`），`events` 增列 `update_id`（可空）；`events.kind` 新增取值 `doc_update`。
 4. **§5.1 端点表**：新增 4 个文件级端点（§4.2）。**不改 blob 端点**：update/snapshot 的 blob 仍用 `PUT /blobs/:blob_id` 上传（HEAD 判存在、幂等）、`GET /blobs/:blob_id` 下载。
 5. **§5.2 事件**：`kind=doc_update` 事件带 `updateId`；只表示「某文件有新的协同更新，请按游标拉取」，不传内容。
 6. **§5.5 冲突处理**：协同文件**豁免**文件级文本合并/冲突副本，文本由 CRDT 层负责；元数据（路径、删除）仍走修订。
 7. **§6.2 本地状态**：`state/<vaultId>.json` 的 `schema` 仍为 1；协同本地状态单独放 `state/crdt/<vaultId>/`（§5.1），不改 `state.json` 结构。
 8. **§12 里程碑**：新增 M8 行（链接本文），状态随实施更新。
+9. **§5.2 事件**：WS 新增 `awareness`（协同光标密文，转发给同 vault 其他连接）与 `presence`（在线设备 ID 列表）两类帧；`hello` 增加 `devices` 字段。Hub 只在内存中维护订阅与在线设备，不持久化（§4.6）。
 
 ## 3. 现状（代码依据）
 
@@ -40,7 +42,7 @@
 |---|---|---|
 | 修订与文件表 | `hub/internal/store/migrations/0001_init.sql`、`store_sync.go` | `files`（`id`、`vault_id`…）、`revisions`（自增 `seq`、`file_id`、`device_id`、`manifest_blob_id`、`deleted`…）、`revision_parents`、`blobs(vault_id, blob_id, refcount, size, created_at)`、`events(seq, vault_id, kind, file_id, rev_id, device_id, created_at)` |
 | 上传 blob | `hub/internal/httpapi/sync.go` `handlePutBlob` | 需设备 token；幂等（同 cache 命中 200 / 已存在 200 / 新写 201）；`ciphertext_bytes` 上限 `Limits.MaxBlobBytes`（默认 512 MiB） |
-| 事件与 WS | `hub/internal/httpapi/events.go`、`hub/internal/events/` | `GET /events?since=&limit=`、`POST /ws-ticket`、`GET /events/ws`；`eventJSON{seq, kind, fileId, revId, deviceId, createdAt}`（可空指针）；Broker 在事务提交后发布；`hello{seq, resyncRequired}` |
+| 事件与 WS | `hub/internal/httpapi/events.go`、`hub/internal/events/`、`hub/internal/realtime/` | `GET /events?since=&limit=`、`POST /ws-ticket`、`GET /events/ws`；`eventJSON{seq, kind, fileId, revId, deviceId, createdAt}`（可空指针）；Broker 在事务提交后发布；`hello{seq, resyncRequired, devices}`；M8 起 WS 双向：客户端发 `awareness`，服务端广播 `awareness`/`presence`（内存 `realtime.Broker`） |
 | 客户端拉取更新 | `plugin/src/remote/api.ts`（`listEvents`、`listRevisions`、`listFiles`、`getBlob`/`putBlob`）、`wsClient.ts` | 游标按事件 `seq` 上界推进；事件保留被清理时 `hello.resyncRequired` 触发全量对账 |
 | 本地引擎 | `plugin/src/sync/engine.ts` | `syncOnce` 按阶段处理修订：下载 manifest → 内容（单 blob / CDC 分块）→ 冲突合并（diff3）/副本 / 删除；`uploadRevision(manifest, parents)` 用 `parents=全部 heads` 无冲突提交；`fileId` 由首次上传时的 `newUuid` 决定 |
 | 本地状态 | `plugin/src/sync/state.ts` | `state/<vaultId>.json`，`schema: 1`，`files[fileId] = {path, rev, hash, size, mtimeMs, sizeMismatch?, ...}`；`cursor` 为事件游标 |
@@ -131,6 +133,14 @@ ALTER TABLE events ADD COLUMN update_id TEXT;
 - httpapi：`docs_test.go` —— 四个端点 200/201/幂等 200/400/401/403/404/409；`GET /updates` 的 `since`/`limit`；`GET /doc` 的 `latestSnapshot` 选择；广播断言（创建更新后有 `doc_update` 事件且 `updateId` 正确，幂等命中不重复广播；`GET /events` 能看到该事件）；`events.update_id` 列往返。
 - 迁移幂等：现有 `TestMigrationsIdempotent` 风格保持不变，新迁移可重复打开。
 
+### 4.6 在线状态与 awareness 中继（内存）
+
+- 新包 `hub/internal/realtime`：`Broker` 维护每个 vault 的订阅集合与在线设备（`Subscribe` 返回当前设备快照，含本连接）；`Publish` 广播事件帧，`PublishAwareness` 把一条 awareness 帧转发给同 vault 内除发送者外的连接，`Devices(vaultID)` 返回排序后的在线设备 ID。全部在内存中，连接断开即移除，Hub 重启后清空。
+- `hello` 帧新增 `devices: string[]`（当前 vault 在线设备 ID，含本连接），并在设备上下线时向其余连接广播 `{"type":"presence","devices":[...]}`。
+- 客户端 → Hub：`{"type":"awareness","fileId":"<id>","payload":"<base64 密文>"}`；Hub → 客户端：`{"type":"awareness","fileId":"<id>","deviceId":"<发送者设备>","payload":"<base64 密文>"}`。awareness 载荷上限 4 KiB，超限/解析失败只忽略该帧，不断连接。
+- 载荷由插件用 `encryptBlob(..., aadFor('awareness', vaultId, fileId))` 加密，Hub 零知识转发；客户端解密/apply 失败静默忽略（光标是尽力而为的展示）。
+- 测试：`httpapi/events_test.go` 断言 `hello.devices`、设备上下线的 `presence` 广播、A 发的 awareness 帧被 B 收到且 `deviceId` 为 A、发送者自己收不到该帧。
+
 ## 5. 插件端设计
 
 ### 5.1 模块、依赖与文件
@@ -139,7 +149,7 @@ ALTER TABLE events ADD COLUMN update_id TEXT;
 
 - `yjs@^13.6.33`（文档模型，约 2.3 MB 未压缩，仅依赖 `lib0`）；
 - `y-codemirror.next@^0.3.6`（CM6 绑定，依赖 `lib0`；其 peer `@codemirror/state`、`@codemirror/view` 由 Obsidian 运行时提供，需要在 `devDependencies` 里加 `@codemirror/state ^6`、`@codemirror/view ^6` 仅供 typecheck；esbuild 已把 `@codemirror/*` 设为 external）；
-- `y-protocols@^1.0.7`（仅用 `Awareness` 做 y-codemirror.next 的本地光标/撤销占位，不做网络广播；若 y-codemirror.next 可只用 `ySyncPlugin` 则不引入）。
+- `y-protocols@^1.0.7`（`Awareness`：y-codemirror.next 的协作者光标/用户状态，并承载在线状态网络广播；`encodeAwarenessUpdate` 产生的更新经加密 awareness 帧广播，`applyAwarenessUpdate` 合并远端状态）。
 
 新文件（`plugin/src/`）：
 
@@ -214,7 +224,7 @@ ALTER TABLE events ADD COLUMN update_id TEXT;
 ### 5.7 编辑器绑定（CM6）
 
 - 全局：`plugin.registerEditorExtension([crdtCompartment.of([])])`。
-- 全局 `ViewPlugin`（在 `crdt/editorBinding.ts`）：每次 `update` 读 `state.field(editorInfoField)` 的 `file?.path`；路径变化或文档就绪状态变化时，通过 `view.dispatch({effects: crdtCompartment.reconfigure(...)})` 挂载/卸载；挂载的 extension = `yCollab(ytext, awareness)`（或 `ySyncPlugin(ytext)` + 本地 `Awareness`），`awareness` 为本地占位（不联网广播，不做多人光标）。
+- 全局 `ViewPlugin`（在 `crdt/editorBinding.ts`）：每次 `update` 读 `state.field(editorInfoField)` 的 `file?.path`；路径变化或文档就绪状态变化时，通过 `view.dispatch({effects: crdtCompartment.reconfigure(...)})` 挂载/卸载；挂载的 extension = `yCollab(ytext, awareness)`。`awareness` 由协调器按文件创建并绑定本地用户状态（`{user:{name, color}}`，设备短名 + 按设备 ID 取色），更新经加密 awareness 帧广播、远端状态用 `applyAwarenessUpdate` 合并，`yCollab` 据此显示协作者光标与名称；解绑后本地状态置 `null` 并广播移除。
 - 首次绑定前比较编辑器文本与 `docText`：相等才挂载；不等（例如远端快照已存在而本地尚未物化）先 `reconcile` 写盘再挂载。
 - 撤销：使用 y-codemirror.next 的 `yUndoManagerKeymap` / Yjs `UndoManager`（仅绑定文档作用域）。
 - **备选（D2）**：若 y-codemirror.next 与 Obsidian 自带 CM6 版本不兼容（版本冲突/行为异常），改为自研极简 `ViewPlugin`：从 `update.changes` 的 `iterChanges` 把本地变更转成 Y.Text 的 insert/delete（按位置逆序应用），订阅 `ytext.observe` 把远端变更 dispatch 成 CM6 事务（带 `Transaction.addToHistory:false` + 抑制标记），需要人工处理光标映射与循环抑制；届时再写详细说明。
@@ -240,6 +250,8 @@ ALTER TABLE events ADD COLUMN update_id TEXT;
 | `putBlob` 401/403 | 交给引擎统一处理（重新解锁/重新配对） |
 | index 损坏 | 当作无本地状态重建（从 Hub 拉快照 + updates），提示一次 |
 | Hub 不可达/超时 | 保持本地 doc，不推进游标，下轮重试 |
+| awareness 帧解密/应用失败 | 静默忽略（不影响文档收敛），本地状态在下次广播或重连时重发 |
+| awareness 发送失败（WS 未连接） | 忽略；重连 / `hello` / `presence` 变化时重发本地 awareness |
 
 ## 6. 实现拆分
 
@@ -252,6 +264,7 @@ ALTER TABLE events ADD COLUMN update_id TEXT;
 | S5 | 插件 `crdt/coordinator.ts`（`ensureDoc`/`pull`/`uploadPending`/`maybeSnapshot`/物化）+ `SyncEngine` 协同豁免与恢复/删除/重命名联动 + 测试（假 API、假 Vault、两协调器收敛、快照还原、外部修改 diff、恢复文本） | `npm run typecheck`、`npm test`（新增 coordinator/engine 用例） |
 | S6 | 编辑器绑定（`crdt/editorBinding.ts`）+ `main.ts`/`settings.ts`/`status.ts` 接线（设置字段、命令、事件、解锁/开启联动）+ 样式（如需） + 测试能测的部分；真实 Obsidian 双设备手工验收 | `npm run typecheck`、`npm test`、`npm run build`；手工验收记录 |
 | S7 | `docs/crdt-design.md` 的 §10 实施记录、`docs/design.md` §1.2/§12 状态更新、`README.md` 状态行与「协同编辑」用法；端到端脚本 `.dev/crdt-acceptance.ts`（Node 假 vault + 真 Hub、两「设备」并发编辑收敛、快照后新设备还原、恢复旧版本收敛） | 验收输出全绿；仓库全绿后 squash 合并 `develop` |
+| S12 | 在线状态与多人光标：`hub/internal/realtime`（awareness 中继 + presence）、WS `hello.devices`/`presence`/`awareness` 帧；插件 `sendAwareness`/`handleAwarenessFrame`/`setEditorPresence`、`yCollab(ytext, awareness)`、`main.ts` 接线与设置页在线设备数 | `go test ./...`、`npm run typecheck`、`npm test`；真机双端验收 |
 
 ## 7. 已知限制与不在本期做的事
 
@@ -260,7 +273,7 @@ ALTER TABLE events ADD COLUMN update_id TEXT;
 - 二进制文件、非 `.md` 文件不参与 CRDT；协同关闭时回到 M4 的文件级冲突合并（可能产生冲突副本）。
 - 外部工具修改按行级 diff 转 update（`node-diff3 diffIndices`），粒度到行/字符区间，不保留工具级编辑轨迹；大文件 diff 的耗时与 `Y.Text` 单事务应用的内存需在验收中观察。
 - 乱序/损坏 update 会使该文件停止收敛（Yjs 依赖因果链，不跳过）：可用命令 `obsremote: 从最新快照重置当前笔记协同`（`CrdtCoordinator.resetFromSnapshot`）丢弃本地协作文档与未上传的 update，用 Hub 最新快照 + 后续 updates 重建（要求该文件已有 Hub 快照；远端已删除而暂停的文件不支持），或关闭该文件的协同。
-- 不做多端光标/在线状态（awareness 网络广播）、多用户协同（vault 仍单用户）、移动端 UI 验证（`isDesktopOnly` 已于 0.0.6 放开，移动端可加载插件，未系统验证）。
+- 在线状态/多人光标是「尽力而为」的展示：在线设备列表与 awareness 只存在 Hub 进程内存（重启即清空），经 WS 广播给同一 vault 的其他连接；光标的本地状态在编辑器绑定时产生，解绑/关闭文件后移除；断线期间状态不保留。多用户协同仍不做（vault 仍是单用户），移动端 UI 未系统验证（`isDesktopOnly` 已于 0.0.6 放开）。
 - 编辑器绑定对 Obsidian/CM6 API 做运行时能力检测与失败保护（`crdt/cm6Support.ts` + `editorBinding.ts`）：缺少所需 API（`EditorView`、`ViewPlugin.fromClass`、`Compartment`、`Transaction.addToHistory`、`editorInfoField`、`yCollab`）时不注册编辑器扩展；挂载/对齐/yCollab 配置抛错时解绑并降级为文件同步（协调器物化写盘），设置页显示原因、每个路径只提示一次；自研极简绑定（D2 备选）仍属未做的退路。
 
 ## 8. 决策点（均带推荐）
@@ -277,6 +290,7 @@ ALTER TABLE events ADD COLUMN update_id TEXT;
 | D8 | doc 历史保留 | M8 初版不清理；已实现：按每文件最新快照 `covered_seq` 裁剪 + `retention.doc_grace_hours`（默认 24 h）宽限期，旧快照只留最新一个 |
 | D9 | 未开编辑器的远端更新 | 直接 `vaultIo.write` 写盘（按文本比较忽略回显）；已绑定编辑器时不写盘，交给 Obsidian 自动保存 | 无论是否绑定都写盘：与编辑器内容双重写入，风险大 |
 | D10 | 加密与存储 | 复用现有 blob 帧与 AAD（role=blob）、`blobId=blobIdFor(明文)`、现有 blob 存储与 GC；不新增密钥/端点 | 新增 role/AAD 变体：协议更复杂，没有收益 |
+| D11 | 在线状态/光标 | Hub 内存中继（无状态）：awareness 载荷经现有 contentKey 加密，AAD role 为 `awareness`；在线列表随连接上下线广播 `presence`；不持久化、不做离线队列 | 持久化到 DB / 走 blob 通道：增加状态与清理负担，收益低 |
 
 ## 9. 实施记录
 
@@ -310,7 +324,7 @@ ALTER TABLE events ADD COLUMN update_id TEXT;
 ### S7（端到端验收与合并）
 
 - 真实 Hub（`.dev/bin/obsremote-hub.exe`，127.0.0.1:18794）+ Node 假 vault 验收脚本 `.dev/crdt-acceptance.ts`（打包为 `.dev/crdt-acceptance.cjs`）：A 种入 `line1\nline2\nline3\n`，B 同步；两端并发改不同行后经 `pull` 收敛为 `line1\nline2-A\nline3-B\n`；A 连做 70 次小更新触发快照（`getDocInfo.latestSnapshot.coveredSeq=3`）；新设备 C 空 vault 同步后从快照 + updates 还原完整文本；`onRestoreHistory(fileId, 'line1\nline2-old\nline3\n')` 后双方收敛且 B 磁盘文件写入恢复文本。结果 `ALL CRDT ACCEPTANCE PASSED`。
-- 已知限制（§7）：历史仍是物化快照、无多人光标 UI、纯文本 `.md` 之外不参与协同。
+- 已知限制（§7）：历史仍是物化快照、纯文本 `.md` 之外不参与协同（多人光标已在 S12 实现）。
 
 ### S8（CRDT 文档层清理，2026-12-31）
 
@@ -338,3 +352,9 @@ ALTER TABLE events ADD COLUMN update_id TEXT;
 - 背景：阶段 C 原先跳过所有 `isCrdtFile` 且本地缺失的文件（视为「尚未物化」），用户删除协同笔记不产生墓碑，其他设备不删本地文件、两端状态栏仍显示「已同步」（真机复测暴露）。
 - 修复：`plugin/src/sync/engine.ts` 在 `syncOnce` 开始时记录 `initiallyTracked`（本次同步开始前已跟踪的 fileId）；阶段 C 只对「之前已跟踪且本地路径缺失」的文件判定本地删除，不再跳过协同文件；协同文件墓碑的 `parents` 取当前全部 heads（非协同文件的冲突跳过逻辑不变）。
 - 测试：`plugin/tests/engine-crdt.test.ts` 更新「远端协同文件只记元数据：不下载文本、不产生冲突副本；本地缺失才发墓碑」（第二轮同步发布墓碑并通知协调器），并新增「协同文件本地删除（多个 heads）发布墓碑，parents 取全部 heads」；`npm run typecheck`、`npm test` 30 文件 261 用例通过。
+
+### S12（在线状态与多人光标，2026-12-31）
+
+- Hub：新增 `hub/internal/realtime/broker.go`（`Broker.Subscribe/Publish/PublishAwareness/Devices`，在线设备与订阅只在内存）；`httpapi/events.go` 的 WS 处理改为可读客户端帧：`hello` 带 `devices`、上下线广播 `presence`、`awareness` 转发（载荷上限 4 KiB，超限/解析失败忽略该帧）；`router.Deps.Realtime`（nil 时 `NewRouter` 自动创建）；`hub/cmd/obsremote-hub/main.go` 创建并传入 Broker。
+- 插件：`crypto/aead.ts` 的 `BlobRole` 增 `awareness`；`remote/wsClient.ts` 增 `sendAwareness`、`onAwareness`、`onPresence` 与 `hello.devices`；`crdt/coordinator.ts` 为每个文档创建 `Awareness`，`setEditorPresence` 写本地状态 `{user:{name,color}}`、`handleAwarenessFrame` 合并远端、`sendAwareness` 加密广播、心跳 15s 与 60ms 节流、`resendAwareness`；`crdt/editorBinding.ts` 把 awareness 传给 `yCollab`，`onBoundChange` 带 fileId；`main.ts` 接线 presence/awareness 与 `onlineDeviceCount`；`settings.ts` 状态多行显示参与文件数与在线设备数。
+- 测试：`tests/crdt-coordinator.test.ts` 新增「在线状态：编辑器绑定设置本地 awareness，加密帧对端可解密合并，解绑后移除」；`tests/wsClient.test.ts` 新增 awareness/presence 测试与 FakeWebSocket 发送/readyState。`go test ./...` 全过；`npm run typecheck` 通过；`npm test` 32 文件 270 用例通过。

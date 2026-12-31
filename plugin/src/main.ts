@@ -38,6 +38,8 @@ export default class ObsremotePlugin extends Plugin {
   private socket: HubEventSocket | null = null;
   private scheduler: SyncScheduler | null = null;
   private wsState: WsState = 'idle';
+  /** 当前 vault 的 WS 在线设备数（含本机） */
+  private presenceCount = 0;
   private schedulerState: SchedulerState = 'idle';
   private lastSyncAt: number | null = null;
   private syncError: string | null = null;
@@ -64,8 +66,9 @@ export default class ObsremotePlugin extends Plugin {
     // 协同编辑：全局编辑器绑定（打开协同文件时把 yCollab 装进编辑器）
     this.editorBinding = new CrdtEditorBinding({
       editorTarget: async (path) => (this.crdt ? this.crdt.editorTarget(path) : null),
-      onBoundChange: () => {
+      onBoundChange: (_path, bound, fileId) => {
         // 绑定路径集合由 binding 自己维护；协调器通过 isEditorBound 回调读取
+        if (fileId) this.crdt?.setEditorPresence(fileId, bound);
       },
       onBindingError: (path, message) => {
         console.warn('[obsremote] 协同编辑器绑定不可用，已降级为文件同步', path, message);
@@ -202,6 +205,11 @@ export default class ObsremotePlugin extends Plugin {
   /** 当前参与协同的本地文件数（设置页展示）。 */
   crdtFileCount(): number {
     return this.crdt?.crdtFileCount() ?? 0;
+  }
+
+  /** 当前 vault 的在线设备数（含本机；设置页状态展示）。 */
+  onlineDeviceCount(): number {
+    return this.presenceCount;
   }
 
   /** 单文件加入/移出协同：把路径移出/写入 crdtExcludePatterns。 */
@@ -594,8 +602,15 @@ export default class ObsremotePlugin extends Plugin {
       token: this.settings.deviceToken,
       transport: obsidianTransport,
       handlers: {
-        onHello: (seq, resyncRequired) => {
+        onHello: (seq, resyncRequired, devices) => {
+          this.handlePresence(devices ?? []);
           void this.handleHello(seq, resyncRequired, vaultDir, vaultId);
+        },
+        onAwareness: (fileId, _deviceId, payload) => {
+          void this.crdt?.handleAwarenessFrame(fileId, payload);
+        },
+        onPresence: (devices) => {
+          this.handlePresence(devices);
         },
         onEvent: (ev) => {
           if (ev.kind === 'doc_update' && ev.fileId) {
@@ -607,6 +622,9 @@ export default class ObsremotePlugin extends Plugin {
         },
         onStateChange: (state, _retryInMs, error) => {
           this.wsState = state;
+          if (state !== 'connected' && this.presenceCount !== 0) {
+            this.presenceCount = 0;
+          }
           if (error) {
             this.lastError = error;
             new Notice(`obsremote: ${error}`, 8000);
@@ -666,6 +684,7 @@ export default class ObsremotePlugin extends Plugin {
       this.scheduler = null;
     }
     this.wsState = 'idle';
+    this.presenceCount = 0;
     this.schedulerState = 'idle';
   }
 
@@ -688,6 +707,15 @@ export default class ObsremotePlugin extends Plugin {
     if (resyncRequired || seq > cursor) {
       this.scheduler?.notifyRemote(seq, true);
     }
+    // 重连/hello 后把本地光标状态重发给其他设备
+    this.crdt?.resendAwareness();
+  }
+
+  /** 在线设备列表变化：其他设备可能刚上线，重发本机 awareness。 */
+  private handlePresence(devices: string[]): void {
+    this.presenceCount = devices.length;
+    this.crdt?.resendAwareness();
+    this.refreshSettings();
   }
 
   private onVaultLocalChange(immediate: boolean, path?: string): void {
@@ -754,6 +782,9 @@ export default class ObsremotePlugin extends Plugin {
       }),
       isEditorBound: (path) => this.editorBinding?.isBound(path) ?? false,
       blobCache: this.blobCache(),
+      sendAwareness: (fileId, payload) => {
+        this.socket?.sendAwareness(fileId, payload);
+      },
       notify: (message) => {
         this.lastError = message;
         new Notice(`obsremote: ${message}`, 8000);

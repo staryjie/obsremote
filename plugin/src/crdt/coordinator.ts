@@ -1,4 +1,5 @@
 import * as Y from 'yjs';
+import { Awareness, applyAwarenessUpdate, encodeAwarenessUpdate } from 'y-protocols/awareness';
 import { aadFor, blobIdFor, decryptBlob, encryptBlob } from '../crypto/aead';
 import type { VaultSubkeys } from '../crypto/keys';
 import type {
@@ -78,12 +79,21 @@ export interface CrdtCoordinatorOptions {
   isEditorBound?: (path: string) => boolean;
   /** 本地密文缓存（可选）：读取 snapshot/update blob 时优先命中缓存 */
   blobCache?: BlobCache;
+  /** 发送 awareness 密文帧到 Hub（未连接时忽略） */
+  sendAwareness?: (fileId: string, payload: Uint8Array) => void;
+  /** awareness 心跳间隔（毫秒），默认 15000；0 关闭 */
+  awarenessHeartbeatMs?: number;
+  /** awareness 本地更新合并间隔（毫秒），默认 60 */
+  awarenessThrottleMs?: number;
 }
 
 const REMOTE_ORIGIN = 'remote';
+const REMOTE_AWARENESS_ORIGIN = 'remote-awareness';
 const DEFAULT_PULL_DELAY = 150;
 const DEFAULT_UPLOAD_DELAY = 300;
 const DEFAULT_MATERIALIZE_DELAY = 3000;
+const DEFAULT_AWARENESS_HEARTBEAT = 15_000;
+const DEFAULT_AWARENESS_THROTTLE = 60;
 const SNAPSHOT_UPDATES = 64;
 const SNAPSHOT_BYTES = 512 * 1024;
 
@@ -98,6 +108,11 @@ export class CrdtCoordinator {
   private index: CrdtIndex | null = null;
   private indexErrorNotified = false;
   private readonly docs = new Map<string, Y.Doc>();
+  /** 每个已加载文档的 Yjs awareness（协作者光标 / 用户状态） */
+  private readonly awarenesses = new Map<string, Awareness>();
+  private readonly awarenessPending = new Map<string, Set<number>>();
+  private readonly awarenessTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   /** 远端墓碑删除后暂停的文件（停止拉取/上传，index 与本地 doc 保留） */
   private readonly suspended = new Set<string>();
   private readonly pending = new Map<string, Uint8Array[]>();
@@ -115,11 +130,24 @@ export class CrdtCoordinator {
   constructor(private readonly opts: CrdtCoordinatorOptions) {
     this.newUuid = opts.newUuid ?? (() => crypto.randomUUID());
     this.now = opts.now ?? (() => Date.now());
+    const heartbeat = opts.awarenessHeartbeatMs ?? DEFAULT_AWARENESS_HEARTBEAT;
+    if (opts.sendAwareness && heartbeat > 0) {
+      this.heartbeatTimer = setInterval(() => this.resendAwareness(), heartbeat);
+      const holder = this.heartbeatTimer as unknown as { unref?: () => void };
+      holder.unref?.();
+    }
   }
 
   setEnabled(enabled: boolean): void {
     this.enabledOverride = enabled;
-    if (!enabled) this.clearAllTimers();
+    if (!enabled) {
+      this.clearAllTimers();
+      for (const awareness of this.awarenesses.values()) {
+        if (awareness.getLocalState() !== null) awareness.setLocalState(null);
+      }
+    } else {
+      this.resendAwareness();
+    }
   }
 
   setExcludes(excludes: readonly string[]): void {
@@ -213,12 +241,19 @@ export class CrdtCoordinator {
 
   private clearAllTimers(): void {
     for (const fileId of [...this.timers.keys()]) this.clearTimers(fileId);
+    for (const timer of this.awarenessTimers.values()) clearTimeout(timer);
+    this.awarenessTimers.clear();
+    this.awarenessPending.clear();
   }
 
   dispose(): void {
     this.disposed = true;
     this.clearAllTimers();
-    this.docs.clear();
+    if (this.heartbeatTimer !== null) clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = null;
+    for (const fileId of [...new Set([...this.docs.keys(), ...this.awarenesses.keys()])]) {
+      this.destroyDocRuntime(fileId);
+    }
     this.pending.clear();
     this.pendingUpdateIds.clear();
   }
@@ -280,10 +315,9 @@ export class CrdtCoordinator {
   /** 远端删除：停止拉取/绑定/上传（保留本地 index 与 doc 字节）。 */
   onFileDeleted(fileId: string): void {
     this.suspended.add(fileId);
-    this.clearTimers(fileId);
     this.pending.delete(fileId);
     this.pendingUpdateIds.delete(fileId);
-    this.docs.delete(fileId);
+    this.destroyDocRuntime(fileId);
   }
 
   /** 恢复一个被墓碑暂停的文件（历史恢复 / 重新开启） */
@@ -345,10 +379,9 @@ export class CrdtCoordinator {
     const { cursor } = await this.pullUpdatesInto(fileId, doc, latest.coveredSeq);
 
     // 丢弃旧的本地状态：定时器、待上传 update（及幂等 updateId）、旧 Y.Doc
-    this.clearTimers(fileId);
     this.pending.delete(fileId);
     this.pendingUpdateIds.delete(fileId);
-    this.docs.get(fileId)?.destroy();
+    this.destroyDocRuntime(fileId);
     this.attachDoc(fileId, doc);
 
     const index = await this.ensureIndex();
@@ -527,6 +560,114 @@ export class CrdtCoordinator {
         // 失败已在 uploadPending 内 notify，这里只吞掉拒绝避免未处理的 Promise 拒绝
       });
     });
+    const awareness = new Awareness(doc);
+    awareness.on('update', (changes: { added: number[]; updated: number[]; removed: number[] }, origin: unknown) => {
+      if (origin === REMOTE_AWARENESS_ORIGIN || origin === REMOTE_ORIGIN) return;
+      if (!this.awarenesses.has(fileId)) return;
+      const changed = [...(changes.added ?? []), ...(changes.updated ?? []), ...(changes.removed ?? [])];
+      if (changed.length === 0) return;
+      this.queueAwareness(fileId, changed);
+    });
+    this.awarenesses.set(fileId, awareness);
+  }
+
+  /** 销毁某文件运行时的 doc 与 awareness（不动本地 index / 字节）。 */
+  private destroyDocRuntime(fileId: string): void {
+    this.clearTimers(fileId);
+    const awarenessTimer = this.awarenessTimers.get(fileId);
+    if (awarenessTimer !== undefined) clearTimeout(awarenessTimer);
+    this.awarenessTimers.delete(fileId);
+    this.awarenessPending.delete(fileId);
+    const awareness = this.awarenesses.get(fileId);
+    this.awarenesses.delete(fileId);
+    const doc = this.docs.get(fileId);
+    this.docs.delete(fileId);
+    if (doc) {
+      // y-protocols 的 Awareness 监听 doc 的 destroy 并随之销毁
+      doc.destroy();
+    } else if (awareness) {
+      awareness.destroy();
+    }
+  }
+
+  private queueAwareness(fileId: string, clientIds: number[]): void {
+    if (this.disposed || !this.isEnabled() || !this.opts.sendAwareness) return;
+    let pending = this.awarenessPending.get(fileId);
+    if (!pending) {
+      pending = new Set<number>();
+      this.awarenessPending.set(fileId, pending);
+    }
+    for (const id of clientIds) pending.add(id);
+    if (this.awarenessTimers.has(fileId)) return;
+    const delay = Math.max(0, this.opts.awarenessThrottleMs ?? DEFAULT_AWARENESS_THROTTLE);
+    const timer = setTimeout(() => {
+      this.awarenessTimers.delete(fileId);
+      const ids = this.awarenessPending.get(fileId);
+      this.awarenessPending.delete(fileId);
+      if (!ids || ids.size === 0) return;
+      void this.sendAwarenessNow(fileId, [...ids]).catch(() => undefined);
+    }, delay);
+    this.awarenessTimers.set(fileId, timer);
+  }
+
+  private async sendAwarenessNow(fileId: string, clientIds: number[]): Promise<void> {
+    const awareness = this.awarenesses.get(fileId);
+    const send = this.opts.sendAwareness;
+    if (!awareness || !send || this.disposed || !this.isEnabled()) return;
+    const plain = encodeAwarenessUpdate(awareness, clientIds);
+    const frame = await encryptBlob(
+      plain,
+      this.opts.subkeys.contentKey,
+      aadFor('awareness', this.opts.vaultId, fileId),
+    );
+    send(fileId, frame);
+  }
+
+  /** WS 收到 awareness 密文帧：解密后合并进对应文档的 awareness。 */
+  async handleAwarenessFrame(fileId: string, payload: Uint8Array): Promise<void> {
+    if (this.disposed || !this.isEnabled()) return;
+    const awareness = this.awarenesses.get(fileId);
+    if (!awareness) return;
+    try {
+      const plain = await decryptBlob(
+        payload,
+        this.opts.subkeys.contentKey,
+        aadFor('awareness', this.opts.vaultId, fileId),
+      );
+      applyAwarenessUpdate(awareness, plain, REMOTE_AWARENESS_ORIGIN);
+    } catch {
+      // 忽略来自其他 vault/密钥的帧或损坏帧；光标状态是尽力而为的展示
+    }
+  }
+
+  /** 重发当前本地 awareness（WS 重连、presence 变化、心跳时调用）。 */
+  resendAwareness(): void {
+    if (this.disposed || !this.isEnabled() || !this.opts.sendAwareness) return;
+    for (const [fileId, awareness] of this.awarenesses) {
+      if (awareness.getLocalState() === null) continue;
+      void this.sendAwarenessNow(fileId, [awareness.clientID]).catch(() => undefined);
+    }
+  }
+
+  /** 编辑器绑定/解绑时设置本地 awareness 用户状态（协作者光标显示名称 / 颜色）。 */
+  setEditorPresence(fileId: string, active: boolean): void {
+    if (this.disposed || !this.isEnabled()) return;
+    const awareness = this.awarenesses.get(fileId);
+    if (!awareness) return;
+    if (active) {
+      const state = awareness.getLocalState() as { user?: unknown } | null;
+      if (!state?.user) {
+        awareness.setLocalState({
+          ...(state ?? {}),
+          user: {
+            name: this.opts.deviceShortName || this.opts.deviceId.slice(0, 6),
+            color: colorForDevice(this.opts.deviceId),
+          },
+        });
+      }
+    } else if (awareness.getLocalState() !== null) {
+      awareness.setLocalState(null);
+    }
   }
 
   private async runtimeDoc(fileId: string, path: string): Promise<Y.Doc | null> {
@@ -767,7 +908,7 @@ export class CrdtCoordinator {
   }
 
   /** 编辑器绑定用：解析路径对应的 Y.Text（必要时初始化协同文档）。 */
-  async editorTarget(path: string): Promise<{ fileId: string; ytext: Y.Text } | null> {
+  async editorTarget(path: string): Promise<{ fileId: string; ytext: Y.Text; awareness: Awareness } | null> {
     if (this.disposed || !this.isEnabled()) return null;
     let fileId: string | null = null;
     const tracked = await this.opts.engine.trackedFiles();
@@ -780,8 +921,29 @@ export class CrdtCoordinator {
     if (fileId === null || !this.isCrdtFile(fileId)) return null;
     const doc = await this.runtimeDoc(fileId, path);
     if (!doc) return null;
-    return { fileId, ytext: doc.getText(TEXT_KEY) };
+    const awareness = this.awarenesses.get(fileId);
+    if (!awareness) return null;
+    return { fileId, ytext: doc.getText(TEXT_KEY), awareness };
   }
+}
+
+const AWARENESS_COLORS = [
+  '#e5484d',
+  '#f76b15',
+  '#e8a201',
+  '#30a46c',
+  '#12a594',
+  '#0091ff',
+  '#3e63dd',
+  '#8e4ec6',
+  '#d6409f',
+  '#ad7f58',
+] as const;
+
+function colorForDevice(deviceId: string): string {
+  let hash = 0;
+  for (let i = 0; i < deviceId.length; i++) hash = (hash * 31 + deviceId.charCodeAt(i)) >>> 0;
+  return AWARENESS_COLORS[hash % AWARENESS_COLORS.length];
 }
 
 function describe(error: unknown): string {

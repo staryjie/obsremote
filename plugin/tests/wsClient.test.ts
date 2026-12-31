@@ -16,6 +16,8 @@ class FakeWebSocket {
   onclose: (() => void) | null = null;
   closed = false;
   closeCalls = 0;
+  readyState = 0;
+  sent: string[] = [];
 
   constructor(url: string) {
     this.url = url;
@@ -24,10 +26,16 @@ class FakeWebSocket {
 
   close(): void {
     this.closeCalls += 1;
+    this.readyState = 3;
     this.emitClose();
   }
 
+  send(data: string): void {
+    this.sent.push(data);
+  }
+
   emitOpen(): void {
+    this.readyState = 1;
     this.onopen?.();
   }
 
@@ -42,6 +50,7 @@ class FakeWebSocket {
   emitClose(): void {
     if (this.closed) return;
     this.closed = true;
+    this.readyState = 3;
     this.onclose?.();
   }
 }
@@ -57,9 +66,13 @@ function setup(transportOverride?: Transport) {
   const states: StateRecord[] = [];
   const hellos: { seq: number; resync: boolean }[] = [];
   const events: EventInfo[] = [];
+  const awarenesses: { fileId: string; deviceId: string; payload: Uint8Array }[] = [];
+  const presences: string[][] = [];
   const handlers: WsHandlers = {
     onHello: (seq, resync) => hellos.push({ seq, resync }),
     onEvent: (ev) => events.push(ev),
+    onAwareness: (fileId, deviceId, payload) => awarenesses.push({ fileId, deviceId, payload }),
+    onPresence: (devices) => presences.push(devices),
     onStateChange: (state, retryInMs, error) => states.push({ state, retryInMs, error }),
   };
   let tickets = 0;
@@ -75,7 +88,7 @@ function setup(transportOverride?: Transport) {
     websocketImpl: FakeWebSocket as unknown as typeof WebSocket,
     random: () => 0,
   });
-  return { socket, states, hellos, events, transport };
+  return { socket, states, hellos, events, awarenesses, presences, transport };
 }
 
 async function flush(): Promise<void> {
@@ -165,6 +178,30 @@ describe('HubEventSocket', () => {
     expect(events).toEqual([
       { seq: 4, kind: 'doc_update', fileId: 'f1', revId: null, deviceId: 'd2', updateId: 'upd-9', createdAt: 1700000000001 },
     ]);
+  });
+
+  it('relays awareness frames and device presence, and sends local awareness over the socket', async () => {
+    const { socket, awarenesses, presences } = setup();
+    socket.start();
+    await flush();
+    const ws = FakeWebSocket.instances[0];
+    ws.emitOpen();
+    ws.emitMessage({ type: 'hello', seq: 1, resyncRequired: false, devices: ['d1', 'd2'] });
+    ws.emitMessage({ type: 'awareness', fileId: 'f1', deviceId: 'd2', payload: btoa('\u0001\u0002') });
+    ws.emitMessage({ type: 'presence', devices: ['d1'] });
+    ws.emitMessage({ type: 'awareness', fileId: 'f1', deviceId: 'd2', payload: '' });
+
+    expect(presences).toEqual([['d1', 'd2'], ['d1']]);
+    expect(awarenesses).toHaveLength(1);
+    expect(awarenesses[0]).toMatchObject({ fileId: 'f1', deviceId: 'd2' });
+    expect([...awarenesses[0].payload]).toEqual([1, 2]);
+
+    socket.sendAwareness('f1', new Uint8Array([9, 8, 7]));
+    expect(JSON.parse(ws.sent[0])).toEqual({ type: 'awareness', fileId: 'f1', payload: btoa('\t\b\u0007') });
+
+    ws.emitClose();
+    socket.sendAwareness('f1', new Uint8Array([1]));
+    expect(ws.sent).toHaveLength(1);
   });
 
   it('reconnects with exponential backoff and re-requests a ticket each time', async () => {

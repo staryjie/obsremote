@@ -222,4 +222,5 @@
   margin: 2px 0 14px;
   font-size: var(--font-ui-smaller);
   color: var(--text-muted);
+  white-space: pre-line;
 }

@@ -15,6 +15,7 @@ import (
 	"obsremote/hub/internal/auth"
 	"obsremote/hub/internal/blob"
 	"obsremote/hub/internal/events"
+	"obsremote/hub/internal/realtime"
 	"obsremote/hub/internal/store"
 )
 
@@ -42,6 +43,8 @@ type Deps struct {
 	RedeemLimiter *Limiter
 	// Broker 是进程内事件广播（M3）；nil 时 WS 端点返回 500。
 	Broker *events.Broker
+	// Realtime 是协同在线状态与 awareness 广播；nil 时 NewRouter 自动创建。
+	Realtime *realtime.Broker
 	// Tickets 是 WebSocket 一次性 ticket 存储；nil 时 NewRouter 自动创建。
 	Tickets *TicketStore
 	// 管理 Web 界面（M7）：AdminToken 为空时整个管理面（/admin/ 与 /admin/api/）为 404。
@@ -68,6 +71,9 @@ func NewRouter(d Deps) *gin.Engine {
 	}
 	if d.Tickets == nil {
 		d.Tickets = NewTicketStore(wsTicketTTL, d.Now)
+	}
+	if d.Realtime == nil {
+		d.Realtime = realtime.NewBroker()
 	}
 	if d.AdminLoginLimiter == nil {
 		d.AdminLoginLimiter = NewLimiter(adminLoginPerMinute, time.Minute, d.Now)

@@ -3,14 +3,15 @@ import { Compartment, Transaction, type Extension } from '@codemirror/state';
 import { EditorView, ViewPlugin, type PluginValue, type ViewUpdate } from '@codemirror/view';
 import { yCollab } from 'y-codemirror.next';
 import type * as Y from 'yjs';
+import type { Awareness } from 'y-protocols/awareness';
 import { cm6SupportProblems } from './cm6Support';
 
 /** 编辑器绑定宿主（由 main.ts 注入，避免本模块依赖协调器内部细节）。 */
 export interface EditorBindingHost {
   /** 解析某路径对应的协同 Y.Text（必要时初始化协同文档）；不在协同范围返回 null。 */
-  editorTarget(path: string): Promise<{ fileId: string; ytext: Y.Text } | null>;
+  editorTarget(path: string): Promise<{ fileId: string; ytext: Y.Text; awareness?: Awareness } | null>;
   /** 绑定状态变化（main 用它在 isEditorBound 回调里告诉协调器「这个路径由编辑器持有，不要写盘」） */
-  onBoundChange(path: string, bound: boolean): void;
+  onBoundChange(path: string, bound: boolean, fileId?: string): void;
   /** 绑定不可用或失败：宿主据此提示用户（已降级为文件同步） */
   onBindingError?(path: string, message: string): void;
 }
@@ -82,7 +83,7 @@ class CrdtBindingPlugin implements PluginValue {
     const path = this.path;
     if (this.failedPath !== null && this.failedPath !== path) this.failedPath = null;
     if (this.failedPath === path) return;
-    let target: { fileId: string; ytext: Y.Text } | null = null;
+    let target: { fileId: string; ytext: Y.Text; awareness?: Awareness } | null = null;
     try {
       target = path !== null ? await this.binding.resolve(path) : null;
     } catch (error) {
@@ -103,7 +104,7 @@ class CrdtBindingPlugin implements PluginValue {
         });
       }
       this.view.dispatch({
-        effects: crdtCompartment.reconfigure(yCollab(target.ytext, null, { undoManager: false })),
+        effects: crdtCompartment.reconfigure(yCollab(target.ytext, target.awareness ?? null, { undoManager: false })),
       });
     } catch (error) {
       console.warn('[obsremote] 协同编辑器绑定不可用，降级为文件同步', error);
@@ -114,7 +115,7 @@ class CrdtBindingPlugin implements PluginValue {
     }
     this.mountedPath = path;
     this.mountedText = target.ytext;
-    this.binding.notifyBound(path);
+    this.binding.notifyBound(path, target.fileId);
   }
 }
 
@@ -125,6 +126,7 @@ class CrdtBindingPlugin implements PluginValue {
 export class CrdtEditorBinding {
   private readonly plugins = new Set<CrdtBindingPlugin>();
   private readonly boundPaths = new Set<string>();
+  private readonly boundFileIds = new Map<string, string>();
   private readonly reportedPaths = new Set<string>();
   /** 初始化时检测出的能力缺失；非 null 表示编辑器绑定已禁用（降级为文件同步）。 */
   readonly disabledReason: string | null;
@@ -185,19 +187,22 @@ export class CrdtEditorBinding {
     this.plugins.delete(plugin);
   }
 
-  resolve(path: string): Promise<{ fileId: string; ytext: Y.Text } | null> {
+  resolve(path: string): Promise<{ fileId: string; ytext: Y.Text; awareness?: Awareness } | null> {
     return this.host.editorTarget(path);
   }
 
-  notifyBound(path: string): void {
+  notifyBound(path: string, fileId?: string): void {
     this.boundPaths.add(path);
-    this.host.onBoundChange(path, true);
+    if (fileId) this.boundFileIds.set(path, fileId);
+    this.host.onBoundChange(path, true, fileId);
   }
 
   notifyUnbound(path: string): void {
     if (!this.boundPaths.has(path)) return;
     this.boundPaths.delete(path);
-    this.host.onBoundChange(path, false);
+    const fileId = this.boundFileIds.get(path);
+    this.boundFileIds.delete(path);
+    this.host.onBoundChange(path, false, fileId);
   }
 
   /** 绑定失败时通知宿主（每个路径只报一次，避免刷屏）。 */

@@ -19,8 +19,8 @@ const HASH_BYTES = 32;
 const BLOB_ID_BYTES = 16;
 const CONTENT_KEY_BYTES = 32;
 
-/** blob 的角色：内容与 manifest 使用不同 AAD 前缀，防止互换密文。 */
-export type BlobRole = 'blob' | 'manifest';
+/** blob 的角色：内容、manifest、awareness 使用不同 AAD 前缀，防止互换密文。 */
+export type BlobRole = 'blob' | 'manifest' | 'awareness';
 
 function toHex(bytes: Uint8Array): string {
   let out = '';

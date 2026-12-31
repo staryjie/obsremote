@@ -20,6 +20,7 @@ import (
 	"obsremote/hub/internal/config"
 	"obsremote/hub/internal/events"
 	"obsremote/hub/internal/httpapi"
+	"obsremote/hub/internal/realtime"
 	"obsremote/hub/internal/store"
 )
 
@@ -70,6 +71,8 @@ func main() {
 	}
 	broker := events.NewBroker()
 	defer broker.Close()
+	realtimeBroker := realtime.NewBroker()
+	defer realtimeBroker.Close()
 	router := httpapi.NewRouter(httpapi.Deps{
 		Version:           version,
 		Logger:            logger,
@@ -79,6 +82,7 @@ func main() {
 		Now:               time.Now,
 		RedeemLimiter:     httpapi.NewLimiter(redeemPerMinute, time.Minute, time.Now),
 		Broker:            broker,
+		Realtime:          realtimeBroker,
 		AdminToken:        adminToken,
 		DataDir:           cfg.DataDir,
 		PairingTTLSeconds: cfg.Auth.PairingTTLSeconds,

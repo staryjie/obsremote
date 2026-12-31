@@ -4,10 +4,14 @@ import { normalizeServerUrl } from '../util/url';
 export type WsState = 'idle' | 'connecting' | 'connected' | 'reconnecting';
 
 export interface WsHandlers {
-  /** 收到 hello：服务端当前最大事件 seq 与是否需要全量对账。 */
-  onHello(seq: number, resyncRequired: boolean): void;
+  /** 收到 hello：服务端当前最大事件 seq、是否需要全量对账、当前在线设备 ID 快照。 */
+  onHello(seq: number, resyncRequired: boolean, devices?: string[]): void;
   /** 收到一条 revision 事件（ping 帧不会触发）。 */
   onEvent(ev: EventInfo): void;
+  /** 收到其他设备的 awareness 密文帧（协同光标/用户状态）。 */
+  onAwareness?(fileId: string, deviceId: string, payload: Uint8Array): void;
+  /** 在线设备列表变化（含 hello 中的快照）。 */
+  onPresence?(devices: string[]): void;
   /** 连接状态变化；重连时带下次重试延迟与原因。 */
   onStateChange(state: WsState, retryInMs?: number, error?: string): void;
 }
@@ -66,6 +70,28 @@ function parseEventFrame(raw: unknown): EventInfo | null {
   };
 }
 
+function parseDeviceList(raw: unknown): string[] | null {
+  if (!Array.isArray(raw) || raw.some((d) => typeof d !== 'string')) return null;
+  return raw as string[];
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary);
+}
+
+function base64ToBytes(text: string): Uint8Array | null {
+  try {
+    const binary = atob(text);
+    const out = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+    return out;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Hub 事件 WebSocket 客户端：一次性 ticket 握手、hello/revision/ping 帧、指数退避重连与看门狗。
  * 鉴权失败（ticket 401/403）不重试，交给上层提示重新解锁/配对。
@@ -117,6 +143,18 @@ export class HubEventSocket {
       }
     }
     this.handlers.onStateChange('idle');
+  }
+
+  /** 发送一条 awareness 密文帧；未连接时忽略（重连后会由协调器重发当前在线状态）。 */
+  sendAwareness(fileId: string, payload: Uint8Array): void {
+    const socket = this.socket;
+    if (!socket || this.stopped) return;
+    if (socket.readyState !== 1) return;
+    try {
+      socket.send(JSON.stringify({ type: 'awareness', fileId, payload: bytesToBase64(payload) }));
+    } catch {
+      // 连接刚断开；忽略，等着重连
+    }
   }
 
   private clearTimers(): void {
@@ -233,12 +271,26 @@ export class HubEventSocket {
     if (!frame || typeof frame.type !== 'string') return;
     if (frame.type === 'hello') {
       const seq = typeof frame.seq === 'number' ? frame.seq : 0;
-      this.handlers.onHello(seq, frame.resyncRequired === true);
+      const devices = parseDeviceList((frame as { devices?: unknown }).devices) ?? [];
+      this.handlers.onHello(seq, frame.resyncRequired === true, devices);
+      if (devices.length > 0) this.handlers.onPresence?.(devices);
       return;
     }
     if (frame.type === 'revision') {
       const event = parseEventFrame(frame);
       if (event) this.handlers.onEvent(event);
+      return;
+    }
+    if (frame.type === 'awareness') {
+      const body = frame as { fileId?: unknown; deviceId?: unknown; payload?: unknown };
+      if (typeof body.fileId !== 'string' || typeof body.deviceId !== 'string' || typeof body.payload !== 'string') return;
+      const payload = base64ToBytes(body.payload);
+      if (payload && payload.length > 0) this.handlers.onAwareness?.(body.fileId, body.deviceId, payload);
+      return;
+    }
+    if (frame.type === 'presence') {
+      const devices = parseDeviceList((frame as { devices?: unknown }).devices);
+      if (devices) this.handlers.onPresence?.(devices);
       return;
     }
     // ping 与未知帧只重置看门狗
