@@ -43,6 +43,7 @@ export default class ObsremotePlugin extends Plugin {
   private manualSyncNotice = false;
   private crdt: CrdtCoordinator | null = null;
   private editorBinding: CrdtEditorBinding | null = null;
+  private crdtRefreshInFlight = false;
 
   async onload(): Promise<void> {
     await this.loadSettings();
@@ -253,6 +254,47 @@ export default class ObsremotePlugin extends Plugin {
     }
     this.updateStatus();
     this.refreshSettings();
+  }
+
+  /** 切换 vault 级协同开关：先写 Hub，成功后再在本机生效（所有设备共享同一个值）。 */
+  async changeVaultCrdtEnabled(enabled: boolean): Promise<void> {
+    if (!this.isUnlocked() || !this.settings.deviceToken || !this.settings.vaultId) {
+      new Notice('obsremote: 请先解锁 vault 再切换协同编辑', 6000);
+      this.refreshSettings();
+      return;
+    }
+    try {
+      const saved = await this.hubClient().putVaultSettings(this.settings.vaultId, {
+        crdtEnabled: enabled,
+      });
+      this.settings.crdtEnabled = saved.crdtEnabled;
+      await this.saveSettings();
+      this.applyCrdtSettings();
+    } catch (error) {
+      this.lastError = describeError(error);
+      new Notice(`obsremote: 协同设置写入 Hub 失败：${this.lastError}`, 8000);
+      this.updateStatus();
+      this.refreshSettings();
+    }
+  }
+
+  /** 从 Hub 读取 vault 级协同开关并应用（解锁后与每次同步后调用，读取失败静默等下次）。 */
+  async refreshVaultCrdtSetting(): Promise<void> {
+    if (!this.isUnlocked() || !this.settings.deviceToken || !this.settings.vaultId) return;
+    if (this.crdtRefreshInFlight) return;
+    this.crdtRefreshInFlight = true;
+    try {
+      const remote = await this.hubClient().getVaultSettings(this.settings.vaultId);
+      if (remote.crdtEnabled !== this.settings.crdtEnabled) {
+        this.settings.crdtEnabled = remote.crdtEnabled;
+        await this.saveSettings();
+        this.applyCrdtSettings();
+      }
+    } catch {
+      // 读不到设置时保持本机值：下次同步/解锁再试
+    } finally {
+      this.crdtRefreshInFlight = false;
+    }
   }
 
   getConnectionState(): ConnectionState {
@@ -469,15 +511,19 @@ export default class ObsremotePlugin extends Plugin {
     this.startAutoSync();
   }
 
-  private buildEngine(): SyncEngine {
-    if (!this.subkeys) throw new Error('vault 尚未解锁');
+  private hubClient(): HubClient {
     const hubUrl = normalizeServerUrl(this.settings.hubUrl) ?? this.settings.hubUrl;
-    const api = new HubClient(
+    return new HubClient(
       hubUrl,
       obsidianTransport,
       this.settings.deviceToken,
       obsidianBinaryTransport,
     );
+  }
+
+  private buildEngine(): SyncEngine {
+    if (!this.subkeys) throw new Error('vault 尚未解锁');
+    const api = this.hubClient();
     return new SyncEngine({
       api,
       vaultIo: createObsidianVaultIo(this.app),
@@ -527,6 +573,7 @@ export default class ObsremotePlugin extends Plugin {
         },
         onEvent: (ev) => {
           if (ev.kind === 'doc_update' && ev.fileId) {
+            if (!this.settings.crdtEnabled) void this.refreshVaultCrdtSetting();
             void this.crdt?.onDocEvent(ev.fileId);
             return;
           }
@@ -559,6 +606,7 @@ export default class ObsremotePlugin extends Plugin {
       onReport: (report) => {
         this.lastSyncAt = Date.now();
         this.syncError = null;
+        void this.refreshVaultCrdtSetting();
         if (this.crdt && this.settings.crdtEnabled) {
           void this.crdt.pullAll().catch((error) => {
             this.lastError = describeError(error);
@@ -651,6 +699,7 @@ export default class ObsremotePlugin extends Plugin {
     this.crdt.setEnabled(this.settings.crdtEnabled);
     this.crdt.setExcludes(this.settings.crdtExcludePatterns);
     this.startAutoSync();
+    void this.refreshVaultCrdtSetting();
     this.editorBinding?.refreshAll();
     this.updateStatus();
     this.refreshSettings();
@@ -659,13 +708,7 @@ export default class ObsremotePlugin extends Plugin {
   /** 构建协同协调器（与 SyncEngine 共享 Hub 客户端参数，但独立的 api/vaultIo 实例）。 */
   private createCrdtCoordinator(): CrdtCoordinator {
     if (!this.subkeys) throw new Error('vault 尚未解锁');
-    const hubUrl = normalizeServerUrl(this.settings.hubUrl) ?? this.settings.hubUrl;
-    const api = new HubClient(
-      hubUrl,
-      obsidianTransport,
-      this.settings.deviceToken,
-      obsidianBinaryTransport,
-    );
+    const api = this.hubClient();
     return new CrdtCoordinator({
       api,
       vaultIo: createObsidianVaultIo(this.app),

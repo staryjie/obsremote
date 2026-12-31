@@ -16,7 +16,7 @@
 | A4 | 新设备接入 | 设备 C 同步后得到相同文本：从最新 snapshot + 其 `coveredSeq` 之后的 updates 还原。空 vault 也能还原。 |
 | A5 | Hub 零知识 | Hub 不保存明文笔记、路径或设备名；update/snapshot 走现有 blob 加密帧与 AAD（`obsremote:v1:blob:<vault_id>:<blob_id>`，`blob_id = hex(HMAC(blobIdKey, 明文))`），篡改或跨 vault 的 blob 会被客户端拒绝应用。 |
 | A6 | 快照压缩 | 自上次快照累计 ≥ 阈值（D5：64 条或 512 KiB）后自动生成新 snapshot；新设备只下载最新 snapshot + 之后的 updates；已上传 updates 仍可被校验。 |
-| A7 | 开关与范围 | 设置「协同编辑」默认关；关闭时行为与 M7 完全一致（不发任何 doc 请求）；开启后只对符合条件的 `.md` 生效，二进制与其它类型不受影响；可对单篇笔记开关。 |
+| A7 | 开关与范围 | 「协同编辑」是 vault 级设置（存 Hub `vaults.crdt_enabled`，迁移 0005，各设备共享；默认关）；关闭时行为与 M7 完全一致（不发任何 doc 请求）；开启后只对符合条件的 `.md` 生效，二进制与其它类型不受影响；`crdtExcludePatterns` 本机逐文件排除，命令可切换当前文件。 |
 | A8 | 历史与回滚 | 协同笔记仍按物化文本提交修订快照，历史 Modal 可看、可恢复；恢复到旧版本 = 把 Y.Text 替换为旧文本并上传一个 update，**所有设备收敛到恢复文本**（不是产生冲突副本）。 |
 | A9 | 删除与重命名 | 协同笔记删除走现有墓碑修订（doc 数据保留、停止拉取）；重命名走现有元数据，file_id 不变，协同状态跟随 file_id。 |
 | A10 | 回归与可测 | 现有测试全绿、`npm run typecheck`/`npm run build` 与 `go test ./...`/`go vet` 全绿；新增测试覆盖 Hub 新端点与插件 CRDT 纯逻辑、协调层（假 API/假 vault）与引擎集成。协同不启用的 vault 行为不变。 |
@@ -221,11 +221,12 @@ ALTER TABLE events ADD COLUMN update_id TEXT;
 
 ### 5.8 设置与范围（`crdtEnabled`、`crdtExcludePatterns`）
 
-- `DEFAULT_SETTINGS` 新增：`crdtEnabled: false`、`crdtExcludePatterns: []`（每行一个 glob/路径，语义复用排除规则；与 `excludePatterns` 叠加）。
+- `crdtEnabled` 是 **vault 级设置**，以 Hub 的 `vaults.crdt_enabled`（迁移 `0005_vault_crdt.sql`，默认 0）为准，插件设置里的 `crdtEnabled` 只作本机缓存；通过 `GET/PUT /api/v1/vaults/:vault_id/settings`（设备鉴权；PUT body `{"crdtEnabled": bool}`）读写，Hub 不支持该端点时读取静默失败、开关保持默认关闭。
+- 本地默认新增 `crdtExcludePatterns: []`（每行一个 glob/路径，语义复用排除规则；与 `excludePatterns` 叠加）。
 - 范围规则（`isEligible(path)`）：`crdtEnabled` && 路径以 `.md` 结尾 && 不在 `excludePatterns` 与 `crdtExcludePatterns` 命中范围 && 已有 `state.files` 条目。`二进制`、`.obsidian/` 等由排除规则天然排除。
 - 单文件开关：命令 `toggle-current-file-crdt`（「切换当前笔记协同」）：若当前文件在除外列表中则移除（加入协同）、否则加入除外列表；保存设置并 `coordinator.setEnabled/setExcludes`。
-- 设置页「协同编辑」段：说明文字（默认关闭；开启后上述 `.md` 参与；`Yjs` 字符级合并；Hub 零知识；历史仍为物化快照）、开关、排除文本域、状态提示（未解锁时提示先解锁；当前已参与文件数）。
-- 开关切换：开启 → 解锁状态下立即 `pullAll()`（含 `ensureDoc`）；未解锁则等解锁后；关闭 → 断开绑定、停拉取与上传（已入队上传仍可完成或丢弃未发出的内存队列；磁盘与 index 保留）。
+- 设置页「协同编辑」段：说明文字（vault 级开关，保存到 Hub、所有设备共享，默认关闭；未解锁时禁用）、开关、排除文本域、状态提示（未解锁时提示先解锁；当前已参与文件数）。
+- 开关切换：设置页开关 → `main.ts` 的 `changeVaultCrdtEnabled` 先 `putVaultSettings`，成功后才应用本机并 `saveSettings`；失败 Notice 并 `refreshSettings()` 回退 UI。开启 → 立即 `pullAll()`（含 `ensureDoc`）；关闭 → 断开绑定、停拉取与上传（已入队上传仍可完成；磁盘与 index 保留）。其他设备在解锁后、每次对账（`onReport`）与收到 `doc_update` 时经 `refreshVaultCrdtSetting` 读取该设置并跟随切换，避免出现「一台开协同一台走旧通道」的混合模式。
 - 状态：`main.ts` 的 `syncNow` 提示与设置卡片不变；`coordinator` 的错误经 `lastError`/Notice 展示（每文件每轮最多一次）。
 
 ### 5.9 常⻅错误与提示
@@ -266,7 +267,7 @@ ALTER TABLE events ADD COLUMN update_id TEXT;
 
 | 编号 | 问题 | 推荐 | 备选与影响 |
 |---|---|---|---|
-| D1 | 协同范围与默认 | vault 级 `crdtEnabled` **默认关闭**；开启后全部 `.md` 参与（受现有排除规则约束），`crdtExcludePatterns` 逐文件排除，命令可切换当前文件 | 「仅 opt-in 列表」：默认全不参与，对用户更保守但开启成本高 |
+| D1 | 协同范围与默认 | vault 级 `crdtEnabled` **默认关闭**，值存 Hub（`vaults.crdt_enabled`，迁移 0005）由所有设备共享（S10 修正：原为设备本地设置，会导致混合模式）；开启后全部 `.md` 参与（受现有排除规则约束），`crdtExcludePatterns` 本机逐文件排除，命令可切换当前文件 | 「仅 opt-in 列表」：默认全不参与，对用户更保守但开启成本高；每设备本地开关注定产生混合模式，已否决 |
 | D2 | 编辑器绑定实现 | 优先 `y-codemirror.next`（`yCollab` + 本地 `Awareness`/`ySyncPlugin`），全局 `ViewPlugin` + `Compartment` 按文件挂载；不兼容则自研极简绑定 | 纯自研：无新依赖但工作量大、undo/光标映射易错 |
 | D3 | 外部修改→update 的 diff | `node-diff3` 行级 `diffIndices`（已安装，无新依赖） | `fast-diff`（Apx-2.0，52 KB）字符级更细但多一个依赖 |
 | D4 | 首次初始化竞争 | `POST .../doc` 做 CAS：201 赢家；409 输家加入已有文档并把本地文本 diff 成 update 上传 | 服务端合并初始快照：Zero-knowledge 下无法比较内容，放弃 |
@@ -324,3 +325,10 @@ ALTER TABLE events ADD COLUMN update_id TEXT;
 - `crdt/coordinator.ts`：`resetFromSnapshot(fileId): Promise<boolean>` —— 校验协同成员/暂停/路径与 Hub 快照；取最新快照（`fetchPlain`）后 `newDocFromBytes` → `pullUpdatesInto(latest.coveredSeq)`，清理该文件定时器、待上传 update 与幂等 updateId，`destroy` 旧 Y.Doc 后挂载新文档；写回 `index.files[fileId]`（`cursor`/`snapshotId`/`coveredSeq`，计数清零）；未绑定编辑器时写盘；安排物化。无快照/已暂停/非协同文件返回 `false` 并提示。
 - `main.ts`：命令 `obsremote: 从最新快照重置当前笔记协同`（`checkCallback` 仅 `.md`）；`confirmAction`（danger）确认后执行 `resetFromSnapshot`，随后 `editorBinding.refreshAll()` 重挂编辑器的 `yCollab`；未开启协同/未解锁/未参与协同给出 Notice。
 - 测试：`tests/crdt-coordinator.test.ts` 新增「resetFromSnapshot：丢弃本地状态，用最新快照与后续 updates 重建」「resetFromSnapshot：非协同文件与已暂停（远端删除）文件不支持」；`npm run typecheck`、`npm test`（28 文件 254 用例）、`npm run build` 通过。
+
+### S10（vault 级协同开关，2026-12-31）
+
+- 背景：协同开关原为设备本地设置；一台设备开启、另一台未开启时两套通道（旧修订同步与 CRDT 文档层）各自写，`syncCrdtFromRemote` 对 CRDT 文件的旧修订只同步元数据，导致另一端文本变化静默丢失。
+- Hub：迁移 `0005_vault_crdt.sql`（`ALTER TABLE vaults ADD COLUMN crdt_enabled INTEGER NOT NULL DEFAULT 0`；对已有 doc 数据的 vault 回填 1）；`store.Vault.CrdtEnabled` 与 `SetVaultCrdtEnabled`；新端点 `GET/PUT /api/v1/vaults/:vault_id/settings`（`{"crdtEnabled": bool}`，缺字段 400 invalid_request，跨 vault 403 forbidden）；备份 schema 版本 4→5。
+- 插件：`remote/api.ts` 新增 `VaultSettings/getVaultSettings/putVaultSettings`；`main.ts` 新增 `changeVaultCrdtEnabled`（先写 Hub 再写本机，失败回退 UI）与 `refreshVaultCrdtSetting`（解锁后、每次 `onReport`、收到未开启协同时的 `doc_update` 触发刷新，读取失败静默）；`settings.ts` 开关改为 vault 级说明并在未解锁时禁用。
+- 测试：`store/store_vault_settings_test.go`、`httpapi/settings_test.go`、`plugin/tests/api-settings.test.ts`；`go test ./...` 全过，`npm run typecheck` 通过，`npm test` 30 文件 260 用例全过。

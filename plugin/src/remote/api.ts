@@ -17,6 +17,11 @@ export interface PairRedeemResult {
   token: string;
 }
 
+/** vault 级共享设置（存在 Hub，所有设备共用同一份）。 */
+export interface VaultSettings {
+  crdtEnabled: boolean;
+}
+
 export interface HttpRequestInit {
   url: string;
   method: 'GET' | 'POST' | 'PUT';
@@ -298,6 +303,20 @@ export class HubClient {
     await this.request('PUT', `/api/v1/vaults/${encodeURIComponent(vaultId)}/key`, bundle);
   }
 
+  /** 读取 vault 级共享设置（协同编辑开关等）。 */
+  async getVaultSettings(vaultId: string): Promise<VaultSettings> {
+    const parsed = await this.request('GET', `${this.vaultPath(vaultId)}/settings`);
+    return parseVaultSettings(parsed);
+  }
+
+  /** 写入 vault 级共享设置；成功返回 Hub 保存后的值。 */
+  async putVaultSettings(vaultId: string, settings: VaultSettings): Promise<VaultSettings> {
+    const parsed = await this.request('PUT', `${this.vaultPath(vaultId)}/settings`, {
+      crdtEnabled: settings.crdtEnabled,
+    });
+    return parseVaultSettings(parsed);
+  }
+
   private vaultPath(vaultId: string): string {
     return `/api/v1/vaults/${encodeURIComponent(vaultId)}`;
   }
@@ -558,6 +577,14 @@ export class HubClient {
     }
     return { snapshotId: body.snapshotId };
   }
+}
+
+function parseVaultSettings(raw: unknown): VaultSettings {
+  const body = raw as { crdtEnabled?: unknown } | null;
+  if (!body || typeof body.crdtEnabled !== 'boolean') {
+    throw new HubApiError(200, 'bad_response', 'Hub 返回的 vault 设置不完整');
+  }
+  return { crdtEnabled: body.crdtEnabled };
 }
 
 function parseEvent(raw: unknown): EventInfo {

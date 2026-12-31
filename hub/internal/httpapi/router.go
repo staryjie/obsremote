@@ -104,6 +104,9 @@ func NewRouter(d Deps) *gin.Engine {
 	vaults.Use(d.requireDevice())
 	vaults.GET("/key", d.handleGetKey)
 	vaults.PUT("/key", d.handlePutKey)
+	// vault 级共享设置（协同编辑开关），所有设备读取同一份。
+	vaults.GET("/settings", d.handleGetVaultSettings)
+	vaults.PUT("/settings", d.handlePutVaultSettings)
 	vaults.POST("/revisions", d.handlePutRevision)
 	vaults.GET("/files", d.handleListFiles)
 	vaults.GET("/revisions", d.handleListRevisions)

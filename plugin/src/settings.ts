@@ -204,17 +204,19 @@ export class ObsremoteSettingTab extends PluginSettingTab {
       cls: 'obsremote-hint',
       text:
         '开启后，已同步的 Markdown 笔记由 Yjs 在字符级合并多端编辑：文本 update 加密上传（Hub 零知识），' +
-        '历史仍按物化快照记录（不是每次字符编辑）。二进制、非 .md 与命中排除规则的路径不受影响。',
+        '历史仍按物化快照记录（不是每次字符编辑）。二进制、非 .md 与命中排除规则的路径不受影响。' +
+        '开关是 vault 级设置，保存在 Hub，解锁后各设备自动沿用同一状态。',
     });
     new Setting(containerEl)
       .setName('协同编辑')
-      .setDesc('默认关闭；关闭时行为与之前版本一致，不发任何协同请求')
+      .setDesc('vault 级开关，保存在 Hub、所有设备共享；默认关闭，关闭时不发任何协同请求')
       .addToggle((toggle) =>
-        toggle.setValue(this.plugin.settings.crdtEnabled).onChange(async (value) => {
-          this.plugin.settings.crdtEnabled = value;
-          await this.plugin.saveSettings();
-          this.plugin.applyCrdtSettings();
-        }),
+        toggle
+          .setValue(this.plugin.settings.crdtEnabled)
+          .setDisabled(!this.plugin.isUnlocked())
+          .onChange(async (value) => {
+            await this.plugin.changeVaultCrdtEnabled(value);
+          }),
       );
     new Setting(containerEl)
       .setName('协同排除规则')

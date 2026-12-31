@@ -256,7 +256,7 @@ CREATE TABLE doc_snapshots (
 - **删除**与**回滚**都是“新修订”：删除 = manifest 内 `deleted:true`；回滚 = 用旧修订内容重新提交新修订（`parents=[当前 head]`）。服务端不理解语义，只存 DAG。
 - 多父节点（`revision_parents` 多行）表示一次合并提交。
 - `seq` 全局单调递增，作为客户端游标与事件顺序。
-- 迁移清单：`0001_init.sql`（上表主体）→ `0002_revision_chunks.sql`（CDC 分块）→ `0003_crdt.sql`（`doc_updates`/`doc_snapshots`/`events.update_id`）→ `0004_vault_name.sql`；`doc_updates`/`doc_snapshots` 的 blob 计入 `blobs.refcount`，`DeleteVault` 同步清理；GC 按每文件最新快照的 `covered_seq` 与 `retention.doc_grace_hours`（默认 24h）清理已被覆盖且超宽限期的更新与旧快照（见 crdt-design D8）。
+- 迁移清单：`0001_init.sql`（上表主体）→ `0002_revision_chunks.sql`（CDC 分块）→ `0003_crdt.sql`（`doc_updates`/`doc_snapshots`/`events.update_id`）→ `0004_vault_name.sql` → `0005_vault_crdt.sql`（`vaults.crdt_enabled`）；`doc_updates`/`doc_snapshots` 的 blob 计入 `blobs.refcount`，`DeleteVault` 同步清理；GC 按每文件最新快照的 `covered_seq` 与 `retention.doc_grace_hours`（默认 24h）清理已被覆盖且超宽限期的更新与旧快照（见 crdt-design D8）。
 
 ### 4.2 Blob 存储布局
 ```
@@ -288,6 +288,7 @@ data/
 | GET | `/vaults/{vault_id}/files/{file_id}/updates?since=&limit=` | 按 seq 升序拉 doc updates（limit 默认 200，上限 500） |
 | POST | `/vaults/{vault_id}/files/{file_id}/updates` | 提交 doc update {updateId, blobId, ciphertextBytes} → 201 {updateId, seq}（同 updateId 重放 200，冲突 400） |
 | POST | `/vaults/{vault_id}/files/{file_id}/snapshots` | 追加压缩快照 {snapshotId, blobId, coveredSeq, ciphertextBytes}（coveredSeq 不得超过当前最大 seq） |
+| GET/PUT | `/vaults/{vault_id}/settings` | 读取/更新 vault 级设置 {crdtEnabled: bool}（GET 返回当前值；PUT 必须带该字段，缺字段 400 invalid_request） |
 | GET | `/vaults/{vault_id}/events?since=&limit=` | 补事件（断线重连/落后补齐） |
 | POST | `/vaults/{vault_id}/ws-ticket` | 取一次性短期 WS ticket（避免 token 进 URL） |
 | WS | `/vaults/{vault_id}/events/ws?ticket=&since=` | 实时推送（ticket 鉴权；`since` 用于 hello 的 resyncRequired） |
@@ -442,7 +443,7 @@ obsremote/
 - **HTTP**：Gin；中间件：请求 ID（`X-Request-Id` 透传/生成）、访问日志（zap 结构化：方法、路由模板、状态码、耗时、客户端 IP、请求 ID，**不记录**请求体、`Authorization` 与配对码）、panic 恢复、鉴权（Bearer）、限速、请求体大小上限（blob 上传，如 512 MiB 可配）。
 - **运维探针**：`/healthz` 存活（版本 + 协议版本，不依赖存储）；`/readyz` 就绪（检查 SQLite 连通，失败返回 503）。
 - **SQLite 驱动**：优先 `modernc.org/sqlite`（纯 Go，免 CGO，便于静态构建/Docker 小镜像）；如遇性能问题再评估 `mattn/go-sqlite3`。
-- **迁移**：`migrations/*.sql`，启动时检查版本并执行；`schema_migrations` 记录。当前迁移：`0001_init.sql`、`0002_revision_chunks.sql`、`0003_crdt.sql`、`0004_vault_name.sql`。
+- **迁移**：`migrations/*.sql`，启动时检查版本并执行；`schema_migrations` 记录。当前迁移：`0001_init.sql`、`0002_revision_chunks.sql`、`0003_crdt.sql`、`0004_vault_name.sql`、`0005_vault_crdt.sql`。
 - **管理 CLI**（同一二进制）：
   - `obsremote-hub admin vault create [-ttl 秒] [-name 名称]` → 输出 vault_id + name + 一次性配对码（TTL）
   - `obsremote-hub admin vault list` → 各 vault 的名称/密钥/设备/待用配对码计数
@@ -536,7 +537,7 @@ limits:
 - **M6 部署（已完成）**：Docker Compose（默认仅局域网 HTTP，可选 Caddy HTTPS）、绑定目录数据卷与可配端口、`admin backup/restore`、`docs/deploy.md` 运维文档。详细设计与实施记录见 [docs/m6-design.md](./m6-design.md)。
 - **M2 补充：CDC 分块（已完成）**：Gear-CDC 固定参数切块、`revision_chunks` 表、`PUT /revisions` 的 `chunkBlobIds`、插件分块上传与逐块校验下载；详细设计与实施记录见 [docs/cdc-design.md](./cdc-design.md)。
 - **M7 管理 Web 界面（已完成）**：Hub 同一二进制内嵌 `/admin/` 页面，用管理令牌登录后完成 vault 新建/删除、配对码生成、设备吊销、GC、备份创建/下载等原 CLI 功能；恢复仍需停 Hub 走 CLI。详细设计与实施记录见 [docs/webui-design.md](./webui-design.md)。
-- **M8 笔记级 CRDT 协同（已完成）**：vault 级「协同编辑」开关（默认关闭）下对 `.md` 启用 Yjs 文档层（文档级 Y.Text 字符合并、`doc_updates`/`doc_snapshots`、`doc_update` 事件、物化修订快照与历史/恢复联动），Hub 仍零知识。插件端协调器、CM6 编辑器绑定、设置与命令均已实现，真实验收通过；详细设计与决策点见 [docs/crdt-design.md](./crdt-design.md)。
+- **M8 笔记级 CRDT 协同（已完成）**：vault 级「协同编辑」开关（存 Hub、默认关闭、各设备共享）下对 `.md` 启用 Yjs 文档层（文档级 Y.Text 字符合并、`doc_updates`/`doc_snapshots`、`doc_update` 事件、物化修订快照与历史/恢复联动），Hub 仍零知识。插件端协调器、CM6 编辑器绑定、设置与命令均已实现，真实验收通过；详细设计与决策点见 [docs/crdt-design.md](./crdt-design.md)。
 - **后续**：移动端（iOS/Android）。
 
 ---

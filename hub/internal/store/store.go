@@ -124,6 +124,8 @@ type Vault struct {
 	WrappedKey []byte
 	WrappedVer int
 	KeyVersion int
+	// CrdtEnabled 是 vault 级协同编辑开关，由 Hub 保存、各设备共享。
+	CrdtEnabled bool
 }
 
 // HasKey 报告 vault 是否已经存有数据密钥。
@@ -167,11 +169,26 @@ func (s *Store) RenameVault(vaultID, name string) error {
 	return nil
 }
 
+// SetVaultCrdtEnabled 设置 vault 级协同编辑开关；vault 不存在返回 ErrNotFound。
+func (s *Store) SetVaultCrdtEnabled(vaultID string, enabled bool) error {
+	value := 0
+	if enabled {
+		value = 1
+	}
+	if _, err := s.db.Exec(`UPDATE vaults SET crdt_enabled = ? WHERE vault_id = ?`, value, vaultID); err != nil {
+		return fmt.Errorf("set vault crdt enabled: %w", err)
+	}
+	if _, err := s.GetVault(vaultID); err != nil {
+		return err
+	}
+	return nil
+}
+
 func (s *Store) GetVault(vaultID string) (*Vault, error) {
-	row := s.db.QueryRow(`SELECT vault_id, name, created_at, kdf_alg, kdf_ops, kdf_mem_kib, kdf_salt, wrapped_key, wrapped_ver, key_version
+	row := s.db.QueryRow(`SELECT vault_id, name, created_at, kdf_alg, kdf_ops, kdf_mem_kib, kdf_salt, wrapped_key, wrapped_ver, key_version, crdt_enabled
 		FROM vaults WHERE vault_id = ?`, vaultID)
 	v := &Vault{}
-	err := row.Scan(&v.VaultID, &v.Name, &v.CreatedAt, &v.KdfAlg, &v.KdfOps, &v.KdfMemKib, &v.KdfSalt, &v.WrappedKey, &v.WrappedVer, &v.KeyVersion)
+	err := row.Scan(&v.VaultID, &v.Name, &v.CreatedAt, &v.KdfAlg, &v.KdfOps, &v.KdfMemKib, &v.KdfSalt, &v.WrappedKey, &v.WrappedVer, &v.KeyVersion, &v.CrdtEnabled)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
