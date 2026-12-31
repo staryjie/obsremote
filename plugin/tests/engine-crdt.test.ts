@@ -216,11 +216,11 @@ async function makeCtx(opts?: { io?: FakeVaultIo; api?: FakeHubApi; subkeys?: Va
 }
 
 describe('SyncEngine 协同文件豁免（M8 §5.6）', () => {
-  it('远端协同文件只记元数据：不下载文本、不产生冲突副本、不发布墓碑', async () => {
+  it('远端协同文件只记元数据：不下载文本、不产生冲突副本；本地缺失才发墓碑', async () => {
     const ctx = await makeCtx();
     const head = await seedRemote(ctx.api, ctx.subkeys, {
       fileId: 'file-crdt',
-      revId: 'rev-1',
+      revId: 'rev-remote-1',
       path: 'notes/a.md',
       text: 'remote text v1',
     });
@@ -237,10 +237,38 @@ describe('SyncEngine 协同文件豁免（M8 §5.6）', () => {
       size: 14,
       mtimeMs: 777,
     });
-    // 状态有、本地没有 → 第二轮也不应发墓碑
+    // 状态有、本地没有 → 协调器 index 有条目（已物化）→ 视为本地删除，发布墓碑
     const second = await ctx.engine.syncOnce();
-    expect(second.deletedRemote).toBe(0);
-    expect((await remoteManifest(ctx.api, ctx.subkeys, 'file-crdt')).deleted).toBe(false);
+    expect(second.deletedRemote).toBe(1);
+    expect(ctx.deleted).toEqual(['file-crdt']);
+    expect((await remoteManifest(ctx.api, ctx.subkeys, 'file-crdt')).deleted).toBe(true);
+  });
+
+  it('协同文件本地删除（多个 heads）发布墓碑，parents 取全部 heads', async () => {
+    const ctx = await makeCtx();
+    await seedRemote(ctx.api, ctx.subkeys, {
+      fileId: 'file-crdt',
+      revId: 'rev-remote-1',
+      path: 'notes/a.md',
+      text: 'remote text v1',
+    });
+    await seedRemote(ctx.api, ctx.subkeys, {
+      fileId: 'file-crdt',
+      revId: 'rev-remote-2',
+      path: 'notes/a.md',
+      text: 'remote text v2',
+    });
+    ctx.crdtIds.add('file-crdt');
+    await ctx.engine.syncOnce();
+
+    const report = await ctx.engine.syncOnce();
+    expect(report.deletedRemote).toBe(1);
+    expect(ctx.deleted).toEqual(['file-crdt']);
+    expect((await remoteManifest(ctx.api, ctx.subkeys, 'file-crdt')).deleted).toBe(true);
+    const tombstone = (ctx.api.revisions.get('file-crdt') ?? []).find((r) => r.revId !== 'rev-remote-1' && r.revId !== 'rev-remote-2');
+    expect(tombstone?.parents.sort()).toEqual(['rev-remote-1', 'rev-remote-2']);
+    const state = await loadState(stateAdapterFromVaultIo(ctx.io), VAULT_DIR, VAULT_ID);
+    expect(state!.files['file-crdt']).toBeUndefined();
   });
 
   it('远端改名只搬本地文件与状态，不重新下载内容', async () => {

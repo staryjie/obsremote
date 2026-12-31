@@ -207,7 +207,7 @@ ALTER TABLE events ADD COLUMN update_id TEXT;
    - `state.files[fileId]` 保持更新（`path/rev/hash/size/mtimeMs`），避免每轮重复对账；`hash` 用 `docText` 的 contentHash 反映本地物化快照。
 3. **物化修订（`materializeRevision`）**：coordinator 在「doc 变化后 3 s 无新变化」或「编辑器保存」时调用引擎的修订上传路径（`uploadRevision`，`parents=当前全部 heads`）；若 `contentHash` 与当前 head 快照一致则跳过。物化失败不阻塞 CRDT 上传（下轮重试）。
 4. **历史（M5）**：历史列表/预览完全沿用现有修订接口（快照粒度为物化时刻，不是每次字符编辑）。**恢复**：`restoreHistoryVersion` 命中协同文件时改为 `coordinator.onRestoreHistory(fileId, oldText)`：`Y.transact` 用 `replaceDocText(doc, oldText)`（delete 全部 + insert），产生 update 上传；本地写盘/编辑器更新与普通远端应用一致；所有设备经 update 收敛到恢复文本；物化修订随后产生。
-5. **删除与恢复**：删除 → 现有墓碑修订 + 删除本地文件 + coordinator 停止拉取该 file（保留本地 doc/index）；从历史恢复已删除的协同文件 → 现有恢复流程重新落盘 + 若 local index 仍在，coordinator 重新进入拉取；若文档文本与恢复文本不同 → `replaceDocText` + update（与上面一致），确保各端收敛。
+5. **删除与恢复**：删除 → 现有墓碑修订 + 删除本地文件 + coordinator 停止拉取该 file（保留本地 doc/index）；本地删除由引擎按「本次同步开始前已跟踪的文件、且本地路径缺失」判定，协同文件同样适用（index 有条目即已物化过；本次同步新建的远端元数据条目不算删除，避免「尚未物化」误判），协同文件墓碑的 parents 取当前全部 heads。从历史恢复已删除的协同文件 → 现有恢复流程重新落盘 + 若 local index 仍在，coordinator 重新进入拉取；若文档文本与恢复文本不同 → `replaceDocText` + update（与上面一致），确保各端收敛。
 6. **重命名**：`file_id` 不变 → coord 的 index 按 `file_id` 键，路径更新只影响写盘/绑定查找；沿用现有 rename 检测。
 7. **关闭协同开关**：coordinator 停止拉取/绑定/上传；`index` 保留。这些 `.md` 回到普通文件路径：引擎按现有冲突合并处理（可能产生冲突副本）；重新开启时以 Hub doc 为准收敛（本地与 doc 的差异转 update）。
 
@@ -332,3 +332,9 @@ ALTER TABLE events ADD COLUMN update_id TEXT;
 - Hub：迁移 `0005_vault_crdt.sql`（`ALTER TABLE vaults ADD COLUMN crdt_enabled INTEGER NOT NULL DEFAULT 0`；对已有 doc 数据的 vault 回填 1）；`store.Vault.CrdtEnabled` 与 `SetVaultCrdtEnabled`；新端点 `GET/PUT /api/v1/vaults/:vault_id/settings`（`{"crdtEnabled": bool}`，缺字段 400 invalid_request，跨 vault 403 forbidden）；备份 schema 版本 4→5。
 - 插件：`remote/api.ts` 新增 `VaultSettings/getVaultSettings/putVaultSettings`；`main.ts` 新增 `changeVaultCrdtEnabled`（先写 Hub 再写本机，失败回退 UI）与 `refreshVaultCrdtSetting`（解锁后、每次 `onReport`、收到未开启协同时的 `doc_update` 触发刷新，读取失败静默）；`settings.ts` 开关改为 vault 级说明并在未解锁时禁用。
 - 测试：`store/store_vault_settings_test.go`、`httpapi/settings_test.go`、`plugin/tests/api-settings.test.ts`；`go test ./...` 全过，`npm run typecheck` 通过，`npm test` 30 文件 260 用例全过。
+
+### S11（协同文件本地删除的墓碑传播，2026-12-31）
+
+- 背景：阶段 C 原先跳过所有 `isCrdtFile` 且本地缺失的文件（视为「尚未物化」），用户删除协同笔记不产生墓碑，其他设备不删本地文件、两端状态栏仍显示「已同步」（真机复测暴露）。
+- 修复：`plugin/src/sync/engine.ts` 在 `syncOnce` 开始时记录 `initiallyTracked`（本次同步开始前已跟踪的 fileId）；阶段 C 只对「之前已跟踪且本地路径缺失」的文件判定本地删除，不再跳过协同文件；协同文件墓碑的 `parents` 取当前全部 heads（非协同文件的冲突跳过逻辑不变）。
+- 测试：`plugin/tests/engine-crdt.test.ts` 更新「远端协同文件只记元数据：不下载文本、不产生冲突副本；本地缺失才发墓碑」（第二轮同步发布墓碑并通知协调器），并新增「协同文件本地删除（多个 heads）发布墓碑，parents 取全部 heads」；`npm run typecheck`、`npm test` 30 文件 261 用例通过。

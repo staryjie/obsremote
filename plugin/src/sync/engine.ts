@@ -348,6 +348,9 @@ export class SyncEngine {
 
     const report = emptyReport();
     const persist = (): Promise<void> => saveState(this.stateAdapter, this.vaultDir, this.vaultId, state);
+    // 本次同步开始前已跟踪的文件：只有它们才可能是「本地删除」；
+    // 本次刚记录的远端协同文件（尚未物化、本地没有文件）不算删除。
+    const initiallyTracked = new Set(Object.keys(state.files));
 
     const remote = await this.api.listFiles(this.vaultId);
     const headsByFile = new Map<string, RevisionInfo[]>();
@@ -1160,17 +1163,19 @@ export class SyncEngine {
     // ── 阶段 C：本地删除 → 远端墓碑 ─────────────────────────────────
     for (const [fileId, st] of Object.entries(state.files)) {
       if (localPaths.has(st.path)) continue;
-      // 协同文件的本地缺失（例如本地刚删、尚未物化）由 CRDT 层处理，不发布墓碑
-      if (this.crdt?.isCrdtFile(fileId)) continue;
+      if (!initiallyTracked.has(fileId)) continue;
+      const isCrdt = this.crdt?.isCrdtFile(fileId) ?? false;
       const heads = headsByFile.get(fileId) ?? [];
       const singleHead = heads.length === 1 ? heads[0] : null;
-      if (singleHead && singleHead.revId !== st.rev) {
+      // 协同文件：协调器 index 有条目说明该文件已被物化（写盘后才记 index），
+      // 本地缺失即视为用户删除 → 发布墓碑（parents 取全部 heads）并通知协调器暂停该文件（设计 A9）。
+      if (!isCrdt && singleHead && singleHead.revId !== st.rev) {
         report.conflicts.push({ path: st.path, reason: 'remote_changed_while_local_deleted' });
         continue;
       }
       await this.uploadRevision({
         fileId,
-        parents: [st.rev],
+        parents: isCrdt && heads.length > 0 ? heads.map((h) => h.revId) : [st.rev],
         path: st.path,
         bytes: new Uint8Array(0),
         hash: '',
