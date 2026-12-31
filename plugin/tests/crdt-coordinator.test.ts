@@ -661,6 +661,24 @@ describe('CrdtCoordinator（M8 §5）', () => {
     expect(await d.coordinator.editorTarget('notes/a.md')).toBeNull();
   });
 
+  it('editorTarget：内存索引尚未加载（重启后首次绑定）时先读取本地索引，不静默返回 null', async () => {
+    const hub = new FakeCrdtHub();
+    const io = new MemoryIo();
+    const first = await makeDevice({ hub, io });
+    first.io.put('notes/a.md', 'hello editor');
+    track(first.engine, 'file-1', 'notes/a.md');
+    await first.coordinator.pullAll();
+
+    // 模拟重启：同一份本地磁盘（索引文件仍在）与 Hub，但新协调器的内存索引还是空的
+    const second = await makeDevice({ hub, io });
+    track(second.engine, 'file-1', 'notes/a.md');
+    expect(second.coordinator.isCrdtFile('file-1')).toBe(false);
+    const target = await second.coordinator.editorTarget('notes/a.md');
+    expect(target?.fileId).toBe('file-1');
+    expect(target?.ytext.toString()).toBe('hello editor');
+    expect(target?.awareness).toBeDefined();
+  });
+
   it('resetFromSnapshot：丢弃本地状态，用最新快照与后续 updates 重建', async () => {
     const d = await makeDevice();
     d.io.put('notes/a.md', 'base');

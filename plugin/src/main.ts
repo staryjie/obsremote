@@ -264,11 +264,14 @@ export default class ObsremotePlugin extends Plugin {
     coordinator.setEnabled(this.settings.crdtEnabled);
     coordinator.setExcludes(this.settings.crdtExcludePatterns);
     if (this.settings.crdtEnabled && this.isUnlocked()) {
-      void coordinator.pullAll().catch((error) => {
-        this.lastError = describeError(error);
-        new Notice(`obsremote: 协同同步失败：${this.lastError}`, 8000);
-        this.updateStatus();
-      });
+      void coordinator
+        .pullAll()
+        .then(() => this.editorBinding?.refreshAll())
+        .catch((error) => {
+          this.lastError = describeError(error);
+          new Notice(`obsremote: 协同同步失败：${this.lastError}`, 8000);
+          this.updateStatus();
+        });
     }
     this.updateStatus();
     this.refreshSettings();
@@ -652,9 +655,12 @@ export default class ObsremotePlugin extends Plugin {
         this.syncError = null;
         void this.refreshVaultCrdtSetting();
         if (this.crdt && this.settings.crdtEnabled) {
-          void this.crdt.pullAll().catch((error) => {
-            this.lastError = describeError(error);
-          });
+          void this.crdt
+            .pullAll()
+            .then(() => this.editorBinding?.refreshAll())
+            .catch((error) => {
+              this.lastError = describeError(error);
+            });
         }
         this.updateStatus();
         this.refreshSettings();

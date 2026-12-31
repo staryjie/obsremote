@@ -918,7 +918,11 @@ export class CrdtCoordinator {
         break;
       }
     }
-    if (fileId === null || !this.isCrdtFile(fileId)) return null;
+    if (fileId === null) return null;
+    // 重启/解锁后首次评估绑定时内存索引仍为空：先载入本地索引（isCrdtFile 依赖它），
+    // 否则绑定会被判为「不在协同范围」而静默放弃，直到用户切换文件才会再次评估。
+    await this.ensureIndex();
+    if (!this.isCrdtFile(fileId)) return null;
     const doc = await this.runtimeDoc(fileId, path);
     if (!doc) return null;
     const awareness = this.awarenesses.get(fileId);
