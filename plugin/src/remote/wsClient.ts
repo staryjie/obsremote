@@ -18,7 +18,7 @@ export interface HubEventSocketOptions {
   token: string;
   transport: Transport;
   handlers: WsHandlers;
-  /** 测试注入；默认用全局 WebSocket（Obsidian 桌面的 Electron 提供）。 */
+  /** 测试注入；默认用全局 WebSocket（桌面 Electron 与移动端 WebView 均提供）。 */
   websocketImpl?: typeof WebSocket;
   /** 测试注入抖动随机源；默认 Math.random。 */
   random?: () => number;

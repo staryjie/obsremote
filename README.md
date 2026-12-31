@@ -1,6 +1,6 @@
 # Obsidian Remote Sync（obsremote）
 
-自托管的 Obsidian 远程 vault 同步：多台桌面设备之间实时双向同步，端到端加密，文件级三方合并与冲突副本，支持版本历史与回滚。
+自托管的 Obsidian 远程 vault 同步：多台桌面与移动设备之间实时双向同步，端到端加密，文件级三方合并与冲突副本，支持版本历史与回滚。
 
 ## 状态
 
@@ -33,7 +33,7 @@ M8（笔记级 CRDT 协同）已完成：在 vault 级「协同编辑」开关�
 
 ## 安装插件（GitHub Release + BRAT）
 
-插件以 GitHub Release 分发（<https://github.com/staryjie/obsremote>，当前桌面端）：
+插件以 GitHub Release 分发（<https://github.com/staryjie/obsremote>，桌面端与移动端共用同一份 `main.js`，manifest `isDesktopOnly: false`）：
 
 1. Obsidian 设置 → 第三方插件 → 浏览 → 搜索并安装 **BRAT**（Beta Reviewers Auto-update Tester），启用。
 2. BRAT 设置 → **Add Beta plugin** → 填 `staryjie/obsremote` → 选中 `Obsidian Remote Sync` → Add Plugin。
