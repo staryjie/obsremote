@@ -20,7 +20,7 @@ M5（版本历史与回滚）已完成：插件按文件查看修订历史（分
 
 M6（部署与运维）已完成：`deploy/docker-compose.yml` 改为绑定目录数据卷、可配端口、`/readyz` 健康检查与日志轮转，新增 `deploy/.env.example`；Hub 新增 `admin backup`（`VACUUM INTO` 快照 + blobs 打成 tar.gz，含 sha256 manifest）与 `admin restore`（白名单/校验和/完整性检查，旧目录改名为 `*.pre-restore-<时间>` 保留，需 `-yes`）；运维步骤见 [docs/deploy.md](docs/deploy.md)。
 
-M7（管理 Web 界面）已完成：Hub 内嵌 `/admin/` 管理页面（原生 HTML/CSS/JS，无外部 CDN），配置 `OBSREMOTE_ADMIN_TOKEN`（或 `admin.token`，≥16 字符）后用令牌登录，可在浏览器里完成 vault 新建/删除、配对码签发、设备查看/吊销、GC、备份创建/下载；设备 API 与管理面鉴权隔离，未配置令牌时 `/admin/` 整体 404。恢复仍需停 Hub 走 CLI。详见 [docs/webui-design.md](docs/webui-design.md)。
+M7（管理 Web 界面）已完成：Hub 内嵌 `/admin/` 管理页面（原生 HTML/CSS/JS，无外部 CDN），配置 `OBSREMOTE_ADMIN_TOKEN`（或 `admin.token`，≥16 字符）后用令牌登录，可在浏览器里完成 vault 新建/删除、配对码签发、设备查看/吊销、GC、残留密文清理、备份创建/下载；设备 API 与管理面鉴权隔离，未配置令牌时 `/admin/` 整体 404。恢复仍需停 Hub 走 CLI。详见 [docs/webui-design.md](docs/webui-design.md)。
 
 M8（笔记级 CRDT 协同）已完成：在 vault 级「协同编辑」开关（默认关闭）下，对 `.md` 用 Yjs 文档层做字符级合并；`doc_updates` 以独立事件推送，两端并发改不同位置自动收敛为一份文本；内容仍走现有 blob 加密（AAD 不变），Hub 仍零知识；物化修订与版本历史照常工作，历史恢复通过 CRDT 文本替换完成。详见 [docs/crdt-design.md](docs/crdt-design.md)。
 
@@ -65,6 +65,7 @@ go run ./cmd/obsremote-hub admin vault create [-name 名称]
 #       admin pairing create -vault <id> [-ttl 秒]、admin pairing list [-vault <id>]、
 #       admin device list [-vault <id>]、admin device revoke -device-id <id>、
 #       admin gc [-window-days N] [-max-revisions-per-file N] [-events-retention-days N] [-max-events-per-vault N]
+#       admin blobs prune [-dry-run]（清理 DB 已无对应行的残留密文文件）
 #       admin backup -out <file.tar.gz>、admin restore -from <file.tar.gz> -yes
 
 # 部署：见 docs/deploy.md（Docker Compose，默认局域网 HTTP；可选 Caddy HTTPS，备份/恢复/升级/回滚步骤）
@@ -82,7 +83,7 @@ go run ./cmd/obsremote-hub admin vault create [-name 名称]
 ### 同步（M2）
 
 - 解锁后点设置页「立即同步」，或命令面板执行 `obsremote: 立即同步`（或点状态栏在已解锁时进入设置）。
-- 一轮同步是双向的：本地修改/新增会上传为新修订；远端有新修订且本地未改会下载落地；远端删除会使本地文件移入 Obsidian 回收站；本地删除会上传删除修订。同步状态保存在 `<插件目录>/state/<vault_id>.json`（插件目录 `.obsidian/plugins/obsremote/` 默认被排除，不参与同步）。
+- 一轮同步是双向的：本地修改/新增会上传为新修订；远端有新修订且本地未改会下载落地；远端删除会使本地文件移入 Obsidian 回收站；本地删除会上传删除修订。同步状态保存在 `<插件目录>/state/<vault_id>.json`（插件目录 `.obsidian/plugins/obsremote/` 默认被排除，不参与同步）。下载过的密文 blob 帧缓存在 `state/cache/<vault_id>/`（仅密文、默认上限 128 MiB、超出按最旧淘汰；解除配对时清空），命中缓存时不再重复下载。
 - 排除规则：默认排除 `.obsidian/workspace*.json`、`.obsidian/cache`、`.trash/`、`.git/`、`node_modules/`；设置页可追加 glob（`*`、`**`、`?`、`dir/`）。
 - 同一文件两端都改了或路径被占用时，按下方 M4 冲突规则处理（自动合并 / 本地优先 + 远端副本 / 远端文件挪副本）。
 - 大文件按 CDC 切块上传（≥2 块走 `chunkBlobIds` 路径），下载逐块校验后合并；任一 chunk 缺失或校验失败时整个文件跳过并计入未同步提示。
@@ -119,6 +120,7 @@ go run ./cmd/obsremote-hub admin vault create [-name 名称]
 - 打开中的笔记若绑定了编辑器（CM6 `yCollab`），远端更新直接作用于编辑器、由 Obsidian 自动保存而不写盘；未打开时直接写入本地文件。
 - `doc_updates`/`doc_snapshots` 由每日 GC 按 `retention.doc_grace_hours`（默认 24 小时）清理：每个文档保留最新快照，删除已被快照覆盖且超过宽限期的更新与旧快照；本地游标落后于最新快照的设备会用快照补齐。
 - 若某笔记因 update 乱序/损坏无法收敛：命令 `obsremote: 从最新快照重置当前笔记协同` 会丢弃本地尚未上传的协同更新，用 Hub 最新快照 + 后续 updates 重建（要求该文件已有 Hub 快照；远端已删除而暂停的文件不支持）。
+- 编辑器绑定对 Obsidian/CM6 API 做运行时检测：缺少所需 API 或挂载失败时自动降级为文件同步（协调器写盘），并在设置页显示原因、弹出一次提示。
 - 已知限制：无多人光标 UI；仅纯文本 `.md` 参与协同；协同开关为 vault 级，无法只在单台设备开启（需要 Hub 支持 vault 设置端点，迁移 0005）。
 
 ### 本地界面调试

@@ -389,6 +389,7 @@ obsremote/
 
 ### 6.2 客户端本地状态（JSON 快照）
 路径：`<vault>/.obsidian/plugins/obsremote/state/<vault_id>.json`（经 `vault.adapter` 写入，临时文件+重命名原子替换；**列入同步排除**）。
+另：从 Hub 下载的密文 blob 帧缓存在 `state/cache/<vault_id>/<blob_id>`（仅密文、不落明文；默认上限 128 MiB，超出按 mtime 淘汰；解除配对时清空；同样不参与同步）。命中缓存时不重复请求 Hub，校验（contentHash/AAD）照常进行。
 
 ```json
 {
@@ -448,12 +449,13 @@ obsremote/
   - `obsremote-hub admin vault create [-ttl 秒] [-name 名称]` → 输出 vault_id + name + 一次性配对码（TTL）
   - `obsremote-hub admin vault list` → 各 vault 的名称/密钥/设备/待用配对码计数
   - `obsremote-hub admin vault rename -vault <id> -name <名称>` → 修改或清空 vault 的识别名称（仅管理标签，协议与插件只认 vault_id）
-  - `obsremote-hub admin vault delete -vault <id> -yes` → 删除 vault 及其密钥包裹、设备、配对码与同步记录，并删除该 vault 的密文目录 `data/blobs/<vault_id>`（不带 `-yes` 拒绝执行；密文目录删除失败时数据库记录已删、命令返回 1 并提示手动清理）
+  - `obsremote-hub admin vault delete -vault <id> -yes` → 删除 vault 及其密钥包裹、设备、配对码与同步记录，并删除该 vault 的密文目录 `data/blobs/<vault_id>`（不带 `-yes` 拒绝执行；密文目录删除失败时数据库记录已删、命令返回 1，残留文件可用 `admin blobs prune` 或管理界面「清理残留密文」清理）
   - `obsremote-hub admin pairing create -vault <id> [-ttl 秒]` → 新配对码
   - `obsremote-hub admin pairing list [-vault <id>]` → 配对码状态（active/used/expired）
   - `obsremote-hub admin device list [-vault <id>]` → 设备与吊销状态
   - `obsremote-hub admin device revoke -device-id <id>`
   - `obsremote-hub admin gc [-window-days N] [-max-revisions-per-file N] [-events-retention-days N] [-max-events-per-vault N]` → 按保留策略清理历史修订、孤立 blob 元数据与过期事件（各参数 0=用配置文件值，负数=该项不限制）
+  - `obsremote-hub admin blobs prune [-config path] [-dry-run]` → 扫描 blob 物理目录，删除找不到 `blobs` 行的残留密文文件（GC 或 vault 删除时 DB 行已删但文件删失败的残留）；输出 `blob_rows`/`blob_files`/`orphan_files`/`deleted`/`deleted_bytes`/`failed`
 - **配置**：YAML（Viper）+ env 覆盖；关键项见 §7.3。
 - **日志**：zap JSON；禁止打印 token / 配对码 / 密文。
 
@@ -467,6 +469,7 @@ obsremote/
 - `retention.window_days=30`、`retention.max_revisions_per_file=50`；每个文件的全部 head（不被任何修订作为父的修订）恒保留，其余历史修订只保留“窗口内且数量不超过上限”的最新若干个（按 `seq` 从新到旧计数）。
 - `events.retention_days=7`、`events.max_events_per_vault=100000`；先按时间删过期事件，再按每 vault 数量上限只留最新若干条。
 - GC 同时清理：已删修订的父子边、按引用重算 `blobs.refcount` 后 0 引用的 blob 元数据行（blob 磁盘文件由 M2 blob 存储层负责清理）。
+- blob 文件删除失败的残留（DB 行已删、磁盘文件仍在）不阻塞 GC；由 `admin blobs prune` 或管理界面维护页按「DB 无对应行」判定清理。
 - 每日自动 GC（Hub 进程内每 24 小时一次，结果写结构化日志）+ 手动 `admin gc`（可带上面的覆盖参数）。
 - 限速：配对码兑换按客户端 IP 固定窗口限速，`auth.redeem_per_minute` 可配（默认 10），超限返回 429 `rate_limited`；过期桶在 bucket 数超过 1024 时清扫。
 
@@ -536,8 +539,8 @@ limits:
 - **M5 历史与回滚（已完成）**：修订列表、只读预览与恢复（以当前全部 heads 为 parents 提交新修订）、已删除文件入口；历史弹窗、命令/右键菜单与设置页入口已实现。详细设计与实施记录见 [docs/m5-design.md](./m5-design.md)。
 - **M6 部署（已完成）**：Docker Compose（默认仅局域网 HTTP，可选 Caddy HTTPS）、绑定目录数据卷与可配端口、`admin backup/restore`、`docs/deploy.md` 运维文档。详细设计与实施记录见 [docs/m6-design.md](./m6-design.md)。
 - **M2 补充：CDC 分块（已完成）**：Gear-CDC 固定参数切块、`revision_chunks` 表、`PUT /revisions` 的 `chunkBlobIds`、插件分块上传与逐块校验下载；详细设计与实施记录见 [docs/cdc-design.md](./cdc-design.md)。
-- **M7 管理 Web 界面（已完成）**：Hub 同一二进制内嵌 `/admin/` 页面，用管理令牌登录后完成 vault 新建/删除、配对码生成、设备吊销、GC、备份创建/下载等原 CLI 功能；恢复仍需停 Hub 走 CLI。详细设计与实施记录见 [docs/webui-design.md](./webui-design.md)。
-- **M8 笔记级 CRDT 协同（已完成）**：vault 级「协同编辑」开关（存 Hub、默认关闭、各设备共享）下对 `.md` 启用 Yjs 文档层（文档级 Y.Text 字符合并、`doc_updates`/`doc_snapshots`、`doc_update` 事件、物化修订快照与历史/恢复联动），Hub 仍零知识。插件端协调器、CM6 编辑器绑定、设置与命令均已实现，真实验收通过；详细设计与决策点见 [docs/crdt-design.md](./crdt-design.md)。
+- **M7 管理 Web 界面（已完成）**：Hub 同一二进制内嵌 `/admin/` 页面，用管理令牌登录后完成 vault 新建/删除、配对码生成、设备吊销、GC、残留密文清理、备份创建/下载等原 CLI 功能；恢复仍需停 Hub 走 CLI。详细设计与实施记录见 [docs/webui-design.md](./webui-design.md)。
+- **M8 笔记级 CRDT 协同（已完成）**：vault 级「协同编辑」开关（存 Hub、默认关闭、各设备共享）下对 `.md` 启用 Yjs 文档层（文档级 Y.Text 字符合并、`doc_updates`/`doc_snapshots`、`doc_update` 事件、物化修订快照与历史/恢复联动），Hub 仍零知识。插件端协调器、CM6 编辑器绑定、设置与命令均已实现，真实验收通过；编辑器绑定对 CM6/Obsidian API 做运行时能力检测，缺失或不兼容时自动降级为文件同步并提示。详细设计与决策点见 [docs/crdt-design.md](./crdt-design.md)。
 - **后续**：移动端（iOS/Android）。
 
 ---

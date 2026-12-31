@@ -129,6 +129,27 @@ func (s *Store) UpsertBlob(vaultID, blobID string, size, nowMs int64) error {
 	return nil
 }
 
+// ListBlobRefs 返回 blobs 表中的全部引用键（用于清理磁盘上残留的孤立密文）。
+func (s *Store) ListBlobRefs() ([]DeletedBlob, error) {
+	rows, err := s.db.Query(`SELECT vault_id, blob_id FROM blobs`)
+	if err != nil {
+		return nil, fmt.Errorf("list blob refs: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []DeletedBlob
+	for rows.Next() {
+		var b DeletedBlob
+		if err := rows.Scan(&b.VaultID, &b.BlobID); err != nil {
+			return nil, fmt.Errorf("scan blob ref: %w", err)
+		}
+		out = append(out, b)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list blob refs: %w", err)
+	}
+	return out, nil
+}
+
 // CreateRevision 在一个事务里创建修订：校验父修订与 blob、按需自建 files 行、
 // 写 events（seq 与之对齐）、写 revisions 与 revision_parents、递增被引用 blob 的 refcount。
 // rev_id 已存在且同 vault/文件时视为重放：返回既有修订与 created=false。

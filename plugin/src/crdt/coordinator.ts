@@ -12,6 +12,7 @@ import { isExcluded } from '../sync/exclude';
 import { decodeUtf8, encodeUtf8 } from '../sync/merge';
 import type { FileState } from '../sync/state';
 import type { VaultIo } from '../sync/vaultIo';
+import type { BlobCache } from '../sync/blobCache';
 import {
   TEXT_KEY,
   applyTextChanges,
@@ -75,6 +76,8 @@ export interface CrdtCoordinatorOptions {
   uploadDelayMs?: number;
   materializeDelayMs?: number;
   isEditorBound?: (path: string) => boolean;
+  /** 本地密文缓存（可选）：读取 snapshot/update blob 时优先命中缓存 */
+  blobCache?: BlobCache;
 }
 
 const REMOTE_ORIGIN = 'remote';
@@ -476,6 +479,7 @@ export class CrdtCoordinator {
         aadFor('blob', this.opts.vaultId, blobId),
       );
       await this.opts.api.putBlob(this.opts.vaultId, blobId, frame);
+      await this.opts.blobCache?.put(blobId, frame);
       ciphertextBytes = frame.length;
     }
     const snapshotId = this.newUuid();
@@ -540,7 +544,11 @@ export class CrdtCoordinator {
   }
 
   private async fetchPlain(blobId: string): Promise<Uint8Array> {
-    const frame = await this.opts.api.getBlob(this.opts.vaultId, blobId);
+    let frame = await this.opts.blobCache?.get(blobId);
+    if (!frame) {
+      frame = await this.opts.api.getBlob(this.opts.vaultId, blobId);
+      if (frame !== null) await this.opts.blobCache?.put(blobId, frame);
+    }
     if (frame === null) throw new Error(`doc blob 缺失：${blobId}`);
     return decryptBlob(
       frame,
@@ -658,6 +666,7 @@ export class CrdtCoordinator {
           aadFor('blob', this.opts.vaultId, blobId),
         );
         await this.opts.api.putBlob(this.opts.vaultId, blobId, frame);
+        await this.opts.blobCache?.put(blobId, frame);
         ciphertextBytes = frame.length;
       }
       const updateId = this.pendingUpdateIds.get(fileId) ?? this.newUuid();
@@ -699,6 +708,7 @@ export class CrdtCoordinator {
         aadFor('blob', this.opts.vaultId, blobId),
       );
       await this.opts.api.putBlob(this.opts.vaultId, blobId, frame);
+      await this.opts.blobCache?.put(blobId, frame);
       ciphertextBytes = frame.length;
     }
     const snapshotId = this.newUuid();

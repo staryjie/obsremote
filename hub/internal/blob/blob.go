@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
+	"strings"
 	"sync"
 )
 
@@ -21,7 +23,15 @@ var (
 var (
 	vaultIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 	blobIDPattern  = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	shardPattern   = regexp.MustCompile(`^[0-9a-f]{2}$`)
 )
+
+// FileInfo 是根目录下扫描到的一个密文文件。
+type FileInfo struct {
+	VaultID string
+	BlobID  string
+	Size    int64
+}
 
 // Store 管理某个根目录下的密文文件集合。
 type Store struct {
@@ -150,4 +160,53 @@ func (s *Store) RemoveVault(vaultID string) error {
 		return fmt.Errorf("remove vault blobs: %w", err)
 	}
 	return nil
+}
+
+// List 扫描根目录，返回所有符合布局的密文文件（忽略临时文件与不合法命名的条目）。
+func (s *Store) List() ([]FileInfo, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	vaults, err := os.ReadDir(s.root)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read blob root: %w", err)
+	}
+	var out []FileInfo
+	for _, v := range vaults {
+		if !v.IsDir() || !vaultIDPattern.MatchString(v.Name()) {
+			continue
+		}
+		shards, err := os.ReadDir(filepath.Join(s.root, v.Name()))
+		if err != nil {
+			return nil, fmt.Errorf("read blob vault %s: %w", v.Name(), err)
+		}
+		for _, sh := range shards {
+			if !sh.IsDir() || !shardPattern.MatchString(sh.Name()) {
+				continue
+			}
+			files, err := os.ReadDir(filepath.Join(s.root, v.Name(), sh.Name()))
+			if err != nil {
+				return nil, fmt.Errorf("read blob shard %s/%s: %w", v.Name(), sh.Name(), err)
+			}
+			for _, f := range files {
+				if !f.Type().IsRegular() || !blobIDPattern.MatchString(f.Name()) || !strings.HasPrefix(f.Name(), sh.Name()) {
+					continue
+				}
+				info, err := f.Info()
+				if err != nil {
+					return nil, fmt.Errorf("stat blob %s/%s: %w", v.Name(), f.Name(), err)
+				}
+				out = append(out, FileInfo{VaultID: v.Name(), BlobID: f.Name(), Size: info.Size()})
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].VaultID != out[j].VaultID {
+			return out[i].VaultID < out[j].VaultID
+		}
+		return out[i].BlobID < out[j].BlobID
+	})
+	return out, nil
 }

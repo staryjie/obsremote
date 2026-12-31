@@ -261,7 +261,7 @@ ALTER TABLE events ADD COLUMN update_id TEXT;
 - 外部工具修改按行级 diff 转 update（`node-diff3 diffIndices`），粒度到行/字符区间，不保留工具级编辑轨迹；大文件 diff 的耗时与 `Y.Text` 单事务应用的内存需在验收中观察。
 - 乱序/损坏 update 会使该文件停止收敛（Yjs 依赖因果链，不跳过）：可用命令 `obsremote: 从最新快照重置当前笔记协同`（`CrdtCoordinator.resetFromSnapshot`）丢弃本地协作文档与未上传的 update，用 Hub 最新快照 + 后续 updates 重建（要求该文件已有 Hub 快照；远端已删除而暂停的文件不支持），或关闭该文件的协同。
 - 不做多端光标/在线状态（awareness 网络广播）、多用户协同（vault 仍单用户）、移动端 UI 验证（`isDesktopOnly` 已于 0.0.6 放开，移动端可加载插件，未系统验证）。
-- 编辑器绑定若与 Obsidian 的 CM6 版本不兼容，按 D2 备选方案退化（需额外实现与验收）。
+- 编辑器绑定对 Obsidian/CM6 API 做运行时能力检测与失败保护（`crdt/cm6Support.ts` + `editorBinding.ts`）：缺少所需 API（`EditorView`、`ViewPlugin.fromClass`、`Compartment`、`Transaction.addToHistory`、`editorInfoField`、`yCollab`）时不注册编辑器扩展；挂载/对齐/yCollab 配置抛错时解绑并降级为文件同步（协调器物化写盘），设置页显示原因、每个路径只提示一次；自研极简绑定（D2 备选）仍属未做的退路。
 
 ## 8. 决策点（均带推荐）
 
@@ -301,7 +301,7 @@ ALTER TABLE events ADD COLUMN update_id TEXT;
 ### S5–S6（协调器、引擎桥、编辑器绑定与接线）
 
 - `crdt/coordinator.ts`：`CrdtCoordinator`（`isCrdtFile/crdtFileCount/setEnabled/setExcludes/onDocEvent/onVaultRename/onFileDeleted/onLocalFileTextChange/onRestoreHistory/pull/pullAll/materializeRevision/boundText/editorTarget/dispose`）。索引持久化 `state/crdt/<vaultId>/index.json`；`pull` 按 `sinceSeq` 分页（每页 100，最多 20 页）；`maybeSnapshot` 阈值 64 次 update；`suspended` 集合防止 `pull` 写盘触发的 modify 回环；`uploadPending` 失败以 5s→60s 退避并通知；`uploadDelayMs/pullDelayMs/materializeDelayMs` 可注入以便测试。
-- `crdt/editorBinding.ts`：CM6 `ViewPlugin`，每 250ms 轮询 `editorTarget(activePath)` 与 `workspace.activeEditor?.editorView` 识别编辑器绑定（`isBound/refreshAll`），`yCollab(ytext, awareness, { undoManager })` 挂载，变化通过 `onBoundChange` 通知。
+- `crdt/editorBinding.ts`：CM6 `ViewPlugin`，每 250ms 轮询 `editorTarget(activePath)` 与 `workspace.activeEditor?.editorView` 识别编辑器绑定（`isBound/refreshAll`），`yCollab(ytext, awareness, { undoManager })` 挂载，变化通过 `onBoundChange` 通知。后续加固：`cm6Support.ts` 检测所需 API，缺失时 `disabledReason` 禁用绑定；`evaluate`/`currentPath`/`detach` 中所有 CM 调用有 try/catch，绑定失败降级为文件同步并经 `onBindingError` 提示。
 - `SyncEngine`：`CrdtBridge`（`isCrdtFile/onFileDeleted/onRemoteRenamed/onLocalFileChanged/onRestoreHistory`）；CRDT 文件删除/重命名走协调器钩子；`restoreVersion` 对 CRDT 文件改为 `readVersion → decodeUtf8 → onRestoreHistory → materialize`；`materialize` 内容 hash 与现有 head 一致时只刷新状态。
 - 设置与接线：`crdtEnabled=false`、`crdtExcludePatterns=[]` 默认值；设置页「协同编辑（实验）」开关、排除规则 textarea 与状态提示（`obsremote-crdt-status`）；命令 `obsremote: 切换当前笔记协同`；`main.ts` 的 `adoptVdk` 创建协调器、`onEvent` 收到 `doc_update` 直接 `crdt.onDocEvent(fileId)`、`onReport` 后 `crdt.pullAll()`、`lock/unpair/onunload` 释放协调器与绑定。
 - 依赖 `@codemirror/state@^6`、`@codemirror/view@^6` 仍为 devDependencies（仅 typecheck，esbuild 保持 external）。

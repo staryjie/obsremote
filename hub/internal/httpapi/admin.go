@@ -20,6 +20,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
+	hubadmin "obsremote/hub/internal/admin"
 	"obsremote/hub/internal/auth"
 	"obsremote/hub/internal/backup"
 	"obsremote/hub/internal/store"
@@ -177,6 +178,7 @@ func (d Deps) registerAdmin(r *gin.Engine) {
 	adminProtected.GET("/devices", d.handleAdminListDevices)
 	adminProtected.POST("/devices/:device_id/revoke", d.handleAdminRevokeDevice)
 	adminProtected.POST("/gc", d.handleAdminGC)
+	adminProtected.POST("/blobs/prune", d.handleAdminPruneBlobs)
 	adminProtected.GET("/backups", d.handleAdminListBackups)
 	adminProtected.POST("/backups", d.handleAdminCreateBackup)
 	adminProtected.GET("/backups/:name", d.handleAdminDownloadBackup)
@@ -627,6 +629,20 @@ func (d Deps) handleAdminGC(c *gin.Context) {
 		"blobFilesDeleted": removed,
 		"blobFileErrors":   failed,
 	})
+}
+
+func (d Deps) handleAdminPruneBlobs(c *gin.Context) {
+	if d.Store == nil || d.Blob == nil {
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	res, err := hubadmin.PruneBlobFiles(d.Store, d.Blob, false)
+	if err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	c.JSON(http.StatusOK, res)
 }
 
 var backupNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*\.tar\.gz$`)

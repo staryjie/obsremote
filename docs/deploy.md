@@ -87,6 +87,7 @@ docker compose exec hub obsremote-hub admin device revoke -device-id <device_id>
 docker compose exec hub obsremote-hub admin vault delete -vault <vault_id> -yes   # 同时删除数据库记录与该 vault 的密文目录 data/blobs/<vault_id>
 docker compose exec hub obsremote-hub admin gc [-window-days N] [-max-revisions-per-file N] \
     [-events-retention-days N] [-max-events-per-vault N] [-doc-grace-hours N]
+docker compose exec hub obsremote-hub admin blobs prune [-dry-run]   # 清理 DB 已无对应行的残留密文文件（可选先 -dry-run 查看）
 ```
 
 - 配对码一次性使用；过期或已用后重新签发即可。

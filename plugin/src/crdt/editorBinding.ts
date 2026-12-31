@@ -3,6 +3,7 @@ import { Compartment, Transaction, type Extension } from '@codemirror/state';
 import { EditorView, ViewPlugin, type PluginValue, type ViewUpdate } from '@codemirror/view';
 import { yCollab } from 'y-codemirror.next';
 import type * as Y from 'yjs';
+import { cm6SupportProblems } from './cm6Support';
 
 /** 编辑器绑定宿主（由 main.ts 注入，避免本模块依赖协调器内部细节）。 */
 export interface EditorBindingHost {
@@ -10,14 +11,23 @@ export interface EditorBindingHost {
   editorTarget(path: string): Promise<{ fileId: string; ytext: Y.Text } | null>;
   /** 绑定状态变化（main 用它在 isEditorBound 回调里告诉协调器「这个路径由编辑器持有，不要写盘」） */
   onBoundChange(path: string, bound: boolean): void;
+  /** 绑定不可用或失败：宿主据此提示用户（已降级为文件同步） */
+  onBindingError?(path: string, message: string): void;
 }
 
+const supportProblems = cm6SupportProblems({ EditorView, ViewPlugin, Compartment, Transaction, editorInfoField, yCollab });
+
 /** 所有编辑器视图共享的装填槽：空槽 = 普通编辑，否则为 yCollab 扩展。 */
-const crdtCompartment = new Compartment();
+const crdtCompartment: Compartment | null = supportProblems.length === 0 ? new Compartment() : null;
 
 function currentPath(view: EditorView): string | null {
-  const info = view.state.field(editorInfoField, false) as { file?: { path?: string } | null } | undefined;
-  return info?.file?.path ?? null;
+  try {
+    const info = view.state.field(editorInfoField, false) as { file?: { path?: string } | null } | undefined;
+    return info?.file?.path ?? null;
+  } catch {
+    // Obsidian 编辑器 API 变化时按未绑定处理
+    return null;
+  }
 }
 
 class CrdtBindingPlugin implements PluginValue {
@@ -25,6 +35,7 @@ class CrdtBindingPlugin implements PluginValue {
   private mountedPath: string | null = null;
   private mountedText: Y.Text | null = null;
   private token = 0;
+  private failedPath: string | null = null;
 
   constructor(
     private readonly view: EditorView,
@@ -59,7 +70,7 @@ class CrdtBindingPlugin implements PluginValue {
     this.mountedPath = null;
     this.mountedText = null;
     try {
-      this.view.dispatch({ effects: crdtCompartment.reconfigure([]) });
+      if (crdtCompartment) this.view.dispatch({ effects: crdtCompartment.reconfigure([]) });
     } catch {
       // 视图正在销毁时 dispatch 可能失败，忽略
     }
@@ -69,6 +80,8 @@ class CrdtBindingPlugin implements PluginValue {
   private async evaluate(): Promise<void> {
     const token = ++this.token;
     const path = this.path;
+    if (this.failedPath !== null && this.failedPath !== path) this.failedPath = null;
+    if (this.failedPath === path) return;
     let target: { fileId: string; ytext: Y.Text } | null = null;
     try {
       target = path !== null ? await this.binding.resolve(path) : null;
@@ -78,19 +91,27 @@ class CrdtBindingPlugin implements PluginValue {
     if (token !== this.token) return;
     if (this.mountedPath === path && this.mountedText === (target?.ytext ?? null)) return;
     this.detach(true);
-    if (path === null || target === null) return;
+    if (path === null || target === null || !crdtCompartment) return;
     const text = target.ytext.toString();
     const current = this.view.state.doc.toString();
-    if (current !== text) {
-      // ySync 不做首次同步：挂载前把编辑器内容对齐到 doc 文本（不进撤销栈）
+    try {
+      if (current !== text) {
+        // ySync 不做首次同步：挂载前把编辑器内容对齐到 doc 文本（不进撤销栈）
+        this.view.dispatch({
+          changes: { from: 0, to: current.length, insert: text },
+          annotations: Transaction.addToHistory.of(false),
+        });
+      }
       this.view.dispatch({
-        changes: { from: 0, to: current.length, insert: text },
-        annotations: Transaction.addToHistory.of(false),
+        effects: crdtCompartment.reconfigure(yCollab(target.ytext, null, { undoManager: false })),
       });
+    } catch (error) {
+      console.warn('[obsremote] 协同编辑器绑定不可用，降级为文件同步', error);
+      this.detach(false);
+      this.failedPath = path;
+      this.binding.reportError(path, error);
+      return;
     }
-    this.view.dispatch({
-      effects: crdtCompartment.reconfigure(yCollab(target.ytext, null, { undoManager: false })),
-    });
     this.mountedPath = path;
     this.mountedText = target.ytext;
     this.binding.notifyBound(path);
@@ -104,10 +125,22 @@ class CrdtBindingPlugin implements PluginValue {
 export class CrdtEditorBinding {
   private readonly plugins = new Set<CrdtBindingPlugin>();
   private readonly boundPaths = new Set<string>();
+  private readonly reportedPaths = new Set<string>();
+  /** 初始化时检测出的能力缺失；非 null 表示编辑器绑定已禁用（降级为文件同步）。 */
+  readonly disabledReason: string | null;
+  readonly compartment: Compartment | null;
   /** 传给 plugin.registerEditorExtension 的扩展数组 */
   readonly extensions: Extension[];
 
   constructor(private readonly host: EditorBindingHost) {
+    if (supportProblems.length > 0 || !crdtCompartment) {
+      this.disabledReason = `编辑器绑定不可用（缺少 ${supportProblems.join('、')}），已降级为文件同步`;
+      this.compartment = null;
+      this.extensions = [];
+      return;
+    }
+    this.disabledReason = null;
+    this.compartment = crdtCompartment;
     const binding = this;
     this.extensions = [
       crdtCompartment.of([]),
@@ -165,5 +198,13 @@ export class CrdtEditorBinding {
     if (!this.boundPaths.has(path)) return;
     this.boundPaths.delete(path);
     this.host.onBoundChange(path, false);
+  }
+
+  /** 绑定失败时通知宿主（每个路径只报一次，避免刷屏）。 */
+  reportError(path: string, error: unknown): void {
+    if (this.reportedPaths.has(path)) return;
+    this.reportedPaths.add(path);
+    const message = error instanceof Error ? error.message : String(error);
+    this.host.onBindingError?.(path, message);
   }
 }

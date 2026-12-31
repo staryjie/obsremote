@@ -78,6 +78,7 @@
 | GET | `/admin/api/devices` | query `vault_id`（可空） | `{devices:[{deviceId, vaultId, createdAt, lastSeenAt, revokedAt, status}]}` |
 | POST | `/admin/api/devices/:device_id/revoke` | — | 200 `{revoked:1}` |
 | POST | `/admin/api/gc` | — | 200 `{revisions, revisionParents, revisionChunks, blobs, events, blobFilesDeleted, blobFileErrors}` |
+| POST | `/admin/api/blobs/prune` | — | 200 `{blobRows, blobFiles, orphanFiles, deleted, deletedBytes, failed, errors?}` |
 | GET | `/admin/api/backups` | — | `{backups:[{name, sizeBytes, createdAt}]}` |
 | POST | `/admin/api/backups` | — | 201 `{name, sizeBytes, files, dbBytes, schema, blobs}` |
 | GET | `/admin/api/backups/:name` | — | 文件流（`Content-Disposition: attachment; filename=...`） |
@@ -89,6 +90,7 @@
 - 配对码 `id` = SHA-256 摘要前 12 个 hex 字符（与 CLI 输出一致）；`status` 为 `active` / `used` / `expired`。设备 `status` 为 `active` / `revoked`。时间统一 RFC3339（UTC）。
 - 删除 vault：数据库记录用 `store.DeleteVault`，然后 `blob.Store.RemoveVault` 删除密文目录；`confirm` 与路径不一致 → 400 `confirm_mismatch`；vault 不存在 → 404 `vault_not_found`。
 - `GET /admin/api/backups` 与下载的 `name` 必须匹配 `^[A-Za-z0-9][A-Za-z0-9._-]*\.tar\.gz$` 且不含路径分隔符；否则 400 `invalid_request`。新建备份命名 `backup-<UTC yyyymmdd-hhmmss>.tar.gz`，写入 `data/backups`（已存在同名时加 `-1`、`-2` 后缀）。备份在 Hub 运行时执行是安全的（`backup.Create` 用 SQLite 快照，M6 已验证），恢复不在 Web 中执行。
+- 残留密文清理：`POST /admin/api/blobs/prune` 调 `admin.PruneBlobFiles(store, blob, false)`，扫描磁盘 blob 文件并删除 `blobs` 表中没有对应行的（含 GC/vault 删除时物理删除失败的残留），不删 DB 行；响应计数中 `orphanFiles` 为发现的孤儿数、`deleted` 为实际删除数、`failed`/`errors` 为失败文件。另有 CLI 等价命令 `obsremote-hub admin blobs prune [-dry-run]`。
 - 其他错误码：`invalid_request`（400）、`vault_not_found` / `device_not_found` / `not_found`（404）、`internal`（500）。
 - 实现位置：`internal/httpapi/admin.go`（handler + 会话存储）、`internal/webui`（静态资源）。配对码生成沿用 admin 包同一逻辑（3 次重试 `auth.GenerateCode` + `CreatePairingCode(HashCode(code))`），不复用 admin 包的数据库连接。
 - 配置/启动：`config.Config` 增加 `Admin{Token string}`（`mapstructure:"admin.token"`）；`main.go` 校验并传入 `httpapi.Deps.AdminToken`；配置为启用/禁用时写一条启动日志（不含令牌值）。
@@ -103,7 +105,7 @@
      - **Pairings**：全部配对码状态表，可按 vault 筛选。
      - **Devices**：全部设备表（设备 id、vault 短 id、创建、最近出现、吊销时间、状态），行内「吊销」（确认弹窗）。
      - **Backups**：备份列表、立即备份按钮、逐行下载链接；提示「恢复需停止 Hub 后用 CLI」，并给出 `docs/deploy.md` 中的命令形态。
-     - **维护**：GC 按钮 + 结果展示（各计数与 blob 文件删除/失败数）。
+     - **维护**：GC 按钮 + 结果展示（各计数与 blob 文件删除/失败数）；「清理残留密文」按钮 + 结果展示（blob 行数、磁盘文件数、孤儿文件数、删除数/字节数、失败数）。
 - `fetch` 封装：`credentials: 'same-origin'`、写请求带 `X-Obsremote-Request: 1`、`Content-Type: application/json`；任何 401 自动回到登录视图；错误显示服务器返回的 `error` 码与可读说明。
 - 窄屏：表格横向滚动；按钮点击区 ≥ 32px；焦点可见样式。系统字体，无外链。
 

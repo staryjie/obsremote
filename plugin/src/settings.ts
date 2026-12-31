@@ -241,7 +241,8 @@ export class ObsremoteSettingTab extends PluginSettingTab {
       crdtHint.setText('协同编辑已关闭');
     } else {
       const count = this.plugin.crdtFileCount();
-      crdtHint.setText(`当前参与协同的文件数：${count}`);
+      const problem = this.plugin.editorBindingProblem();
+      crdtHint.setText(problem ? `当前参与协同的文件数：${count}\n${problem}` : `当前参与协同的文件数：${count}`);
     }
 
     new Setting(containerEl)

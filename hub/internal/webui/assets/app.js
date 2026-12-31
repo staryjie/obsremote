@@ -565,6 +565,23 @@ async function runGC() {
   } catch (err) { handleError(err); } finally { button.disabled = false; }
 }
 
+async function pruneBlobFiles() {
+  const button = $('#btn-prune-blobs');
+  button.disabled = true;
+  try {
+    const res = await api('POST', '/blobs/prune');
+    const fields = [
+      ['blob 元数据', res.blobRows], ['磁盘密文文件', res.blobFiles],
+      ['孤立残留文件', res.orphanFiles], ['已删除', res.deleted],
+      ['释放空间', fmtBytes(res.deletedBytes)], ['删除失败', res.failed],
+    ];
+    $('#prune-result').replaceChildren(...fields.map(([label, value]) => h('div', { text: `${label}: ${value}` })));
+    $('#prune-result').hidden = false;
+    toast(res.orphanFiles === 0 ? '没有残留密文需要清理' : '残留密文清理完成');
+    await loadStatus();
+  } catch (err) { handleError(err); } finally { button.disabled = false; }
+}
+
 // ---------- 弹窗 ----------
 
 function openModal(title, bodyNodes, actionNodes) {
@@ -589,6 +606,7 @@ function bindEvents() {
   $('#btn-new-vault').addEventListener('click', newVaultModal);
   $('#btn-new-backup').addEventListener('click', createBackup);
   $('#btn-gc').addEventListener('click', runGC);
+  $('#btn-prune-blobs').addEventListener('click', pruneBlobFiles);
   for (const btn of $all('.tabs [role="tab"]')) {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
   }

@@ -22,6 +22,7 @@ import {
   saveState,
 } from './state';
 import type { VaultIo } from './vaultIo';
+import type { BlobCache } from './blobCache';
 
 export type ManifestKind = 'text' | 'binary';
 
@@ -105,6 +106,8 @@ export interface SyncEngineOptions {
   newUuid?: () => string;
   now?: () => number;
   crdt?: CrdtBridge;
+  /** 本地密文缓存（可选）：读取 blob 时优先命中缓存 */
+  blobCache?: BlobCache;
 }
 
 export interface ListHistoryOptions {
@@ -318,6 +321,7 @@ export class SyncEngine {
   private readonly now: () => number;
   private readonly stateAdapter: StateAdapter;
   private readonly crdt: CrdtBridge | null;
+  private readonly blobCache: BlobCache | null;
 
   constructor(options: SyncEngineOptions) {
     this.api = options.api;
@@ -332,6 +336,7 @@ export class SyncEngine {
     this.now = options.now ?? (() => Date.now());
     this.stateAdapter = stateAdapterFromVaultIo(options.vaultIo);
     this.crdt = options.crdt ?? null;
+    this.blobCache = options.blobCache ?? null;
   }
 
   async syncOnce(): Promise<SyncReport> {
@@ -1447,7 +1452,7 @@ export class SyncEngine {
   }
 
   private async loadManifest(manifestBlobId: string): Promise<LoadedManifest> {
-    const frame = await this.api.getBlob(this.vaultId, manifestBlobId);
+    const frame = await this.fetchBlobFrame(manifestBlobId);
     if (frame === null) return { ok: false, reason: 'manifest_missing' };
     try {
       const plain = await decryptBlob(
@@ -1469,7 +1474,7 @@ export class SyncEngine {
     const legacy = chunks.length === 1 && chunks[0].blobId === head.blobId;
     const parts: Uint8Array[] = [];
     for (const chunk of chunks) {
-      const frame = await this.api.getBlob(this.vaultId, chunk.blobId);
+      const frame = await this.fetchBlobFrame(chunk.blobId);
       if (frame === null) return { ok: false, reason: legacy ? 'blob_missing' : 'chunk_missing' };
       let plain: Uint8Array;
       try {
@@ -1538,6 +1543,7 @@ export class SyncEngine {
             aadFor('blob', this.vaultId, blobId),
           );
           await this.api.putBlob(this.vaultId, blobId, frame);
+          await this.blobCache?.put(blobId, frame);
           ciphertextBytes = frame.length;
         }
         chunks = [{ blobId, size }];
@@ -1553,6 +1559,7 @@ export class SyncEngine {
           } else {
             const frame = await encryptBlob(part, this.subkeys.contentKey, aadFor('blob', this.vaultId, id));
             await this.api.putBlob(this.vaultId, id, frame);
+            await this.blobCache?.put(id, frame);
             ciphertextBytes += frame.length;
           }
           chunks.push({ blobId: id, size: slice.length });
@@ -1580,6 +1587,7 @@ export class SyncEngine {
         aadFor('manifest', this.vaultId, manifestBlobId),
       );
       await this.api.putBlob(this.vaultId, manifestBlobId, frame);
+      await this.blobCache?.put(manifestBlobId, frame);
     }
 
     const revId = this.newUuid();
@@ -1593,5 +1601,16 @@ export class SyncEngine {
       ...(chunkBlobIds.length > 0 ? { chunkBlobIds: dedupe(chunkBlobIds) } : {}),
     });
     return { revId, seq: created.seq };
+  }
+
+  /** 取 blob 密文帧：先查本地缓存，未命中再请求 Hub 并回填缓存。 */
+  private async fetchBlobFrame(blobId: string): Promise<Uint8Array | null> {
+    if (this.blobCache) {
+      const cached = await this.blobCache.get(blobId);
+      if (cached) return cached;
+    }
+    const frame = await this.api.getBlob(this.vaultId, blobId);
+    if (frame !== null) await this.blobCache?.put(blobId, frame);
+    return frame;
   }
 }

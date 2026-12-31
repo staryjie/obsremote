@@ -1,6 +1,7 @@
 import { Notice, Plugin, TFile } from 'obsidian';
 import { CrdtCoordinator } from './crdt/coordinator';
 import { CrdtEditorBinding } from './crdt/editorBinding';
+import { BlobCache } from './sync/blobCache';
 import { deriveSubkeys, wipeBytes, type VaultSubkeys } from './crypto/keys';
 import { HubClient } from './remote/api';
 import { obsidianBinaryTransport, obsidianTransport } from './remote/obsidianTransport';
@@ -43,6 +44,8 @@ export default class ObsremotePlugin extends Plugin {
   private manualSyncNotice = false;
   private crdt: CrdtCoordinator | null = null;
   private editorBinding: CrdtEditorBinding | null = null;
+  private blobCacheInstance: BlobCache | null = null;
+  private blobCacheKey = '';
   private crdtRefreshInFlight = false;
 
   async onload(): Promise<void> {
@@ -64,8 +67,15 @@ export default class ObsremotePlugin extends Plugin {
       onBoundChange: () => {
         // 绑定路径集合由 binding 自己维护；协调器通过 isEditorBound 回调读取
       },
+      onBindingError: (path, message) => {
+        console.warn('[obsremote] 协同编辑器绑定不可用，已降级为文件同步', path, message);
+        new Notice('obsremote: 编辑器协同绑定不可用，已降级为文件同步', 8000);
+      },
     });
     this.editorBinding.register(this);
+    if (this.editorBinding.disabledReason) {
+      new Notice(`obsremote: ${this.editorBinding.disabledReason}`, 8000);
+    }
 
     this.addRibbonIcon('refresh-cw', 'obsremote: 立即同步', () => {
       void this.syncNow();
@@ -398,6 +408,10 @@ export default class ObsremotePlugin extends Plugin {
 
     this.stopAutoSync();
     this.disposeCrdt();
+    if (this.blobCacheInstance) {
+      await this.blobCacheInstance.clear();
+      this.blobCacheInstance = null;
+    }
     this.dropKeysSync();
     this.settings.vaultId = '';
     this.settings.pairingCode = '';
@@ -521,6 +535,17 @@ export default class ObsremotePlugin extends Plugin {
     );
   }
 
+  /** 当前 vault 的本地密文缓存（按 vaultId 惰性创建）。 */
+  private blobCache(): BlobCache {
+    const vaultDir = this.manifest.dir ?? '.obsidian/plugins/obsremote';
+    const key = `${vaultDir}\u0000${this.settings.vaultId}`;
+    if (!this.blobCacheInstance || this.blobCacheKey !== key) {
+      this.blobCacheKey = key;
+      this.blobCacheInstance = new BlobCache(this.app.vault.adapter, vaultDir, this.settings.vaultId);
+    }
+    return this.blobCacheInstance;
+  }
+
   private buildEngine(): SyncEngine {
     if (!this.subkeys) throw new Error('vault 尚未解锁');
     const api = this.hubClient();
@@ -533,6 +558,7 @@ export default class ObsremotePlugin extends Plugin {
       vaultDir: this.manifest.dir ?? '.obsidian/plugins/obsremote',
       subkeys: this.subkeys,
       excludes: allExcludes(this.settings.excludePatterns),
+      blobCache: this.blobCache(),
       crdt: this.crdt
         ? {
             isCrdtFile: (fileId) => this.crdt?.isCrdtFile(fileId) ?? false,
@@ -727,6 +753,7 @@ export default class ObsremotePlugin extends Plugin {
         crdtExcludes: this.settings.crdtExcludePatterns,
       }),
       isEditorBound: (path) => this.editorBinding?.isBound(path) ?? false,
+      blobCache: this.blobCache(),
       notify: (message) => {
         this.lastError = message;
         new Notice(`obsremote: ${message}`, 8000);
@@ -739,6 +766,11 @@ export default class ObsremotePlugin extends Plugin {
     this.crdt?.dispose();
     this.crdt = null;
     this.editorBinding?.refreshAll();
+  }
+
+  /** 编辑器绑定不可用时的降级说明（设置页展示）；正常时返回 null。 */
+  editorBindingProblem(): string | null {
+    return this.editorBinding?.disabledReason ?? null;
   }
 
   private dropSubkeys(): void {

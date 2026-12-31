@@ -104,10 +104,15 @@
       <section id="tab-maintenance" class="panel" role="tabpanel" hidden>
         <div class="panel-head">
           <h2>维护</h2>
-          <button class="primary" id="btn-gc" type="button">运行 GC</button>
+          <div class="actions">
+            <button class="primary" id="btn-gc" type="button">运行 GC</button>
+            <button id="btn-prune-blobs" type="button">清理残留密文</button>
+          </div>
         </div>
         <p class="muted">按配置的保留策略立即清理过期修订、孤立 blob 元数据与过期事件（每日也会自动运行一次）。</p>
         <div id="gc-result" class="result" hidden></div>
+        <p class="muted">「清理残留密文」删除 blobs 表已无记录、磁盘上仍然残留的密文文件（例如 GC 时物理删除失败的残留）。</p>
+        <div id="prune-result" class="result" hidden></div>
       </section>
     </div>
 

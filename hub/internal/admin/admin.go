@@ -36,6 +36,7 @@ const usageText = `用法:
                                      [-events-retention-days N] [-max-events-per-vault N]
   obsremote-hub admin backup         [-config path] -out <file.tar.gz>
   obsremote-hub admin restore        [-config path] -from <file.tar.gz> -yes
+  obsremote-hub admin blobs prune    [-config path] [-dry-run]
 `
 
 // Run 执行 admin 子命令并返回进程退出码。
@@ -57,6 +58,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return runBackup(args[1:], stdout, stderr)
 	case "restore":
 		return runRestore(args[1:], stdout, stderr)
+	case "blobs":
+		return runBlobs(args[1:], stdout, stderr)
 	default:
 		fmt.Fprint(stderr, usageText)
 		return 2
