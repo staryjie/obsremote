@@ -492,7 +492,7 @@ func TestRunBackupAndRestore(t *testing.T) {
 	if kv["out"] != backupPath {
 		t.Fatalf("out = %q", kv["out"])
 	}
-	if kv["files"] != "2" || kv["blobs"] != "1" || kv["schema"] != "6" {
+	if kv["files"] != "2" || kv["blobs"] != "1" || kv["schema"] != "7" {
 		t.Fatalf("unexpected backup summary: %v", kv)
 	}
 	if _, err := os.Stat(backupPath); err != nil {
@@ -513,7 +513,7 @@ func TestRunBackupAndRestore(t *testing.T) {
 		t.Fatalf("restore exit = %d stderr = %s", code, errBuf.String())
 	}
 	kv = parseKV(t, out.String())
-	if kv["restored_files"] != "2" || kv["schema"] != "6" || kv["previous_db"] == "-" || !strings.Contains(kv["previous_db"], "db.pre-restore-") {
+	if kv["restored_files"] != "2" || kv["schema"] != "7" || kv["previous_db"] == "-" || !strings.Contains(kv["previous_db"], "db.pre-restore-") {
 		t.Fatalf("unexpected restore summary: %v", kv)
 	}
 	if !strings.Contains(kv["previous_blobs"], "blobs.pre-restore-") {

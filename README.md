@@ -20,7 +20,7 @@ M5（版本历史与回滚）已完成：插件按文件查看修订历史（分
 
 M6（部署与运维）已完成：`deploy/docker-compose.yml` 改为绑定目录数据卷、可配端口、`/readyz` 健康检查与日志轮转，新增 `deploy/.env.example`；Hub 新增 `admin backup`（`VACUUM INTO` 快照 + blobs 打成 tar.gz，含 sha256 manifest）与 `admin restore`（白名单/校验和/完整性检查，旧目录改名为 `*.pre-restore-<时间>` 保留，需 `-yes`）；运维步骤见 [docs/deploy.md](docs/deploy.md)。
 
-M7（管理 Web 界面）已完成：Hub 内嵌 `/admin/` 管理页面（原生 HTML/CSS/JS，无外部 CDN），配置 `OBSREMOTE_ADMIN_TOKEN`（或 `admin.token`，≥16 字符）后用令牌登录，可在浏览器里完成 vault 新建/删除、配对码签发、设备查看/续期/吊销、GC、残留密文清理、备份创建/下载；设备 API 与管理面鉴权隔离，未配置令牌时 `/admin/` 整体 404。恢复仍需停 Hub 走 CLI。详见 [docs/webui-design.md](docs/webui-design.md)。
+M7（管理 Web 界面）已完成：Hub 内嵌 `/admin/` 管理页面（原生 HTML/CSS/JS，无外部 CDN），配置 `OBSREMOTE_ADMIN_TOKEN`（或 `admin.token`，≥16 字符）后用令牌登录，可在浏览器里完成 vault 新建/删除、配对码签发、设备查看/续期/吊销、GC、残留密文清理、备份创建/下载；设备 API 与管理面鉴权隔离，未配置令牌时 `/admin/` 整体 404。页面还提供 vault 状态视图（在线设备、待同步设备、文件/修订/协同文档/密文占用统计，宽弹窗每 10 秒刷新）与设备同步状态（设备名、在线/离线、游标、待上传数、最近同步时间、最近错误、平台与版本；插件每 30 秒上报 `PUT /api/v1/devices/self/status`，只含这些状态字段，不含路径/文件名/内容）。恢复仍需停 Hub 走 CLI。详见 [docs/webui-design.md](docs/webui-design.md)。
 
 M8（笔记级 CRDT 协同）已完成：在 vault 级「协同编辑」开关（默认关闭）下，对 `.md` 用 Yjs 文档层做字符级合并；`doc_updates` 以独立事件推送，两端并发改不同位置自动收敛为一份文本；内容仍走现有 blob 加密（AAD 不变），Hub 仍零知识；物化修订与版本历史照常工作，历史恢复通过 CRDT 文本替换完成。详见 [docs/crdt-design.md](docs/crdt-design.md)。
 

@@ -167,7 +167,22 @@ CREATE TABLE devices (
   token_hash     BLOB NOT NULL,
   created_at     INTEGER NOT NULL,
   last_seen_at   INTEGER,
-  revoked_at     INTEGER
+  revoked_at     INTEGER,
+  name           TEXT NOT NULL DEFAULT '',   -- 迁移 0007：设备名（管理标签，可空）
+  expires_at     INTEGER                     -- 迁移 0006：NULL = 永不过期
+);
+
+-- 设备上报的同步状态（迁移 0007）
+CREATE TABLE device_status (
+  device_id       TEXT PRIMARY KEY,
+  vault_id        TEXT NOT NULL,
+  cursor_seq      INTEGER NOT NULL DEFAULT 0,
+  pending_uploads INTEGER NOT NULL DEFAULT 0,
+  reported_at     INTEGER NOT NULL,
+  last_sync_at    INTEGER,
+  last_error      TEXT NOT NULL DEFAULT '',
+  platform        TEXT NOT NULL DEFAULT '',
+  app_version     TEXT NOT NULL DEFAULT ''
 );
 
 -- 一次性配对码（只存哈希）
@@ -256,7 +271,7 @@ CREATE TABLE doc_snapshots (
 - **删除**与**回滚**都是“新修订”：删除 = manifest 内 `deleted:true`；回滚 = 用旧修订内容重新提交新修订（`parents=[当前 head]`）。服务端不理解语义，只存 DAG。
 - 多父节点（`revision_parents` 多行）表示一次合并提交。
 - `seq` 全局单调递增，作为客户端游标与事件顺序。
-- 迁移清单：`0001_init.sql`（上表主体）→ `0002_revision_chunks.sql`（CDC 分块）→ `0003_crdt.sql`（`doc_updates`/`doc_snapshots`/`events.update_id`）→ `0004_vault_name.sql` → `0005_vault_crdt.sql`（`vaults.crdt_enabled`）；`doc_updates`/`doc_snapshots` 的 blob 计入 `blobs.refcount`，`DeleteVault` 同步清理；GC 按每文件最新快照的 `covered_seq` 与 `retention.doc_grace_hours`（默认 24h）清理已被覆盖且超宽限期的更新与旧快照（见 crdt-design D8）。
+- 迁移清单：`0001_init.sql`（上表主体）→ `0002_revision_chunks.sql`（CDC 分块）→ `0003_crdt.sql`（`doc_updates`/`doc_snapshots`/`events.update_id`）→ `0004_vault_name.sql` → `0005_vault_crdt.sql`（`vaults.crdt_enabled`）→ `0006_device_token_expiry.sql`（`devices.expires_at`）→ `0007_device_status.sql`（`devices.name`、`device_status`）；`doc_updates`/`doc_snapshots` 的 blob 计入 `blobs.refcount`，`DeleteVault` 同步清理；GC 按每文件最新快照的 `covered_seq` 与 `retention.doc_grace_hours`（默认 24h）清理已被覆盖且超宽限期的更新与旧快照（见 crdt-design D8）。
 
 ### 4.2 Blob 存储布局
 ```
@@ -289,6 +304,7 @@ data/
 | POST | `/vaults/{vault_id}/files/{file_id}/updates` | 提交 doc update {updateId, blobId, ciphertextBytes} → 201 {updateId, seq}（同 updateId 重放 200，冲突 400） |
 | POST | `/vaults/{vault_id}/files/{file_id}/snapshots` | 追加压缩快照 {snapshotId, blobId, coveredSeq, ciphertextBytes}（coveredSeq 不得超过当前最大 seq） |
 | GET/PUT | `/vaults/{vault_id}/settings` | 读取/更新 vault 级设置 {crdtEnabled: bool}（GET 返回当前值；PUT 必须带该字段，缺字段 400 invalid_request） |
+| PUT | `/devices/self/status` | 设备上报同步状态 `{name, cursorSeq, pendingUploads, lastSyncAt, lastError, platform, appVersion}` → 200 `{ok:true}`；设备名与状态均为管理标签，不上报路径、文件名或内容；校验失败 400 |
 | GET | `/vaults/{vault_id}/events?since=&limit=` | 补事件（断线重连/落后补齐） |
 | POST | `/vaults/{vault_id}/ws-ticket` | 取一次性短期 WS ticket（避免 token 进 URL） |
 | WS | `/vaults/{vault_id}/events/ws?ticket=&since=` | 实时推送（ticket 鉴权；`since` 用于 hello 的 resyncRequired） |

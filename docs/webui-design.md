@@ -68,14 +68,15 @@
 |---|---|---|---|
 | POST | `/admin/api/login` | `{token}` | 204 + Set-Cookie |
 | POST | `/admin/api/logout` | — | 204（清除 cookie） |
-| GET | `/admin/api/status` | — | `{version, protocolVersion, time, counts:{vaults, toolVaults, activeDevices, pendingPairings}}` |
-| GET | `/admin/api/vaults` | — | `{vaults:[{vaultId, name, createdAt, keySet, devices, activeDevices, pendingPairings}]}` |
+| GET | `/admin/api/status` | — | `{version, protocolVersion, time, counts:{vaults, keyedVaults, activeDevices, pendingPairings, onlineDevices, pendingDevices}}` |
+| GET | `/admin/api/vaults` | — | `{vaults:[{vaultId, name, createdAt, keySet, crdtEnabled, devices, activeDevices, onlineDevices, pendingDevices, pendingPairings, files, revisions, docFiles, docUpdates, docSnapshots, blobCount, blobBytes, latestSeq, lastActivityAt}]}` |
+| GET | `/admin/api/vaults/:vault_id/status` | — | 200 `{vault:{vaultId, name, createdAt, keySet, crdtEnabled}, online:{count, deviceIds}, stats:{files, revisions, docFiles, docUpdates, docSnapshots, blobCount, blobBytes, latestSeq, lastActivityAt, pendingDevices}, devices:[…]}`；vault 不存在 404 `vault_not_found` |
 | POST | `/admin/api/vaults` | `{ttlSeconds?, name?}` | 201 `{vaultId, name, pairingCode, expiresAt}` |
 | PATCH | `/admin/api/vaults/:vault_id` | `{name}` | 200 `{vaultId, name}` |
 | DELETE | `/admin/api/vaults/:vault_id` | `{confirm:"<vaultId>"}` | 200 `{deleted:{devices, pairingCodes, files, revisions, revisionParents, revisionChunks, blobs, events, blobFilesDeleted}}` |
 | POST | `/admin/api/vaults/:vault_id/pairings` | `{ttlSeconds?}` | 201 `{pairingCode, expiresAt}` |
 | GET | `/admin/api/pairings` | query `vault_id`（可空） | `{pairings:[{id, vaultId, createdAt, expiresAt, usedAt, status}]}` |
-| GET | `/admin/api/devices` | query `vault_id`（可空） | `{devices:[{deviceId, vaultId, createdAt, lastSeenAt, expiresAt, revokedAt, status}]}` |
+| GET | `/admin/api/devices` | query `vault_id`（可空） | `{devices:[{deviceId, name, vaultId, createdAt, lastSeenAt, expiresAt, revokedAt, status, online, cursorSeq, pendingUploads, lag, lastSyncAt, lastError, reportedAt, platform, appVersion}]}` |
 | POST | `/admin/api/devices/:device_id/revoke` | — | 200 `{revoked:1}` |
 | POST | `/admin/api/devices/:device_id/renew` | — | 200 `{renewed:1, expiresAt}`；未启用过期时 `expiresAt:null` |
 | POST | `/admin/api/gc` | — | 200 `{revisions, revisionParents, revisionChunks, blobs, events, blobFilesDeleted, blobFileErrors}` |
@@ -94,6 +95,8 @@
 - 残留密文清理：`POST /admin/api/blobs/prune` 调 `admin.PruneBlobFiles(store, blob, false)`，扫描磁盘 blob 文件并删除 `blobs` 表中没有对应行的（含 GC/vault 删除时物理删除失败的残留），不删 DB 行；响应计数中 `orphanFiles` 为发现的孤儿数、`deleted` 为实际删除数、`failed`/`errors` 为失败文件。另有 CLI 等价命令 `obsremote-hub admin blobs prune [-dry-run]`。
 - 其他错误码：`invalid_request`（400）、`vault_not_found` / `device_not_found` / `not_found`（404）、`internal`（500）。
 - 实现位置：`internal/httpapi/admin.go`（handler + 会话存储）、`internal/webui`（静态资源）。配对码生成沿用 admin 包同一逻辑（3 次重试 `auth.GenerateCode` + `CreatePairingCode(HashCode(code))`），不复用 admin 包的数据库连接。
+- 设备状态：`online` 由实时 broker 的 WS 订阅推导；`pendingDevices` = 设备状态 active、已上报且（`lag = latestSeq - cursorSeq > 0` 或 `pendingUploads > 0`）的设备数；`lag` 与 `pendingDevices` 由 `latestSeq`、设备上报的 cursor 与待上传数计算；`lastActivityAt` 取该 vault 最近一条活动（events / doc_updates / doc_snapshots / revisions / files / blobs 的 created_at 最大值）。设备无法上报时页面显示“未上报”，不阻塞其他信息。
+- 设备状态上报安全：只接受设备名、游标、待上传数、最近同步时间、最近错误码、平台与 app 版本，不接收或存储任何文件路径、文件名或内容。
 - 配置/启动：`config.Config` 增加 `Admin{Token string}`（`mapstructure:"admin.token"`）；`main.go` 校验并传入 `httpapi.Deps.AdminToken`；配置为启用/禁用时写一条启动日志（不含令牌值）。
 
 ## 6. 前端
@@ -102,9 +105,9 @@
 - 页面结构：
   1. 登录视图：令牌输入框（`type=password`）、错误提示、进入按钮。
   2. 主视图：顶栏（版本、健康状态、刷新、退出登录）；标签页：
-     - **Vaults**：表格（识别名称 + vault 短 id + 复制完整 id、创建时间、密钥是否已设置、设备数、待用配对码数）+「新建 vault」弹窗（可选填识别名称，留空即未命名；TTL 预设 10 分钟 / 1 小时 / 24 小时）+ 行内操作：生成配对码（弹窗醒目展示 code 与过期时间、一键复制）、改名（留空清除名称）、删除（危险样式；弹窗要求输入完整 vault id 确认）。名称仅用于界面显示，协议与插件只用 `vault_id`。
+     - **Vaults**：表格（识别名称 + vault 短 id + 复制完整 id、创建时间、密钥是否已设置、设备数/在线数、同步状态（待同步设备数、协同开关、最近活动、密文占用）、待用配对码数）+「新建 vault」弹窗（可选填识别名称，留空即未命名；TTL 预设 10 分钟 / 1 小时 / 24 小时）+ 行内操作：状态（宽弹窗实时显示该 vault 的在线设备、同步统计、设备明细，打开期间每 10 秒刷新）、生成配对码（弹窗醒目展示 code 与过期时间、一键复制）、改名（留空清除名称）、删除（危险样式；弹窗要求输入完整 vault id 确认）。名称仅用于界面显示，协议与插件只用 `vault_id`。
      - **Pairings**：全部配对码状态表，可按 vault 筛选。
-     - **Devices**：全部设备表（设备 id、vault 短 id、创建、最近出现、到期时间、吊销时间、状态），行内「续期」「吊销」（确认弹窗）。
+     - **Devices**：全部设备表（设备名 + 短 id、vault 短 id、平台/版本、在线、同步（已同步 / 落后 N 条 / 待上传 N / 未上报）、最近出现、到期时间、状态），行内「续期」「吊销」（确认弹窗）。
      - **Backups**：备份列表、立即备份按钮、逐行下载链接；提示「恢复需停止 Hub 后用 CLI」，并给出 `docs/deploy.md` 中的命令形态。
      - **维护**：GC 按钮 + 结果展示（各计数与 blob 文件删除/失败数）；「清理残留密文」按钮 + 结果展示（blob 行数、磁盘文件数、孤儿文件数、删除数/字节数、失败数）。
 - `fetch` 封装：`credentials: 'same-origin'`、写请求带 `X-Obsremote-Request: 1`、`Content-Type: application/json`；任何 401 自动回到登录视图；错误显示服务器返回的 `error` 码与可读说明。

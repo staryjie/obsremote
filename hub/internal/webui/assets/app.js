@@ -219,6 +219,7 @@ async function loadStatus() {
   $('#stat-vaults').textContent = `vaults ${st.counts.vaults}`;
   $('#stat-keyed').textContent = `已设密钥 ${st.counts.keyedVaults}`;
   $('#stat-devices').textContent = `活跃设备 ${st.counts.activeDevices}`;
+  $('#stat-online').textContent = `在线设备 ${st.counts.onlineDevices ?? 0}`;
   $('#stat-pending').textContent = `待用配对码 ${st.counts.pendingPairings}`;
 }
 
@@ -289,9 +290,20 @@ function renderVaults() {
       ),
       h('td', { text: fmtTime(v.createdAt) }),
       h('td', {}, h('span', { class: 'badge ' + (v.keySet ? 'ok' : 'warn') }, v.keySet ? '已设置' : '未设置')),
-      h('td', { text: `${v.activeDevices}/${v.devices}` }),
+      h('td', {},
+        h('span', { text: `${v.activeDevices}/${v.devices}` }),
+        h('div', { class: 'cell-sub', text: `在线 ${v.onlineDevices ?? 0}` }),
+      ),
+      h('td', {},
+        h('span', { class: 'badge ' + ((v.pendingDevices ?? 0) > 0 ? 'warn' : 'ok') }, (v.pendingDevices ?? 0) > 0 ? `待同步 ${v.pendingDevices}` : '已同步'),
+        ' ',
+        h('span', { class: 'badge ' + (v.crdtEnabled ? 'ok' : 'muted') }, v.crdtEnabled ? '协同开' : '协同关'),
+        h('div', { class: 'cell-sub', title: '最近活动时间', text: `最近活动 ${fmtTime(v.lastActivityAt)}` }),
+        h('div', { class: 'cell-sub', text: `密文 ${fmtBytes(v.blobBytes)} · 文件 ${v.files ?? 0}` }),
+      ),
       h('td', { text: String(v.pendingPairings) }),
       h('td', { class: 'ops' },
+        h('button', { type: 'button', onclick: () => openVaultStatus(v.vaultId, v) }, '状态'),
         h('button', { type: 'button', onclick: () => createPairing(v.vaultId) }, '生成配对码'),
         h('button', { type: 'button', onclick: () => renameVaultModal(v) }, '改名'),
         h('button', { type: 'button', class: 'danger', onclick: () => confirmDeleteVault(v) }, '删除'),
@@ -482,12 +494,19 @@ function renderDevices() {
       ops.append(h('button', { type: 'button', class: 'danger', onclick: () => confirmRevokeDevice(d) }, '吊销'));
     }
     tbody.append(h('tr', {},
-      h('td', { class: 'mono', title: d.deviceId }, shortId(d.deviceId), ' ', copyButton(d.deviceId)),
+      h('td', {},
+        d.name ? h('div', { class: 'vault-name', text: d.name }) : null,
+        h('span', { class: 'mono', title: d.deviceId }, shortId(d.deviceId), ' ', copyButton(d.deviceId)),
+      ),
       h('td', { title: d.vaultId }, vaultLabelById(d.vaultId)),
-      h('td', { text: fmtTime(d.createdAt) }),
+      h('td', {},
+        h('span', { text: d.platform || '—' }),
+        d.appVersion ? h('div', { class: 'cell-sub', text: d.appVersion }) : null,
+      ),
+      h('td', {}, d.online ? h('span', { class: 'badge ok' }, '在线') : h('span', { class: 'badge muted' }, '离线')),
+      h('td', {}, syncBadge(d), h('div', { class: 'cell-sub', text: `cursor ${d.cursorSeq ?? 0}` })),
       h('td', { text: d.lastSeenAt ? fmtTime(d.lastSeenAt) : '—' }),
       h('td', { text: d.expiresAt ? fmtTime(d.expiresAt) : '永不过期' }),
-      h('td', { text: d.revokedAt ? fmtTime(d.revokedAt) : '—' }),
       h('td', {}, h('span', { class: 'badge ' + (active ? 'ok' : 'warn') }, d.status)),
       ops,
     ));
@@ -610,12 +629,141 @@ async function pruneBlobFiles() {
   } catch (err) { handleError(err); } finally { button.disabled = false; }
 }
 
+// ---------- Vault 状态 ----------
+
+let vaultStatusTimer = null;
+let vaultStatusVaultId = null;
+
+function stopVaultStatusPolling() {
+  if (vaultStatusTimer) {
+    clearInterval(vaultStatusTimer);
+    vaultStatusTimer = null;
+  }
+  vaultStatusVaultId = null;
+}
+
+function statCard(label, value) {
+  return h('div', { class: 'stat-card' },
+    h('div', { class: 'stat-label', text: label }),
+    h('div', { class: 'stat-value', text: String(value) }),
+  );
+}
+
+function syncBadge(dev) {
+  if (dev.status !== 'active') {
+    return h('span', { class: 'badge muted' }, dev.status === 'revoked' ? '已吊销' : '已过期');
+  }
+  if (!dev.reportedAt) return h('span', { class: 'badge muted' }, '未上报');
+  const parts = [];
+  if ((dev.lag ?? 0) > 0) parts.push(`落后 ${dev.lag} 条`);
+  if ((dev.pendingUploads ?? 0) > 0) parts.push(`待上传 ${dev.pendingUploads}`);
+  if (parts.length === 0) return h('span', { class: 'badge ok' }, '已同步');
+  return h('span', { class: 'badge warn' }, parts.join(' · '));
+}
+
+function buildVaultStatusBody(data) {
+  const vault = data.vault || {};
+  const stats = data.stats || {};
+  const online = data.online || { count: 0, deviceIds: [] };
+  const devices = data.devices || [];
+  const body = [];
+
+  body.push(h('div', { class: 'status-head' },
+    h('span', { class: 'mono break', text: vault.vaultId || '' }),
+    ' ',
+    copyButton(vault.vaultId || ''),
+    ' ',
+    h('span', { class: 'badge ' + (vault.crdtEnabled ? 'ok' : 'muted') }, vault.crdtEnabled ? '协同开' : '协同关'),
+    ' ',
+    h('span', { class: 'badge ' + ((stats.pendingDevices ?? 0) > 0 ? 'warn' : 'ok') },
+      (stats.pendingDevices ?? 0) > 0 ? `待同步设备 ${stats.pendingDevices}` : '全部已同步'),
+  ));
+
+  body.push(h('div', { class: 'stat-grid' },
+    statCard('在线设备', online.count ?? 0),
+    statCard('笔记文件', stats.files ?? 0),
+    statCard('修订', stats.revisions ?? 0),
+    statCard('协同文档', stats.docFiles ?? 0),
+    statCard('文档更新', stats.docUpdates ?? 0),
+    statCard('文档快照', stats.docSnapshots ?? 0),
+    statCard('密文 blob', `${stats.blobCount ?? 0} · ${fmtBytes(stats.blobBytes ?? 0)}`),
+    statCard('最新事件序号', stats.latestSeq ?? 0),
+    statCard('最近活动', fmtTime(stats.lastActivityAt)),
+  ));
+
+  body.push(h('h4', { class: 'section-title' }, '设备'));
+  if (devices.length === 0) {
+    body.push(h('p', { class: 'muted' }, '该 vault 还没有设备。'));
+  } else {
+    const tbody = h('tbody');
+    for (const dev of devices) {
+      tbody.append(h('tr', {},
+        h('td', {},
+          dev.name ? h('div', { class: 'vault-name', text: dev.name }) : null,
+          h('span', { class: 'mono', title: dev.deviceId }, shortId(dev.deviceId)),
+        ),
+        h('td', {},
+          h('span', { class: 'badge ' + (dev.online ? 'ok' : 'muted') }, dev.online ? '在线' : '离线'),
+          ' ',
+          h('span', { class: 'badge ' + (dev.status === 'active' ? 'ok' : 'warn') }, dev.status),
+        ),
+        h('td', {}, syncBadge(dev), h('div', { class: 'cell-sub', text: `cursor ${dev.cursorSeq ?? 0}` })),
+        h('td', { text: dev.lastSyncAt ? fmtTime(dev.lastSyncAt) : (dev.reportedAt ? fmtTime(dev.reportedAt) : '未上报') }),
+        h('td', { class: 'mono break', title: dev.lastError || '' }, dev.lastError || '—'),
+      ));
+    }
+    body.push(h('div', { class: 'table-wrap' },
+      h('table', { class: 'compact' },
+        h('thead', {}, h('tr', {},
+          h('th', { text: '设备' }),
+          h('th', { text: '状态' }),
+          h('th', { text: '同步' }),
+          h('th', { text: '最近同步' }),
+          h('th', { text: '最近错误' }),
+        )),
+        tbody,
+      ),
+    ));
+  }
+  const onlineIds = online.deviceIds || [];
+  if (onlineIds.length > 0) {
+    body.push(h('p', { class: 'muted cell-sub', text: `在线：${onlineIds.map((id) => shortId(id)).join('、')}` }));
+  }
+  return body;
+}
+
+async function refreshVaultStatus() {
+  if (!vaultStatusVaultId) return;
+  try {
+    const data = await api('GET', '/vaults/' + encodeURIComponent(vaultStatusVaultId) + '/status');
+    if (!vaultStatusVaultId) return;
+    $('#modal-body').replaceChildren(...buildVaultStatusBody(data));
+  } catch (err) { handleError(err); }
+}
+
+async function openVaultStatus(vaultId, vault) {
+  stopVaultStatusPolling();
+  vaultStatusVaultId = vaultId;
+  openModal('Vault 状态 · ' + vaultLabel(vault || { vaultId, name: '' }), [
+    h('p', { class: 'muted', text: '正在加载…' }),
+  ], [
+    h('button', { type: 'button', onclick: () => refreshVaultStatus() }, '刷新'),
+    h('button', { type: 'button', onclick: closeModal }, '关闭'),
+  ], { wide: true });
+  await refreshVaultStatus();
+  if (vaultStatusVaultId !== vaultId) return;
+  vaultStatusTimer = setInterval(() => {
+    if (vaultStatusVaultId === vaultId) refreshVaultStatus();
+  }, 10000);
+}
+
 // ---------- 弹窗 ----------
 
-function openModal(title, bodyNodes, actionNodes) {
+function openModal(title, bodyNodes, actionNodes, opts = {}) {
   $('#modal-title').textContent = title;
   $('#modal-body').replaceChildren(...bodyNodes);
   $('#modal-actions').replaceChildren(...actionNodes);
+  $('#modal .modal').classList.toggle('modal-wide', !!opts.wide);
   $('#modal').hidden = false;
   const focusable = $('#modal').querySelector('input, select, button');
   if (focusable) focusable.focus();
@@ -623,6 +771,7 @@ function openModal(title, bodyNodes, actionNodes) {
 
 function closeModal() {
   $('#modal').hidden = true;
+  stopVaultStatusPolling();
 }
 
 // ---------- 启动 ----------
@@ -659,6 +808,7 @@ async function boot() {
     $('#stat-vaults').textContent = `vaults ${st.counts.vaults}`;
     $('#stat-keyed').textContent = `已设密钥 ${st.counts.keyedVaults}`;
     $('#stat-devices').textContent = `活跃设备 ${st.counts.activeDevices}`;
+    $('#stat-online').textContent = `在线设备 ${st.counts.onlineDevices ?? 0}`;
     $('#stat-pending').textContent = `待用配对码 ${st.counts.pendingPairings}`;
     switchTab('vaults');
   } catch {

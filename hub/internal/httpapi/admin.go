@@ -171,6 +171,7 @@ func (d Deps) registerAdmin(r *gin.Engine) {
 	adminProtected.POST("/logout", d.handleAdminLogout)
 	adminProtected.GET("/status", d.handleAdminStatus)
 	adminProtected.GET("/vaults", d.handleAdminListVaults)
+	adminProtected.GET("/vaults/:vault_id/status", d.handleAdminVaultStatus)
 	adminProtected.POST("/vaults", d.handleAdminCreateVault)
 	adminProtected.PATCH("/vaults/:vault_id", d.handleAdminRenameVault)
 	adminProtected.DELETE("/vaults/:vault_id", d.handleAdminDeleteVault)
@@ -253,13 +254,44 @@ func (d Deps) handleAdminStatus(c *gin.Context) {
 		abortJSON(c, http.StatusInternalServerError, "internal")
 		return
 	}
-	keyed, activeDevices, pending := 0, 0, 0
+	keyed, activeDevices, pending, onlineDevices, pendingDevices := 0, 0, 0, 0, 0
+	nowMS := now.UnixMilli()
 	for _, it := range items {
 		if it.Vault.HasKey() {
 			keyed++
 		}
 		activeDevices += it.ActiveDevices
 		pending += it.PendingPairings
+		if d.Realtime != nil {
+			onlineDevices += len(d.Realtime.Devices(it.Vault.VaultID))
+		}
+		stats, err := d.Store.VaultStats(it.Vault.VaultID)
+		if err != nil {
+			c.Error(err)
+			abortJSON(c, http.StatusInternalServerError, "internal")
+			return
+		}
+		devices, err := d.Store.ListDevices(it.Vault.VaultID)
+		if err != nil {
+			c.Error(err)
+			abortJSON(c, http.StatusInternalServerError, "internal")
+			return
+		}
+		statuses, err := d.Store.ListDeviceStatuses(it.Vault.VaultID)
+		if err != nil {
+			c.Error(err)
+			abortJSON(c, http.StatusInternalServerError, "internal")
+			return
+		}
+		for _, dev := range devices {
+			st := statuses[dev.DeviceID]
+			if deviceStatusLabel(dev, nowMS, d.DeviceTokenTTLDays) != "active" || st.ReportedAt == 0 {
+				continue
+			}
+			if stats.LatestSeq > st.CursorSeq || st.PendingUploads > 0 {
+				pendingDevices++
+			}
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"version":         d.Version,
@@ -270,6 +302,8 @@ func (d Deps) handleAdminStatus(c *gin.Context) {
 			"keyedVaults":     keyed,
 			"activeDevices":   activeDevices,
 			"pendingPairings": pending,
+			"onlineDevices":   onlineDevices,
+			"pendingDevices":  pendingDevices,
 		},
 	})
 }
@@ -288,6 +322,39 @@ func (d Deps) handleAdminListVaults(c *gin.Context) {
 	}
 	out := make([]gin.H, 0, len(items))
 	for _, it := range items {
+		stats, err := d.Store.VaultStats(it.Vault.VaultID)
+		if err != nil {
+			c.Error(err)
+			abortJSON(c, http.StatusInternalServerError, "internal")
+			return
+		}
+		var onlineIDs []string
+		if d.Realtime != nil {
+			onlineIDs = d.Realtime.Devices(it.Vault.VaultID)
+		}
+		devices, err := d.Store.ListDevices(it.Vault.VaultID)
+		if err != nil {
+			c.Error(err)
+			abortJSON(c, http.StatusInternalServerError, "internal")
+			return
+		}
+		statuses, err := d.Store.ListDeviceStatuses(it.Vault.VaultID)
+		if err != nil {
+			c.Error(err)
+			abortJSON(c, http.StatusInternalServerError, "internal")
+			return
+		}
+		nowMS := now.UnixMilli()
+		pendingDevices := 0
+		for _, dev := range devices {
+			st := statuses[dev.DeviceID]
+			if deviceStatusLabel(dev, nowMS, d.DeviceTokenTTLDays) != "active" || st.ReportedAt == 0 {
+				continue
+			}
+			if st.PendingUploads > 0 || st.CursorSeq < stats.LatestSeq {
+				pendingDevices++
+			}
+		}
 		out = append(out, gin.H{
 			"vaultId":         it.Vault.VaultID,
 			"name":            it.Vault.Name,
@@ -296,6 +363,18 @@ func (d Deps) handleAdminListVaults(c *gin.Context) {
 			"devices":         it.Devices,
 			"activeDevices":   it.ActiveDevices,
 			"pendingPairings": it.PendingPairings,
+			"crdtEnabled":     it.Vault.CrdtEnabled,
+			"onlineDevices":   len(onlineIDs),
+			"pendingDevices":  pendingDevices,
+			"files":           stats.Files,
+			"revisions":       stats.Revisions,
+			"docFiles":        stats.DocFiles,
+			"docUpdates":      stats.DocUpdates,
+			"docSnapshots":    stats.DocSnapshots,
+			"blobCount":       stats.BlobCount,
+			"blobBytes":       stats.BlobBytes,
+			"latestSeq":       stats.LatestSeq,
+			"lastActivityAt":  nullableMillisJSON(stats.LastActivityAt > 0, stats.LastActivityAt),
 		})
 	}
 	c.JSON(http.StatusOK, gin.H{"vaults": out})
@@ -561,21 +640,62 @@ func (d Deps) handleAdminListDevices(c *gin.Context) {
 	}
 	out := make([]gin.H, 0, len(items))
 	nowMS := d.adminNow().UnixMilli()
+	onlineSets := make(map[string]map[string]bool)
+	latestSeq := make(map[string]int64)
+	statusSets := make(map[string]map[string]store.DeviceStatus)
 	for _, it := range items {
-		status := "active"
-		if it.RevokedAt.Valid {
-			status = "revoked"
-		} else if d.DeviceTokenTTLDays > 0 && it.ExpiresAt.Valid && it.ExpiresAt.Int64 <= nowMS {
-			status = "expired"
+		status := deviceStatusLabel(it, nowMS, d.DeviceTokenTTLDays)
+		set, ok := onlineSets[it.VaultID]
+		if !ok {
+			set = make(map[string]bool)
+			if d.Realtime != nil {
+				for _, id := range d.Realtime.Devices(it.VaultID) {
+					set[id] = true
+				}
+			}
+			onlineSets[it.VaultID] = set
+		}
+		seq, ok := latestSeq[it.VaultID]
+		if !ok {
+			if stats, err := d.Store.VaultStats(it.VaultID); err == nil {
+				seq = stats.LatestSeq
+			}
+			latestSeq[it.VaultID] = seq
+		}
+		statuses, ok := statusSets[it.VaultID]
+		if !ok {
+			var err error
+			statuses, err = d.Store.ListDeviceStatuses(it.VaultID)
+			if err != nil {
+				c.Error(err)
+				abortJSON(c, http.StatusInternalServerError, "internal")
+				return
+			}
+			statusSets[it.VaultID] = statuses
+		}
+		st := statuses[it.DeviceID]
+		lag := int64(0)
+		if seq > st.CursorSeq {
+			lag = seq - st.CursorSeq
 		}
 		out = append(out, gin.H{
-			"deviceId":   it.DeviceID,
-			"vaultId":    it.VaultID,
-			"createdAt":  timeMillisJSON(it.CreatedAt),
-			"lastSeenAt": nullableMillisJSON(it.LastSeenAt.Valid, it.LastSeenAt.Int64),
-			"revokedAt":  nullableMillisJSON(it.RevokedAt.Valid, it.RevokedAt.Int64),
-			"expiresAt":  nullableMillisJSON(it.ExpiresAt.Valid, it.ExpiresAt.Int64),
-			"status":     status,
+			"deviceId":       it.DeviceID,
+			"name":           it.Name,
+			"vaultId":        it.VaultID,
+			"online":         set[it.DeviceID],
+			"createdAt":      timeMillisJSON(it.CreatedAt),
+			"lastSeenAt":     nullableMillisJSON(it.LastSeenAt.Valid, it.LastSeenAt.Int64),
+			"revokedAt":      nullableMillisJSON(it.RevokedAt.Valid, it.RevokedAt.Int64),
+			"expiresAt":      nullableMillisJSON(it.ExpiresAt.Valid, it.ExpiresAt.Int64),
+			"status":         status,
+			"cursorSeq":      st.CursorSeq,
+			"pendingUploads": st.PendingUploads,
+			"lag":            lag,
+			"lastSyncAt":     nullableMillisJSON(st.LastSyncAt.Valid, st.LastSyncAt.Int64),
+			"lastError":      st.LastError,
+			"reportedAt":     nullableMillisJSON(st.ReportedAt > 0, st.ReportedAt),
+			"platform":       st.Platform,
+			"appVersion":     st.AppVersion,
 		})
 	}
 	c.JSON(http.StatusOK, gin.H{"devices": out})

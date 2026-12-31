@@ -108,6 +108,11 @@ func NewRouter(d Deps) *gin.Engine {
 	api := r.Group("/api/v1")
 	api.POST("/pair/redeem", d.handleRedeem)
 
+	// 设备自身上报同步状态（设备名、cursor、待上传数量、最近错误等）。
+	self := api.Group("/devices/self")
+	self.Use(d.requireDevice())
+	self.PUT("/status", d.handlePutDeviceStatus)
+
 	vaults := api.Group("/vaults/:vault_id")
 	vaults.Use(d.requireDevice())
 	vaults.GET("/key", d.handleGetKey)
@@ -176,6 +181,13 @@ func (d Deps) requireDevice() gin.HandlerFunc {
 				if _, err := d.Store.SetDeviceExpiry(dev.DeviceID, sql.NullInt64{Int64: nowMS + ttlMS, Valid: true}); err != nil {
 					d.Logger.Warn("renew device token expiry failed", zap.Error(err))
 				}
+			}
+		}
+		// 记录设备最近出现时间；同一设备每分钟最多写一次，避免每个请求都写库。
+		nowMS := d.Now().UnixMilli()
+		if !dev.LastSeenAt.Valid || nowMS-dev.LastSeenAt.Int64 >= 60_000 {
+			if err := d.Store.TouchDevice(dev.DeviceID, nowMS); err != nil {
+				d.Logger.Warn("touch device failed", zap.Error(err))
 			}
 		}
 		c.Set(ctxKeyDeviceID, dev.DeviceID)

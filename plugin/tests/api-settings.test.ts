@@ -49,3 +49,30 @@ describe('HubClient vault settings', () => {
     await expect(client.getVaultSettings('v1')).rejects.toBeInstanceOf(HubApiError);
   });
 });
+
+describe('HubClient device status report', () => {
+  it('PUTs the device status to /api/v1/devices/self/status', async () => {
+    const { client, requests } = makeClient(() => ({ status: 200, text: JSON.stringify({ ok: true }) }));
+    await client.reportDeviceStatus({
+      name: '我的电脑',
+      cursorSeq: 12,
+      pendingUploads: 2,
+      lastSyncAt: 1700000000000,
+      lastError: '',
+      platform: 'desktop',
+      appVersion: '0.0.14',
+    });
+    expect(requests[0].method).toBe('PUT');
+    expect(requests[0].url).toBe('https://hub.test/api/v1/devices/self/status');
+    expect(requests[0].headers?.Authorization).toBe('Bearer tok');
+    expect(JSON.parse(requests[0].body ?? '{}')).toEqual({
+      name: '我的电脑',
+      cursorSeq: 12,
+      pendingUploads: 2,
+      lastSyncAt: 1700000000000,
+      lastError: '',
+      platform: 'desktop',
+      appVersion: '0.0.14',
+    });
+  });
+});

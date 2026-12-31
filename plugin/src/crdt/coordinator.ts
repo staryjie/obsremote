@@ -176,6 +176,13 @@ export class CrdtCoordinator {
     return this.index ? Object.keys(this.index.files).length : 0;
   }
 
+  /** 当前待上传的本地协同更新数（状态上报用）。 */
+  pendingUploadCount(): number {
+    let total = 0;
+    for (const list of this.pending.values()) total += list.length;
+    return total;
+  }
+
   private isEligiblePath(path: string): boolean {
     if (!path.endsWith('.md')) return false;
     if (!this.isEnabled()) return false;

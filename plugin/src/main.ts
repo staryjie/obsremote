@@ -1,4 +1,4 @@
-import { Notice, Plugin, TFile } from 'obsidian';
+import { Notice, Platform, Plugin, TFile } from 'obsidian';
 import { CrdtCoordinator } from './crdt/coordinator';
 import { CrdtEditorBinding } from './crdt/editorBinding';
 import { BlobCache } from './sync/blobCache';
@@ -49,6 +49,8 @@ export default class ObsremotePlugin extends Plugin {
   private blobCacheInstance: BlobCache | null = null;
   private blobCacheKey = '';
   private crdtRefreshInFlight = false;
+  private statusReportTimer: ReturnType<typeof setInterval> | null = null;
+  private reportingStatus = false;
 
   async onload(): Promise<void> {
     await this.loadSettings();
@@ -668,6 +670,7 @@ export default class ObsremotePlugin extends Plugin {
             this.lastError = error;
             new Notice(`obsremote: ${error}`, 8000);
           }
+          if (state === 'connected') void this.reportDeviceStatus();
           this.updateStatus();
           this.refreshSettings();
         },
@@ -693,13 +696,17 @@ export default class ObsremotePlugin extends Plugin {
         if (this.crdt && this.settings.crdtEnabled) {
           void this.crdt
             .pullAll()
-            .then(() => this.editorBinding?.refreshAll())
+            .then(() => {
+              this.editorBinding?.refreshAll();
+              void this.reportDeviceStatus();
+            })
             .catch((error) => {
               this.lastError = describeError(error);
             });
         }
         this.updateStatus();
         this.refreshSettings();
+        void this.reportDeviceStatus();
         if (this.manualSyncNotice) {
           new Notice(describeSyncReport(report), syncNoticeDuration(report));
         }
@@ -714,9 +721,11 @@ export default class ObsremotePlugin extends Plugin {
 
     this.socket.start();
     this.scheduler.start();
+    this.startStatusReports();
   }
 
   private stopAutoSync(): void {
+    this.stopStatusReports();
     if (this.socket) {
       this.socket.stop();
       this.socket = null;
@@ -728,6 +737,52 @@ export default class ObsremotePlugin extends Plugin {
     this.wsState = 'idle';
     this.presenceCount = 0;
     this.schedulerState = 'idle';
+  }
+
+  /** 启动周期性状态上报（解锁并启用自动同步时）。 */
+  private startStatusReports(): void {
+    if (this.statusReportTimer) return;
+    void this.reportDeviceStatus();
+    this.statusReportTimer = setInterval(() => {
+      void this.reportDeviceStatus();
+    }, 30_000);
+  }
+
+  private stopStatusReports(): void {
+    if (!this.statusReportTimer) return;
+    clearInterval(this.statusReportTimer);
+    this.statusReportTimer = null;
+  }
+
+  /** 上报本设备的同步状态：设备名、游标、待上传数、最近同步时间、最近错误、平台与版本。不上报路径或文件名。 */
+  async reportDeviceStatus(): Promise<void> {
+    if (this.reportingStatus) return;
+    if (!this.vdk || !this.settings.deviceToken || !this.settings.vaultId) return;
+    const hubUrl = normalizeServerUrl(this.settings.hubUrl);
+    if (!hubUrl) return;
+    this.reportingStatus = true;
+    try {
+      const vaultDir = this.manifest.dir ?? '.obsidian/plugins/obsremote';
+      let cursor = 0;
+      try {
+        cursor = (await loadState(this.app.vault.adapter, vaultDir, this.settings.vaultId))?.cursor ?? 0;
+      } catch {
+        // 状态文件损坏时同步本身会报错，这里按 0 上报即可
+      }
+      await this.hubClient().reportDeviceStatus({
+        name: this.settings.deviceName,
+        cursorSeq: cursor,
+        pendingUploads: this.crdt?.pendingUploadCount() ?? 0,
+        lastSyncAt: this.lastSyncAt ?? undefined,
+        lastError: this.syncError ?? this.lastError ?? '',
+        platform: Platform.isMobile ? 'mobile' : 'desktop',
+        appVersion: this.manifest.version,
+      });
+    } catch (error) {
+      console.warn('[obsremote] 状态上报失败', error);
+    } finally {
+      this.reportingStatus = false;
+    }
   }
 
   /** hello 帧：游标落后或服务端要求重同步时立即对账。 */
@@ -751,6 +806,7 @@ export default class ObsremotePlugin extends Plugin {
     }
     // 重连/hello 后把本地光标状态重发给其他设备
     this.crdt?.resendAwareness();
+    void this.reportDeviceStatus();
   }
 
   /** 在线设备列表变化：其他设备可能刚上线，重发本机 awareness。 */

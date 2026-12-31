@@ -192,6 +192,31 @@ td.ops { white-space: nowrap; display: flex; align-items: center; gap: 6px; }
 /* vault 名称是识别标签，放在 shortId 上方并加粗。 */
 .vault-name { font-weight: 600; margin-bottom: 2px; }
 
+.cell-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+
+#vaults-table { min-width: 820px; }
+#devices-table { min-width: 920px; }
+
+.status-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px;
+  margin: 10px 0 6px;
+}
+.stat-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 8px 10px;
+  background: var(--bg);
+}
+.stat-label { font-size: 12px; color: var(--muted); }
+.stat-value { font-size: 15px; font-weight: 600; margin-top: 2px; word-break: break-all; }
+.section-title { margin: 14px 0 6px; font-size: 13px; color: var(--muted); }
+
+.modal.modal-wide { max-width: 920px; }
+table.compact { min-width: 700px; }
+
 @media (max-width: 640px) {
   .layout { padding: 12px 12px 40px; }
   .topbar { padding: 8px 12px; }

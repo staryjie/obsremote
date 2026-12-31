@@ -22,6 +22,17 @@ export interface VaultSettings {
   crdtEnabled: boolean;
 }
 
+/** 设备运行状态上报（同步游标、待上传数、最近错误等）。 */
+export interface DeviceStatusReport {
+  name: string;
+  cursorSeq: number;
+  pendingUploads: number;
+  lastSyncAt?: number;
+  lastError: string;
+  platform: string;
+  appVersion: string;
+}
+
 export interface HttpRequestInit {
   url: string;
   method: 'GET' | 'POST' | 'PUT';
@@ -320,6 +331,11 @@ export class HubClient {
       crdtEnabled: settings.crdtEnabled,
     });
     return parseVaultSettings(parsed);
+  }
+
+  /** 上报本设备的同步状态（设备名、游标、待上传数、最近错误、平台与版本）。 */
+  async reportDeviceStatus(report: DeviceStatusReport): Promise<void> {
+    await this.request('PUT', '/api/v1/devices/self/status', report);
   }
 
   private vaultPath(vaultId: string): string {

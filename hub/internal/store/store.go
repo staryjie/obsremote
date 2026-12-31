@@ -21,11 +21,12 @@ import (
 var migrationsFS embed.FS
 
 var (
-	ErrNotFound         = errors.New("not found")
-	ErrKeyExists        = errors.New("vault key already exists")
-	ErrInvalidCode      = errors.New("invalid pairing code")
-	ErrCodeTaken        = errors.New("pairing code already exists")
-	ErrInvalidVaultName = errors.New("invalid vault name")
+	ErrNotFound          = errors.New("not found")
+	ErrKeyExists         = errors.New("vault key already exists")
+	ErrInvalidCode       = errors.New("invalid pairing code")
+	ErrCodeTaken         = errors.New("pairing code already exists")
+	ErrInvalidVaultName  = errors.New("invalid vault name")
+	ErrInvalidDeviceName = errors.New("invalid device name")
 )
 
 type Store struct {
@@ -253,9 +254,11 @@ func (s *Store) ConsumePairingCode(codeHash []byte, nowMs int64) (string, error)
 // ---------- devices ----------
 
 type Device struct {
-	DeviceID   string
-	VaultID    string
-	TokenHash  []byte
+	DeviceID  string
+	VaultID   string
+	TokenHash []byte
+	// Name 是设备上报的展示名（最多 64 个字符，可为空）。
+	Name       string
 	CreatedAt  int64
 	LastSeenAt sql.NullInt64
 	RevokedAt  sql.NullInt64
@@ -273,10 +276,10 @@ func (s *Store) CreateDevice(deviceID, vaultID string, tokenHash []byte, created
 }
 
 func (s *Store) FindDeviceByTokenHash(tokenHash []byte) (*Device, error) {
-	row := s.db.QueryRow(`SELECT device_id, vault_id, token_hash, created_at, last_seen_at, revoked_at, expires_at
+	row := s.db.QueryRow(`SELECT device_id, vault_id, token_hash, name, created_at, last_seen_at, revoked_at, expires_at
 		FROM devices WHERE token_hash = ?`, tokenHash)
 	d := &Device{}
-	err := row.Scan(&d.DeviceID, &d.VaultID, &d.TokenHash, &d.CreatedAt, &d.LastSeenAt, &d.RevokedAt, &d.ExpiresAt)
+	err := row.Scan(&d.DeviceID, &d.VaultID, &d.TokenHash, &d.Name, &d.CreatedAt, &d.LastSeenAt, &d.RevokedAt, &d.ExpiresAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -390,7 +393,7 @@ func (s *Store) ListPairingCodes(vaultID string) ([]PairingCode, error) {
 
 // ListDevices 列出设备；vaultID 为空串表示全部 vault。
 func (s *Store) ListDevices(vaultID string) ([]Device, error) {
-	rows, err := s.db.Query(`SELECT device_id, vault_id, token_hash, created_at, last_seen_at, revoked_at, expires_at
+	rows, err := s.db.Query(`SELECT device_id, vault_id, token_hash, name, created_at, last_seen_at, revoked_at, expires_at
 		FROM devices WHERE (? = '' OR vault_id = ?) ORDER BY created_at, device_id`, vaultID, vaultID)
 	if err != nil {
 		return nil, fmt.Errorf("list devices: %w", err)
@@ -399,7 +402,7 @@ func (s *Store) ListDevices(vaultID string) ([]Device, error) {
 	var out []Device
 	for rows.Next() {
 		var d Device
-		if err := rows.Scan(&d.DeviceID, &d.VaultID, &d.TokenHash, &d.CreatedAt, &d.LastSeenAt, &d.RevokedAt, &d.ExpiresAt); err != nil {
+		if err := rows.Scan(&d.DeviceID, &d.VaultID, &d.TokenHash, &d.Name, &d.CreatedAt, &d.LastSeenAt, &d.RevokedAt, &d.ExpiresAt); err != nil {
 			return nil, fmt.Errorf("scan device: %w", err)
 		}
 		out = append(out, d)
@@ -413,6 +416,7 @@ func (s *Store) ListDevices(vaultID string) ([]Device, error) {
 // DeleteCounts 是删除 vault 时一并清理的从属记录行数。
 type DeleteCounts struct {
 	Devices         int64
+	DeviceStatuses  int64
 	PairingCodes    int64
 	Files           int64
 	Revisions       int64
@@ -461,6 +465,7 @@ func (s *Store) DeleteVault(vaultID string) (DeleteCounts, error) {
 		{&c.Revisions, `DELETE FROM revisions WHERE vault_id = ?`},
 		{&c.Files, `DELETE FROM files WHERE vault_id = ?`},
 		{&c.PairingCodes, `DELETE FROM pairing_codes WHERE vault_id = ?`},
+		{&c.DeviceStatuses, `DELETE FROM device_status WHERE vault_id = ?`},
 		{&c.Devices, `DELETE FROM devices WHERE vault_id = ?`},
 	}
 	for _, step := range steps {
