@@ -657,13 +657,14 @@ export class SyncEngine {
             this.crdt?.onRemoteRenamed?.(fileId, currentPath, newPath);
           }
         }
-        const stat = await this.vaultIo.stat(targetPath);
         state.files[fileId] = {
           path: targetPath,
           rev: newest.rev.revId,
           hash: newest.manifest.contentHash,
           size: newest.manifest.size,
-          mtimeMs: stat?.mtimeMs ?? this.now(),
+          // 不能把 mtime 写成当前本地 stat：阶段 C 靠「mtime/size 与上次记录是否一致」
+          // 判断本地有没有改动；这里每轮都刷成最新会吞掉用户刚做的本地编辑。
+          mtimeMs: st.mtimeMs,
         };
         await persist();
         return;

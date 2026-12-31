@@ -308,6 +308,19 @@ describe('SyncEngine 协同文件豁免（M8 §5.6）', () => {
     expect(ctx.api.revisions.get(fileId)!.length).toBe(revCount);
   });
 
+  it('等长的本地协同改动仍会被本地扫描发现', async () => {
+    const ctx = await makeCtx();
+    ctx.io.put('notes/a.md', 'v1');
+    await ctx.engine.syncOnce();
+    const fileId = [...ctx.api.revisions.keys()][0];
+    ctx.crdtIds.add(fileId);
+
+    ctx.io.put('notes/a.md', 'v2');
+    const report = await ctx.engine.syncOnce();
+    expect(report.uploaded).toBe(0);
+    expect(ctx.changed).toEqual([{ fileId, path: 'notes/a.md', text: 'v2' }]);
+  });
+
   it('远端墓碑删除本地文件与状态并通知协调器', async () => {
     const ctx = await makeCtx();
     ctx.io.put('notes/a.md', 'v1');
