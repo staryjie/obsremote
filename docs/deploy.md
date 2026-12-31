@@ -103,10 +103,10 @@ docker compose exec hub obsremote-hub admin blobs prune [-dry-run]   # 清理 DB
 在 `deploy/.env` 里设置 `OBSREMOTE_ADMIN_TOKEN`（至少 16 个字符）后 `docker compose up -d` 重建 hub，
 然后浏览器打开 `http://<服务器IP>:8787/admin/`，输入该令牌登录：
 
-- 可以创建/改名/删除 vault（创建时可选填一个识别名称，默认留空）、签发配对码、查看/续期/吊销设备（设备表显示到期时间与状态）、手动触发 GC、创建并下载备份。
+- 可以创建/改名/删除 vault（创建时可选填一个识别名称，默认留空）、签发配对码、查看/续期/吊销设备（设备表显示到期时间与状态）、手动触发 GC、创建/下载/上传备份、登记或取消待恢复的备份。
 - 删除 vault 需要在页面上输入完整的 vault id；操作失败会在页面顶部显示原因。
 - 会话 cookie 为 HttpOnly、12 小时后过期；退出请点右上角「退出」。
-- **恢复（restore）不在 Web 界面里提供**：需要先 `docker compose stop hub` 再用 `admin restore` 命令（见第 7 节）。
+- **恢复（restore）采用两阶段**：在 Web 的 Backups 页选择已有备份或上传一个 `.tar.gz`，输入完整备份名确认登记；Hub **不会**在运行期间换库，需随后 `docker compose restart hub`（或 `stop` 再 `up -d`），Hub 在启动、打开数据库之前执行恢复并记录结果，回到页面即可看到成功/失败要点。等价 CLI 方式见第 7 节。
 - 令牌只保存在 `deploy/.env`（不要提交 git）。默认 HTTP 模式下 `/admin/` 为明文传输，**只在可信局域网内使用**；不要把 8787 直接映射到公网。需要 HTTPS 请改用第 14 节的 Caddy 配置。
 
 ## 5. 插件接入
@@ -151,7 +151,21 @@ docker compose start hub
 
 ## 7. 恢复
 
-**先停 hub**，再执行恢复，最后启动：
+两种方式等价，任选其一。恢复都会替换 `data_dir` 下的数据库与 `blobs`，**不能让 Hub 在恢复期间运行**。
+
+**方式 A（Web 两阶段）**：在 `Backups` 页点「恢复」或「上传备份」后登记待恢复 → 重启 Hub → 页面查看结果：
+
+```bash
+docker compose restart hub
+docker compose ps
+curl -fsS http://127.0.0.1:8787/readyz
+```
+
+- 登记时 Hub 用 `backup.Validate` 完整校验（tar 白名单、manifest sha256/size、SQLite `integrity_check`、schema 版本一致），校验不通过不会写入恢复请求。
+- Hub 启动时在 `store.Open` 之前执行 `backup.ApplyPendingRestore`：成功或失败都会写入 `data/restore-result.json` 并移除 `data/restore-request.json`；失败时旧数据保持，页面显示错误。
+- 待恢复状态会保留直到执行或取消；恢复请求已写入但 Hub 未重启期间，请用页面的「取消待恢复」撤销。
+
+**方式 B（CLI，先停 hub）**：
 
 ```bash
 docker compose stop hub

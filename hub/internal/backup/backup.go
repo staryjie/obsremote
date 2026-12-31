@@ -66,11 +66,11 @@ type CreateSummary struct {
 
 // RestoreSummary 汇总一次恢复的结果。
 type RestoreSummary struct {
-	RestoredFiles int
-	TotalBytes    int64
-	SchemaVersion int
-	PreviousDB    string
-	PreviousBlobs string
+	RestoredFiles int    `json:"restoredFiles"`
+	TotalBytes    int64  `json:"totalBytes"`
+	SchemaVersion int    `json:"schemaVersion"`
+	PreviousDB    string `json:"previousDb"`
+	PreviousBlobs string `json:"previousBlobs"`
 }
 
 // Create 把 dataDir 的 db 与 blobs 打包到 outPath（tar.gz）。
@@ -171,31 +171,11 @@ func Restore(dataDir, inPath string, now time.Time) (RestoreSummary, error) {
 		return RestoreSummary{}, err
 	}
 
-	// 临时目录必须放在 data_dir 内：容器里 data_dir=/data 的父目录（/）对 app 用户不可写。
-	tmp, err := os.MkdirTemp(absData, ".obsremote-restore-*")
+	tmp, manifest, schemaVersion, err := extractAndValidate(absData, absIn)
 	if err != nil {
-		return RestoreSummary{}, fmt.Errorf("create restore temp dir: %w", err)
+		return RestoreSummary{}, err
 	}
 	defer func() { _ = os.RemoveAll(tmp) }()
-
-	extracted, err := extractTarGz(absIn, tmp)
-	if err != nil {
-		return RestoreSummary{}, err
-	}
-	manifest, err := readManifest(filepath.Join(tmp, manifestName))
-	if err != nil {
-		return RestoreSummary{}, err
-	}
-	if err := verifyExtracted(tmp, manifest, extracted); err != nil {
-		return RestoreSummary{}, err
-	}
-	schemaVersion, err := checkHubDatabase(filepath.Join(tmp, dbEntry))
-	if err != nil {
-		return RestoreSummary{}, fmt.Errorf("validate sqlite backup: %w", err)
-	}
-	if schemaVersion != manifest.SchemaVersion {
-		return RestoreSummary{}, fmt.Errorf("schema version mismatch: manifest=%d sqlite=%d", manifest.SchemaVersion, schemaVersion)
-	}
 
 	stamp := now.UTC().Format("20060102-150405")
 	previousDB, mvErr := moveAside(absData, "db", "db.pre-restore-"+stamp)
@@ -236,6 +216,60 @@ func Restore(dataDir, inPath string, now time.Time) (RestoreSummary, error) {
 		PreviousDB:    previousDB,
 		PreviousBlobs: previousBlobs,
 	}, nil
+}
+
+// Validate 校验 inPath 备份包可恢复到 dataDir：解压到 dataDir 内临时目录并完成
+// manifest、sha256/size、SQLite 完整性与 schema 一致性检查，不改动现有数据。
+func Validate(dataDir, inPath string) (Manifest, error) {
+	absData, err := filepath.Abs(dataDir)
+	if err != nil {
+		return Manifest{}, fmt.Errorf("resolve data dir: %w", err)
+	}
+	absIn, err := filepath.Abs(inPath)
+	if err != nil {
+		return Manifest{}, fmt.Errorf("resolve backup path: %w", err)
+	}
+	if info, err := os.Stat(absData); err != nil || !info.IsDir() {
+		return Manifest{}, fmt.Errorf("data dir not found: %s", absData)
+	}
+	tmp, manifest, _, err := extractAndValidate(absData, absIn)
+	if err != nil {
+		return Manifest{}, err
+	}
+	_ = os.RemoveAll(tmp)
+	return manifest, nil
+}
+
+// extractAndValidate 把备份解压到 dataDir 内的临时目录并完成全部校验；调用方负责删除返回的临时目录。
+func extractAndValidate(absData, absIn string) (tmp string, manifest Manifest, schemaVersion int, err error) {
+	// 临时目录必须放在 data_dir 内：容器里 data_dir=/data 的父目录（/）对 app 用户不可写。
+	tmp, err = os.MkdirTemp(absData, ".obsremote-restore-*")
+	if err != nil {
+		return "", Manifest{}, 0, fmt.Errorf("create restore temp dir: %w", err)
+	}
+	cleanup := func(e error) (string, Manifest, int, error) {
+		_ = os.RemoveAll(tmp)
+		return "", Manifest{}, 0, e
+	}
+	extracted, err := extractTarGz(absIn, tmp)
+	if err != nil {
+		return cleanup(err)
+	}
+	manifest, err = readManifest(filepath.Join(tmp, manifestName))
+	if err != nil {
+		return cleanup(err)
+	}
+	if err := verifyExtracted(tmp, manifest, extracted); err != nil {
+		return cleanup(err)
+	}
+	schemaVersion, err = checkHubDatabase(filepath.Join(tmp, dbEntry))
+	if err != nil {
+		return cleanup(fmt.Errorf("validate sqlite backup: %w", err))
+	}
+	if schemaVersion != manifest.SchemaVersion {
+		return cleanup(fmt.Errorf("schema version mismatch: manifest=%d sqlite=%d", manifest.SchemaVersion, schemaVersion))
+	}
+	return tmp, manifest, schemaVersion, nil
 }
 
 // snapshotSQLite 用 VACUUM INTO 生成一致性快照（目标文件不能已存在）。

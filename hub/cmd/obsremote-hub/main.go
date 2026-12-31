@@ -16,6 +16,7 @@ import (
 	"go.uber.org/zap"
 
 	"obsremote/hub/internal/admin"
+	"obsremote/hub/internal/backup"
 	"obsremote/hub/internal/blob"
 	"obsremote/hub/internal/config"
 	"obsremote/hub/internal/events"
@@ -52,6 +53,18 @@ func main() {
 		os.Exit(1)
 	}
 	defer func() { _ = logger.Sync() }()
+
+	// 管理页登记的恢复请求：必须在打开数据库之前执行（会替换 db 与 blobs）。
+	result, restoreErr := backup.ApplyPendingRestore(cfg.DataDir, time.Now())
+	if restoreErr != nil {
+		name := ""
+		if result != nil {
+			name = result.Backup
+		}
+		logger.Error("pending restore failed", zap.String("backup", name), zap.Error(restoreErr))
+	} else if result != nil {
+		logger.Info("pending restore applied", zap.String("backup", result.Backup))
+	}
 
 	st, err := store.Open(filepath.Join(cfg.DataDir, "db", "obsremote.sqlite"))
 	if err != nil {

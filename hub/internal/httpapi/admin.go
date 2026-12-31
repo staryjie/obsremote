@@ -8,10 +8,10 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -184,6 +184,9 @@ func (d Deps) registerAdmin(r *gin.Engine) {
 	adminProtected.POST("/blobs/prune", d.handleAdminPruneBlobs)
 	adminProtected.GET("/backups", d.handleAdminListBackups)
 	adminProtected.POST("/backups", d.handleAdminCreateBackup)
+	adminProtected.POST("/backups/upload", d.handleAdminUploadBackup)
+	adminProtected.POST("/backups/restore", d.handleAdminRequestRestore)
+	adminProtected.DELETE("/backups/restore", d.handleAdminCancelRestore)
 	adminProtected.GET("/backups/:name", d.handleAdminDownloadBackup)
 }
 
@@ -798,7 +801,7 @@ func (d Deps) handleAdminPruneBlobs(c *gin.Context) {
 	c.JSON(http.StatusOK, res)
 }
 
-var backupNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*\.tar\.gz$`)
+const maxBackupUploadBytes int64 = 2 << 30 // 2 GiB
 
 func (d Deps) backupDir() string {
 	return filepath.Join(d.DataDir, "backups")
@@ -814,7 +817,7 @@ func (d Deps) handleAdminListBackups(c *gin.Context) {
 	}
 	out := make([]gin.H, 0, len(entries))
 	for _, entry := range entries {
-		if entry.IsDir() || !backupNamePattern.MatchString(entry.Name()) {
+		if entry.IsDir() || !backup.ValidBackupName(entry.Name()) {
 			continue
 		}
 		info, err := entry.Info()
@@ -830,7 +833,25 @@ func (d Deps) handleAdminListBackups(c *gin.Context) {
 	sort.Slice(out, func(i, j int) bool {
 		return out[i]["name"].(string) > out[j]["name"].(string)
 	})
-	c.JSON(http.StatusOK, gin.H{"backups": out})
+	pending, err := backup.PendingRestore(d.DataDir)
+	if err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	last, err := backup.LastRestoreResult(d.DataDir)
+	if err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"backups": out,
+		"restore": gin.H{
+			"pending": pending,
+			"last":    last,
+		},
+	})
 }
 
 func (d Deps) handleAdminCreateBackup(c *gin.Context) {
@@ -868,7 +889,7 @@ func (d Deps) handleAdminCreateBackup(c *gin.Context) {
 
 func (d Deps) handleAdminDownloadBackup(c *gin.Context) {
 	name := c.Param("name")
-	if !backupNamePattern.MatchString(name) {
+	if !backup.ValidBackupName(name) {
 		abortJSON(c, http.StatusBadRequest, "invalid_request")
 		return
 	}
@@ -880,4 +901,128 @@ func (d Deps) handleAdminDownloadBackup(c *gin.Context) {
 	}
 	c.Header("Cache-Control", "no-store")
 	c.FileAttachment(path, name)
+}
+
+// handleAdminUploadBackup 接收上传的备份包，校验通过后保存到 data/backups。
+func (d Deps) handleAdminUploadBackup(c *gin.Context) {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBackupUploadBytes)
+	fileHeader, err := c.FormFile("file")
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			abortJSON(c, http.StatusRequestEntityTooLarge, "too_large")
+			return
+		}
+		abortJSON(c, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	name := filepath.Base(fileHeader.Filename)
+	if !backup.ValidBackupName(name) {
+		abortJSON(c, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	dir := d.backupDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	dest := filepath.Join(dir, name)
+	if _, err := os.Stat(dest); err == nil {
+		abortJSON(c, http.StatusConflict, "backup_exists")
+		return
+	} else if !errors.Is(err, os.ErrNotExist) {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	src, err := fileHeader.Open()
+	if err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	defer func() { _ = src.Close() }()
+	tmp, err := os.CreateTemp(dir, ".upload-*")
+	if err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+	size, copyErr := io.Copy(tmp, src)
+	closeErr := tmp.Close()
+	if copyErr != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(copyErr, &maxErr) {
+			abortJSON(c, http.StatusRequestEntityTooLarge, "too_large")
+			return
+		}
+		c.Error(copyErr)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	if closeErr != nil {
+		c.Error(closeErr)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	_ = os.Chmod(tmpName, 0o644)
+	manifest, err := backup.Validate(d.DataDir, tmpName)
+	if err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusBadRequest, "invalid_backup")
+		return
+	}
+	if err := os.Rename(tmpName, dest); err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	c.JSON(http.StatusCreated, gin.H{
+		"name":       name,
+		"sizeBytes":  size,
+		"files":      len(manifest.Files),
+		"totalBytes": manifest.TotalBytes,
+		"schema":     manifest.SchemaVersion,
+	})
+}
+
+// handleAdminRequestRestore 校验备份并登记恢复请求；实际替换在 Hub 下次启动、打开数据库之前执行。
+func (d Deps) handleAdminRequestRestore(c *gin.Context) {
+	var req struct {
+		Name    string `json:"name"`
+		Confirm string `json:"confirm"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || req.Name != req.Confirm || !backup.ValidBackupName(req.Name) {
+		abortJSON(c, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	path := filepath.Join(d.backupDir(), req.Name)
+	if info, err := os.Stat(path); err != nil || info.IsDir() {
+		abortJSON(c, http.StatusNotFound, "not_found")
+		return
+	}
+	requested, err := backup.RequestRestore(d.DataDir, req.Name, d.adminNow())
+	if err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusBadRequest, "invalid_backup")
+		return
+	}
+	c.JSON(http.StatusAccepted, gin.H{
+		"status":      "pending",
+		"backup":      requested.Backup,
+		"requestedAt": requested.RequestedAt,
+	})
+}
+
+// handleAdminCancelRestore 删除待执行的恢复请求。
+func (d Deps) handleAdminCancelRestore(c *gin.Context) {
+	if err := backup.CancelPendingRestore(d.DataDir); err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	c.Status(http.StatusNoContent)
 }

@@ -9,6 +9,7 @@ const state = {
   pairings: [],
   devices: [],
   backups: [],
+  restore: null,
 };
 
 const TABS = ['vaults', 'pairings', 'devices', 'backups', 'maintenance'];
@@ -153,6 +154,9 @@ function errorText(code) {
     vault_not_found: 'vault 不存在',
     device_not_found: '设备不存在或已吊销',
     confirm_mismatch: '确认内容与 vault id 不一致',
+    invalid_backup: '备份包无效或不兼容（详情见 Hub 日志）',
+    backup_exists: '已存在同名备份，请改名后再上传',
+    too_large: '上传文件超过大小上限',
     not_found: '资源不存在',
     internal: '服务器内部错误',
   };
@@ -561,7 +565,9 @@ function confirmRevokeDevice(device) {
 async function loadBackups() {
   const data = await api('GET', '/backups');
   state.backups = data.backups || [];
+  state.restore = data.restore || null;
   renderBackups();
+  renderRestoreStatus();
 }
 
 function renderBackups() {
@@ -577,9 +583,108 @@ function renderBackups() {
       h('td', { class: 'mono', text: b.name }),
       h('td', { text: fmtBytes(b.sizeBytes) }),
       h('td', { text: fmtTime(b.createdAt) }),
-      h('td', {}, h('a', { href: '/admin/api/backups/' + encodeURIComponent(b.name), download: b.name }, '下载')),
+      h('td', { class: 'actions' },
+        h('a', { href: '/admin/api/backups/' + encodeURIComponent(b.name), download: b.name }, '下载'),
+        h('button', { type: 'button', onclick: () => restoreBackupModal(b) }, '恢复'),
+      ),
     ));
   }
+}
+
+function renderRestoreStatus() {
+  const box = $('#restore-status');
+  const restore = state.restore || {};
+  box.replaceChildren();
+  box.hidden = true;
+  if (restore.pending) {
+    const p = restore.pending;
+    box.hidden = false;
+    box.append(h('div', {},
+      h('strong', {}, '待恢复：'),
+      h('span', { class: 'mono', text: p.backup }),
+      `（登记于 ${fmtTime(p.requestedAt)}，重启 Hub 后执行）`,
+      ' ',
+      h('button', { type: 'button', onclick: cancelRestore }, '取消待恢复'),
+    ));
+  }
+  if (restore.last) {
+    const last = restore.last;
+    box.hidden = false;
+    const line = h('div', {},
+      h('strong', {}, '上次启动时恢复：'),
+      h('span', { class: 'badge ' + (last.ok ? 'ok' : 'warn'), text: last.ok ? '成功' : '失败' }),
+      ' ',
+      h('span', { class: 'mono', text: last.backup }),
+      `（${fmtTime(last.appliedAt)}）`,
+    );
+    if (last.ok && last.summary) {
+      const s = last.summary;
+      line.append(h('div', { class: 'cell-sub', text: `文件 ${s.restoredFiles} · 数据 ${fmtBytes(s.totalBytes)} · schema ${s.schemaVersion} · 旧数据保留：${s.previousDb || '—'} / ${s.previousBlobs || '—'}` }));
+    }
+    if (!last.ok && last.error) {
+      line.append(h('div', { class: 'cell-sub', text: '错误：' + last.error }));
+    }
+    box.append(line);
+  }
+}
+
+async function cancelRestore() {
+  try {
+    await api('DELETE', '/backups/restore');
+    toast('已取消待恢复请求');
+    await loadBackups();
+  } catch (err) { handleError(err); }
+}
+
+function restoreBackupModal(b) {
+  const input = h('input', { type: 'text', id: 'restore-confirm', placeholder: b.name, autocomplete: 'off' });
+  const confirmBtn = h('button', { type: 'button', class: 'primary', disabled: true }, '确认恢复');
+  input.addEventListener('input', () => { confirmBtn.disabled = input.value.trim() !== b.name; });
+  confirmBtn.addEventListener('click', async () => {
+    if (input.value.trim() !== b.name) return;
+    confirmBtn.disabled = true;
+    try {
+      await api('POST', '/backups/restore', { name: b.name, confirm: input.value.trim() });
+      closeModal();
+      toast('恢复请求已登记：重启 Hub 后执行');
+      await loadBackups();
+    } catch (err) {
+      handleError(err);
+      confirmBtn.disabled = false;
+    }
+  });
+  openModal('恢复备份 · ' + b.name, [
+    h('p', {}, '恢复会替换 Hub 的数据库与密文目录。页面只登记恢复请求并校验备份包；请随后重启 Hub（例如 docker compose restart hub），Hub 下次启动、打开数据库之前执行恢复。'),
+    h('p', { class: 'muted' }, '旧的 db 与 blobs 会保留为 *.pre-restore-<时间>；恢复完成后需要重新登录管理页查看结果。'),
+    h('label', { for: 'restore-confirm' }, '输入备份名称以确认'),
+    input,
+  ], [
+    h('button', { type: 'button', onclick: closeModal }, '取消'),
+    confirmBtn,
+  ]);
+}
+
+async function uploadBackup() {
+  const input = $('#backup-file');
+  const file = input.files && input.files[0];
+  if (!file) { toast('请先选择 .tar.gz 备份文件'); return; }
+  const button = $('#btn-upload-backup');
+  button.disabled = true;
+  try {
+    const form = new FormData();
+    form.append('file', file, file.name);
+    const res = await fetch('/admin/api/backups/upload', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'X-Obsremote-Request': '1' },
+      body: form,
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) throw new ApiError(res.status, (data && data.error) || `HTTP ${res.status}`);
+    toast(`备份已上传并校验：${data.name}（${fmtBytes(data.sizeBytes)}）`);
+    input.value = '';
+    await loadBackups();
+  } catch (err) { handleError(err); } finally { button.disabled = false; }
 }
 
 async function createBackup() {
@@ -782,6 +887,7 @@ function bindEvents() {
   $('#btn-refresh').addEventListener('click', refreshAll);
   $('#btn-new-vault').addEventListener('click', newVaultModal);
   $('#btn-new-backup').addEventListener('click', createBackup);
+  $('#btn-upload-backup').addEventListener('click', uploadBackup);
   $('#btn-gc').addEventListener('click', runGC);
   $('#btn-prune-blobs').addEventListener('click', pruneBlobFiles);
   for (const btn of $all('.tabs [role="tab"]')) {

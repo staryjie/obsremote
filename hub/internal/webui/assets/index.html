@@ -90,16 +90,21 @@
       <section id="tab-backups" class="panel" role="tabpanel" hidden>
         <div class="panel-head">
           <h2>备份</h2>
-          <button class="primary" id="btn-new-backup" type="button">立即备份</button>
+          <div class="actions">
+            <label class="inline">上传 <input type="file" id="backup-file" accept=".tar.gz,application/gzip"></label>
+            <button id="btn-upload-backup" type="button">上传备份</button>
+            <button class="primary" id="btn-new-backup" type="button">立即备份</button>
+          </div>
         </div>
+        <div id="restore-status" class="result" hidden></div>
         <div class="table-wrap">
           <table id="backups-table">
-            <thead><tr><th>名称</th><th>大小</th><th>创建</th><th>下载</th></tr></thead>
+            <thead><tr><th>名称</th><th>大小</th><th>创建</th><th>操作</th></tr></thead>
             <tbody></tbody>
           </table>
         </div>
         <p class="muted empty" id="backups-empty" hidden>还没有备份，点击「立即备份」创建。</p>
-        <p class="muted">恢复备份需要先停止 Hub，并用 CLI 执行（见 docs/deploy.md）：<code>docker compose run --name obsremote-restore --no-deps hub admin restore -from /data/backups/&lt;名称&gt; -yes</code></p>
+        <p class="muted">「恢复」分两步：页面登记请求并校验备份包后，需要重启 Hub（例如 <code>docker compose restart hub</code>）；Hub 下次启动、打开数据库之前执行恢复，旧的 db 与 blobs 会保留为 <code>*.pre-restore-&lt;时间&gt;</code>，恢复后需重新登录管理页查看结果。</p>
       </section>
 
       <section id="tab-maintenance" class="panel" role="tabpanel" hidden>

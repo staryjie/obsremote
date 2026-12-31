@@ -10,14 +10,14 @@
 - 配对码生成 / 查看（只显示状态与 id 前缀，不显示明文）
 - 设备列表 / 吊销
 - GC（按配置的保留策略立即清理）
-- 备份列表 / 立即备份 / 下载备份
+- 备份列表 / 立即备份 / 上传备份 / 下载备份 / 登记恢复（下次启动执行）
 - 状态总览（版本、健康、vault/设备/待用配对码计数）
 
 **非目标**：
 - 不做多管理员账号、RBAC、审计日志系统（自托管单管理员，继续沿用「单用户 + 多个 vault」的既有假设）。
-- **恢复（restore）不在 Web 中执行**：`backup.Restore` 会替换 `data_dir` 下的数据库与 blobs 目录，必须先停 Hub，仍走 CLI（`docs/deploy.md` 已有命令）；页面只给出提示与命令。
+- **恢复（restore）不在 Web 运行期间执行**：`backup.Restore` 会替换 `data_dir` 下的数据库与 blobs 目录，所以 Web 只做「登记待恢复 + 上传/校验备份」，真正的恢复在 Hub 下次启动、打开数据库之前自动执行（`docs/deploy.md` §7）；CLI 命令仍可用，且不能在 Hub 运行时执行。
 - 不改变设备协议 `/api/v1`（插件与 Hub 的设备接口保持原样），不新增迁移。
-- 不做实时推送刷新（页面手动刷新即可）。
+- 不做 WebSocket 实时推送刷新；列表可手动刷新，vault 状态宽弹窗与备份恢复状态每 10 秒轮询。
 
 ## 2. 验收标准
 
@@ -33,6 +33,8 @@
 | A8 | 吊销设备后，该设备用原 token 访问 `/api/v1/...` 立即 401。 |
 | A9 | `POST /admin/api/backups` 生成 `data/backups/backup-*.tar.gz` 并返回摘要；下载接口返回的字节与磁盘文件一致；非法文件名（含路径分隔符或 `..`）返回 400。 |
 | A10 | `POST /admin/api/gc` 返回各计数与 blob 文件删除结果；与每日自动 GC、并发设备请求互不破坏（store 内部串行）。 |
+| A11 | `POST /admin/api/backups/upload` 接收 `multipart/form-data` 的 `file` 字段，只接受校验通过的 `.tar.gz` 备份；同名 409 `backup_exists`，无效包 400 `invalid_backup` 且不落盘；无 CSRF 403。 |
+| A12 | `POST /admin/api/backups/restore` 必须 `{name, confirm}` 与备份名一致且备份存在，返回 202 `{status:"pending",...}` 并写入 `data/restore-request.json`；`DELETE /admin/api/backups/restore` 取消待恢复；Hub 下次启动在打开数据库前执行恢复并写 `data/restore-result.json`，列表中返回 `restore.pending` / `restore.last`。 |
 
 ## 3. 路由与静态资源
 
@@ -81,9 +83,12 @@
 | POST | `/admin/api/devices/:device_id/renew` | — | 200 `{renewed:1, expiresAt}`；未启用过期时 `expiresAt:null` |
 | POST | `/admin/api/gc` | — | 200 `{revisions, revisionParents, revisionChunks, blobs, events, blobFilesDeleted, blobFileErrors}` |
 | POST | `/admin/api/blobs/prune` | — | 200 `{blobRows, blobFiles, orphanFiles, deleted, deletedBytes, failed, errors?}` |
-| GET | `/admin/api/backups` | — | `{backups:[{name, sizeBytes, createdAt}]}` |
+| GET | `/admin/api/backups` | — | `{backups:[{name, sizeBytes, createdAt}], restore:{pending, last}}` |
 | POST | `/admin/api/backups` | — | 201 `{name, sizeBytes, files, dbBytes, schema, blobs}` |
 | GET | `/admin/api/backups/:name` | — | 文件流（`Content-Disposition: attachment; filename=...`） |
+| POST | `/admin/api/backups/upload` | `multipart/form-data` 字段 `file`（文件名须为 `.tar.gz`） | 201 `{name, sizeBytes, files, totalBytes, schema}`；同名 409 `backup_exists`，无效包 400 `invalid_backup`；大小上限 2 GiB（`too_large` 413） |
+| POST | `/admin/api/backups/restore` | `{name, confirm}` | 202 `{status:"pending", backup, requestedAt}`；`confirm` 不等于 `name` 或名称非法 400 `invalid_request`；备份不存在 404 `not_found`；登记的 `restore-request.json` 写入失败 500 |
+| DELETE | `/admin/api/backups/restore` | — | 204，取消待恢复 |
 
 补充约定：
 
@@ -91,7 +96,9 @@
 - `name`：可选的人类识别名称，去首尾空白后最多 64 个字符、禁止控制字符，否则 400 `invalid_request`；空串表示未命名（界面回退显示短 id）。名称只是管理标签：协议、插件与库内引用的仍是 `vault_id`；`PATCH` 可改名或清除名称。
 - 配对码 `id` = SHA-256 摘要前 12 个 hex 字符（与 CLI 输出一致）；`status` 为 `active` / `used` / `expired`。设备 `status` 为 `active` / `expired` / `revoked`（`expiresAt:null` 表示永不过期）。时间统一 RFC3339（UTC）。
 - 删除 vault：数据库记录用 `store.DeleteVault`，然后 `blob.Store.RemoveVault` 删除密文目录；`confirm` 与路径不一致 → 400 `confirm_mismatch`；vault 不存在 → 404 `vault_not_found`。
-- `GET /admin/api/backups` 与下载的 `name` 必须匹配 `^[A-Za-z0-9][A-Za-z0-9._-]*\.tar\.gz$` 且不含路径分隔符；否则 400 `invalid_request`。新建备份命名 `backup-<UTC yyyymmdd-hhmmss>.tar.gz`，写入 `data/backups`（已存在同名时加 `-1`、`-2` 后缀）。备份在 Hub 运行时执行是安全的（`backup.Create` 用 SQLite 快照，M6 已验证），恢复不在 Web 中执行。
+- `GET /admin/api/backups` 与下载/上传/恢复的 `name` 必须匹配 `^[A-Za-z0-9][A-Za-z0-9._-]*\.tar\.gz$` 且不含路径分隔符；否则 400 `invalid_request`。新建备份命名 `backup-<UTC yyyymmdd-hhmmss>.tar.gz`，写入 `data/backups`（已存在同名时加 `-1`、`-2` 后缀）。备份在 Hub 运行时执行是安全的（`backup.Create` 用 SQLite 快照，M6 已验证）。
+- 恢复采用两阶段：`POST /admin/api/backups/restore` 先用 `backup.Validate` 完整校验备份（tar 白名单、manifest sha256/size、SQLite integrity_check、schema 版本一致），通过后原子写入 `data/restore-request.json`；Hub 下次启动时在 `store.Open` 之前调用 `backup.ApplyPendingRestore` 执行 `backup.Restore`，并写 `data/restore-result.json`（成功/失败都记录并移除请求；失败时旧数据保持）。恢复成功或失败后页面 `GET /admin/api/backups` 的 `restore.last` 给出结果要点（`restoredFiles`、`totalBytes`、`schemaVersion`、旧目录路径或错误）。共享的 `ValidBackupName`、请求/结果读写函数在 `internal/backup/pending.go`。
+- 上传备份：`MaxBytesReader` 限制 2 GiB（`too_large` 413），`c.FormFile("file")`，写入 `data/backups/` 前先落临时文件并 `backup.Validate`，校验失败即删除临时文件；`chmod 0644` 后重命名为目标名（不覆盖已有文件）。
 - 残留密文清理：`POST /admin/api/blobs/prune` 调 `admin.PruneBlobFiles(store, blob, false)`，扫描磁盘 blob 文件并删除 `blobs` 表中没有对应行的（含 GC/vault 删除时物理删除失败的残留），不删 DB 行；响应计数中 `orphanFiles` 为发现的孤儿数、`deleted` 为实际删除数、`failed`/`errors` 为失败文件。另有 CLI 等价命令 `obsremote-hub admin blobs prune [-dry-run]`。
 - 其他错误码：`invalid_request`（400）、`vault_not_found` / `device_not_found` / `not_found`（404）、`internal`（500）。
 - 实现位置：`internal/httpapi/admin.go`（handler + 会话存储）、`internal/webui`（静态资源）。配对码生成沿用 admin 包同一逻辑（3 次重试 `auth.GenerateCode` + `CreatePairingCode(HashCode(code))`），不复用 admin 包的数据库连接。
@@ -108,7 +115,7 @@
      - **Vaults**：表格（识别名称 + vault 短 id + 复制完整 id、创建时间、密钥是否已设置、设备数/在线数、同步状态（待同步设备数、协同开关、最近活动、密文占用）、待用配对码数）+「新建 vault」弹窗（可选填识别名称，留空即未命名；TTL 预设 10 分钟 / 1 小时 / 24 小时）+ 行内操作：状态（宽弹窗实时显示该 vault 的在线设备、同步统计、设备明细，打开期间每 10 秒刷新）、生成配对码（弹窗醒目展示 code 与过期时间、一键复制）、改名（留空清除名称）、删除（危险样式；弹窗要求输入完整 vault id 确认）。名称仅用于界面显示，协议与插件只用 `vault_id`。
      - **Pairings**：全部配对码状态表，可按 vault 筛选。
      - **Devices**：全部设备表（设备名 + 短 id、vault 短 id、平台/版本、在线、同步（已同步 / 落后 N 条 / 待上传 N / 未上报）、最近出现、到期时间、状态），行内「续期」「吊销」（确认弹窗）。
-     - **Backups**：备份列表、立即备份按钮、逐行下载链接；提示「恢复需停止 Hub 后用 CLI」，并给出 `docs/deploy.md` 中的命令形态。
+     - **Backups**：备份列表、立即备份按钮、上传备份（`<input type=file accept=".tar.gz">` +「上传备份」按钮，上传后清空选择框并刷新列表）、逐行下载与「恢复」按钮；「恢复」弹窗要求输入完整备份名确认后登记（`POST /admin/api/backups/restore`）；列表下方显示待恢复状态（含「取消待恢复」按钮）与上次恢复结果（成功/失败、文件数/数据量/schema/旧目录或错误）；提示「登记后重启 Hub 生效；Hub 运行期间不执行恢复」。
      - **维护**：GC 按钮 + 结果展示（各计数与 blob 文件删除/失败数）；「清理残留密文」按钮 + 结果展示（blob 行数、磁盘文件数、孤儿文件数、删除数/字节数、失败数）。
 - `fetch` 封装：`credentials: 'same-origin'`、写请求带 `X-Obsremote-Request: 1`、`Content-Type: application/json`；任何 401 自动回到登录视图；错误显示服务器返回的 `error` 码与可读说明。
 - 窄屏：表格横向滚动；按钮点击区 ≥ 32px；焦点可见样式。系统字体，无外链。
@@ -120,6 +127,7 @@
 - 不返回密钥包裹、令牌哈希等敏感字段的完整值；配对码明文只在创建响应中出现一次。
 - 限速：登录按 IP 10 次/分钟；`POST /admin/api/vaults` 等写操作不需要额外限速（管理员已认证）。
 - 下载文件名与创建文件名都走白名单正则，杜绝路径穿越。
+- 上传备份与恢复登记只接受白名单 `.tar.gz` 文件名、2 GiB 上限与完整校验；恢复不在在线进程内换库，避免运行中替换数据库/密文目录导致数据损坏。
 
 ## 8. 实现拆分（每个提交一个主题）
 
@@ -135,7 +143,7 @@
 | D1 | 认证方式 | 单个管理令牌（配置/env）+ 内存会话 cookie（HttpOnly） | 每请求带 token 的 Authorization 头（前端存 localStorage）：更易配 CSRF 但 token 会暴露给 XSS；HTTP Basic：无法登出、体验差。 |
 | D2 | 未配置令牌时 | 管理面 404 禁用 | 自动生成并打印日志（用户易漏看，且每次启动可能变）；默认口令（不安全）。 |
 | D3 | 路由与鉴权隔离 | `/admin/api/*` 与 `/admin/` 独立，不复用设备鉴权 | 复用 `/api/v1` 前缀：与设备 token 混在一起，权限模型不清。 |
-| D4 | 恢复（restore） | 不进 Web UI，仅提示 CLI（需停 Hub） | Web 执行恢复：必须停 Hub、进程内换库有风险，收益低。 |
+| D4 | 恢复（restore） | Web 只登记与校验（两阶段），Hub 下次启动、打开数据库前执行 `backup.Restore` | Web 运行中直接恢复：进程内换库有风险，且要先停 Hub，收益低；纯 CLI：上传/选择备份不方便，仍保留 CLI 作为等价手段。 |
 | D5 | 前端形态 | embed 的原生 HTML/CSS/JS，无构建 | 引入 Vite/React：多一条 Node 构建链，与 hub 的纯 Go 交付不符。 |
 | D6 | v1 功能范围 | 状态 + vault + pairing + device + GC + backup 下载 | 多管理员/审计/设置编辑（保留策略热更新）：超出「把现有 CLI 搬到 Web」的范围。 |
 | D7 | 会话策略 | 绝对过期 12 小时、不续期、不「记住我」；登录 10 次/分钟/IP | 长时间记住登录：便利但漏设备风险；短 1 小时：操作体验差。 |
