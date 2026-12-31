@@ -473,18 +473,46 @@ function renderDevices() {
 
   for (const d of state.devices) {
     const active = d.status === 'active';
+    const revoked = d.status === 'revoked';
+    const ops = h('td', { class: 'ops' });
+    if (!revoked) {
+      ops.append(h('button', { type: 'button', onclick: () => confirmRenewDevice(d) }, '续期'));
+    }
+    if (!revoked) {
+      ops.append(h('button', { type: 'button', class: 'danger', onclick: () => confirmRevokeDevice(d) }, '吊销'));
+    }
     tbody.append(h('tr', {},
       h('td', { class: 'mono', title: d.deviceId }, shortId(d.deviceId), ' ', copyButton(d.deviceId)),
       h('td', { title: d.vaultId }, vaultLabelById(d.vaultId)),
       h('td', { text: fmtTime(d.createdAt) }),
       h('td', { text: d.lastSeenAt ? fmtTime(d.lastSeenAt) : '—' }),
+      h('td', { text: d.expiresAt ? fmtTime(d.expiresAt) : '永不过期' }),
       h('td', { text: d.revokedAt ? fmtTime(d.revokedAt) : '—' }),
       h('td', {}, h('span', { class: 'badge ' + (active ? 'ok' : 'warn') }, d.status)),
-      h('td', { class: 'ops' }, active
-        ? h('button', { type: 'button', class: 'danger', onclick: () => confirmRevokeDevice(d) }, '吊销')
-        : ''),
+      ops,
     ));
   }
+}
+
+function confirmRenewDevice(device) {
+  const renew = h('button', {
+    type: 'button', class: 'primary',
+    onclick: async () => {
+      try {
+        await api('POST', '/devices/' + encodeURIComponent(device.deviceId) + '/renew');
+        closeModal();
+        toast('设备已续期');
+        await loadDevices();
+      } catch (err) { handleError(err); }
+    },
+  }, '确认续期');
+  openModal('续期设备', [
+    h('p', {}, '续期后设备令牌的有效期从当前时间重新计算（Hub 未启用过期时保持永不过期）。'),
+    h('p', { class: 'mono break' }, device.deviceId),
+  ], [
+    h('button', { type: 'button', onclick: closeModal }, '取消'),
+    renew,
+  ]);
 }
 
 function confirmRevokeDevice(device) {

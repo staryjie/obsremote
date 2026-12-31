@@ -32,6 +32,7 @@ const usageText = `用法:
   obsremote-hub admin pairing list   [-config path] [-vault <vault_id>]
   obsremote-hub admin device list    [-config path] [-vault <vault_id>]
   obsremote-hub admin device revoke  [-config path] -device-id <device_id>
+  obsremote-hub admin device renew   [-config path] -device-id <device_id>
   obsremote-hub admin gc             [-config path] [-window-days N] [-max-revisions-per-file N]
                                      [-events-retention-days N] [-max-events-per-vault N]
   obsremote-hub admin backup         [-config path] -out <file.tar.gz>
@@ -521,6 +522,8 @@ func runDevice(args []string, stdout, stderr io.Writer) int {
 		return runDeviceRevoke(args[1:], stdout, stderr)
 	case "list":
 		return runDeviceList(args[1:], stdout, stderr)
+	case "renew":
+		return runDeviceRenew(args[1:], stdout, stderr)
 	default:
 		fmt.Fprint(stderr, usageText)
 		return 2
@@ -566,7 +569,7 @@ func runDeviceList(args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	st, _, err := openStore(*configPath)
+	st, cfg, err := openStore(*configPath)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -581,10 +584,50 @@ func runDeviceList(args []string, stdout, stderr io.Writer) int {
 		status := "active"
 		if it.RevokedAt.Valid {
 			status = "revoked"
+		} else if cfg.Auth.DeviceTokenTTLDays > 0 && it.ExpiresAt.Valid && it.ExpiresAt.Int64 <= time.Now().UnixMilli() {
+			status = "expired"
 		}
-		fmt.Fprintf(stdout, "device_id=%s vault_id=%s created_at=%s last_seen_at=%s revoked_at=%s status=%s\n",
+		fmt.Fprintf(stdout, "device_id=%s vault_id=%s created_at=%s last_seen_at=%s expires_at=%s revoked_at=%s status=%s\n",
 			it.DeviceID, it.VaultID, formatMillis(it.CreatedAt), formatNullMillis(it.LastSeenAt),
-			formatNullMillis(it.RevokedAt), status)
+			formatNullMillis(it.ExpiresAt), formatNullMillis(it.RevokedAt), status)
 	}
+	return 0
+}
+
+func runDeviceRenew(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("device renew", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", "", "config yaml path")
+	deviceID := fs.String("device-id", "", "device id")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *deviceID == "" {
+		fmt.Fprintln(stderr, "device renew: -device-id is required")
+		return 2
+	}
+	st, cfg, err := openStore(*configPath)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	defer func() { _ = st.Close() }()
+	var expiresAt sql.NullInt64
+	if cfg.Auth.DeviceTokenTTLDays > 0 {
+		expiresAt = sql.NullInt64{
+			Int64: time.Now().UnixMilli() + int64(cfg.Auth.DeviceTokenTTLDays)*24*60*60*1000,
+			Valid: true,
+		}
+	}
+	n, err := st.SetDeviceExpiry(*deviceID, expiresAt)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if n == 0 {
+		fmt.Fprintf(stderr, "device not found or revoked: %s\n", *deviceID)
+		return 1
+	}
+	fmt.Fprintf(stdout, "renewed=%d\nexpires_at=%s\n", n, formatNullMillis(expiresAt))
 	return 0
 }

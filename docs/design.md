@@ -452,8 +452,9 @@ obsremote/
   - `obsremote-hub admin vault delete -vault <id> -yes` → 删除 vault 及其密钥包裹、设备、配对码与同步记录，并删除该 vault 的密文目录 `data/blobs/<vault_id>`（不带 `-yes` 拒绝执行；密文目录删除失败时数据库记录已删、命令返回 1，残留文件可用 `admin blobs prune` 或管理界面「清理残留密文」清理）
   - `obsremote-hub admin pairing create -vault <id> [-ttl 秒]` → 新配对码
   - `obsremote-hub admin pairing list [-vault <id>]` → 配对码状态（active/used/expired）
-  - `obsremote-hub admin device list [-vault <id>]` → 设备与吊销状态
+  - `obsremote-hub admin device list [-vault <id>]` → 设备、到期时间与吊销/过期状态
   - `obsremote-hub admin device revoke -device-id <id>`
+  - `obsremote-hub admin device renew -device-id <id>` → 续期设备令牌（从当前时间重置为完整 TTL）
   - `obsremote-hub admin gc [-window-days N] [-max-revisions-per-file N] [-events-retention-days N] [-max-events-per-vault N]` → 按保留策略清理历史修订、孤立 blob 元数据与过期事件（各参数 0=用配置文件值，负数=该项不限制）
   - `obsremote-hub admin blobs prune [-config path] [-dry-run]` → 扫描 blob 物理目录，删除找不到 `blobs` 行的残留密文文件（GC 或 vault 删除时 DB 行已删但文件删失败的残留）；输出 `blob_rows`/`blob_files`/`orphan_files`/`deleted`/`deleted_bytes`/`failed`
 - **配置**：YAML（Viper）+ env 覆盖；关键项见 §7.3。
@@ -461,7 +462,7 @@ obsremote/
 
 ### 7.1 认证与接入
 - 配对码：随机 8–10 位 base32（去易混字符），只存哈希，TTL 10 分钟、一次性、失败限速。
-- 设备令牌：32 字节随机，`Authorization: Bearer`，服务端存 SHA-256 哈希，可吊销。
+- 设备令牌：32 字节随机，`Authorization: Bearer`，服务端存 SHA-256 哈希，可吊销。默认有效期 `auth.device_token_ttl_days`=30 天（0=永不过期）；过期返回 401 `token_expired`；剩余有效期不足一半时自动滑动续期到完整 TTL；管理员可通过 `device renew` / 管理界面续期。
 - WS：用一次性 ticket（30s TTL）换连接，避免 token 出现在 URL。
 - 默认仅局域网 HTTP（明文，限可信内网）；可选 Caddy HTTPS（自动签发或内部 CA），见 [docs/deploy.md](./deploy.md) §14。
 
@@ -486,6 +487,7 @@ events:
 auth:
   pairing_ttl_seconds: 600
   redeem_per_minute: 10
+  device_token_ttl_days: 30
 limits:
   max_blob_bytes: 536870912
 ```

@@ -157,7 +157,12 @@ export class HubApiError extends Error {
     public readonly code: string,
     message?: string,
   ) {
-    super(message ?? `Hub 请求失败（${status}${code ? `，${code}` : ''}）`);
+    super(
+      message ??
+        (code === 'token_expired'
+          ? '设备令牌已过期：请在 Hub 管理界面为该设备续期，或解除配对后重新配对'
+          : `Hub 请求失败（${status}${code ? `，${code}` : ''}）`),
+    );
     this.name = 'HubApiError';
   }
 }

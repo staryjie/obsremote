@@ -30,8 +30,11 @@ cp .env.example .env
 | `OBSREMOTE_DATA_PATH` | `./data` | 宿主机数据目录（相对 `deploy/` 或绝对路径），挂载到容器 `/data` |
 | `OBSREMOTE_LAN_PORT` | `8787` | 宿主机发布的 hub 端口；局域网内访问 `http://<服务器IP>:<端口>` |
 | `OBSREMOTE_ADMIN_TOKEN` | 空 | 管理 Web 界面 `/admin/` 的登录令牌；留空则管理面禁用（404），非空须 ≥16 个字符 |
+| `OBSREMOTE_AUTH_DEVICE_TOKEN_TTL_DAYS` | `30` | 设备令牌有效期（天）；`0` 表示永不过期；剩余不足一半时自动滑动续期 |
 
 > HTTPS 模式还有 `OBSREMOTE_DOMAIN` / `OBSREMOTE_HTTP_PORT` / `OBSREMOTE_HTTPS_PORT`，见第 14 节。
+
+> `OBSREMOTE_AUTH_DEVICE_TOKEN_TTL_DAYS`（或配置文件 `auth.device_token_ttl_days`）是设备令牌有效期（天），默认 30；`0` 表示永不过期。设备每次成功请求时，若剩余有效期不足一半会自动滑动续期到完整 TTL；已过期设备返回 401 `token_expired`，需要在管理界面/CLI 续期或重新配对（见第 4 节）。
 
 创建数据目录并授权（容器内以 uid 10001 运行；Linux 上必须做，否则 hub 无法写库与 blob）：
 
@@ -84,6 +87,7 @@ docker compose exec hub obsremote-hub admin vault rename -vault <vault_id> -name
 docker compose exec hub obsremote-hub admin pairing list [-vault <vault_id>]
 docker compose exec hub obsremote-hub admin device list  [-vault <vault_id>]
 docker compose exec hub obsremote-hub admin device revoke -device-id <device_id>
+docker compose exec hub obsremote-hub admin device renew -device-id <device_id>   # 续期设备令牌（重置为完整 TTL）
 docker compose exec hub obsremote-hub admin vault delete -vault <vault_id> -yes   # 同时删除数据库记录与该 vault 的密文目录 data/blobs/<vault_id>
 docker compose exec hub obsremote-hub admin gc [-window-days N] [-max-revisions-per-file N] \
     [-events-retention-days N] [-max-events-per-vault N] [-doc-grace-hours N]
@@ -92,13 +96,14 @@ docker compose exec hub obsremote-hub admin blobs prune [-dry-run]   # 清理 DB
 
 - 配对码一次性使用；过期或已用后重新签发即可。
 - 除 `backup`/`restore` 外，admin 命令可直接操作在线数据库；`backup` 也可在线执行（见下），`restore` 必须先停 hub。
+- 设备令牌默认 30 天过期，到期后该设备访问会返回 401（插件提示设备令牌已过期）；可 `admin device renew -device-id <id>`、管理界面「续期」或让该设备重新配对。`device list` 会显示 `expires_at` 与 `status=expired`。
 
 ## 4.1 管理 Web 界面（可选）
 
 在 `deploy/.env` 里设置 `OBSREMOTE_ADMIN_TOKEN`（至少 16 个字符）后 `docker compose up -d` 重建 hub，
 然后浏览器打开 `http://<服务器IP>:8787/admin/`，输入该令牌登录：
 
-- 可以创建/改名/删除 vault（创建时可选填一个识别名称，默认留空）、签发配对码、查看与吊销设备、手动触发 GC、创建并下载备份。
+- 可以创建/改名/删除 vault（创建时可选填一个识别名称，默认留空）、签发配对码、查看/续期/吊销设备（设备表显示到期时间与状态）、手动触发 GC、创建并下载备份。
 - 删除 vault 需要在页面上输入完整的 vault id；操作失败会在页面顶部显示原因。
 - 会话 cookie 为 HttpOnly、12 小时后过期；退出请点右上角「退出」。
 - **恢复（restore）不在 Web 界面里提供**：需要先 `docker compose stop hub` 再用 `admin restore` 命令（见第 7 节）。
@@ -238,6 +243,7 @@ docker compose exec hub obsremote-hub admin vault list   # 确认数据可见
 - 备份文件 `chmod 600`，异地保存；备份没有口令或令牌明文，但含 vault 元数据，按敏感数据管理。
 - 管理命令只在服务器上执行，不要对外暴露任何 admin API。
 - vault 口令 ≥10 字符，请离线保管；零知识设计下口令丢失无法恢复内容。
+- 设备令牌默认 30 天过期，过期后需续期或重新配对；可在管理界面或 `admin device renew` 续期。
 - 定期升级基础镜像与镜像内系统包，升级前先备份。
 
 ## 14. 可选：HTTPS（Caddy，`docker-compose.https.yml`）

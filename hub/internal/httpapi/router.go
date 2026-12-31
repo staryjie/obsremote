@@ -2,6 +2,7 @@
 package httpapi
 
 import (
+	"database/sql"
 	"encoding/base64"
 	"errors"
 	"net/http"
@@ -52,10 +53,11 @@ type Deps struct {
 	AdminSessions     *AdminSessions
 	AdminLoginLimiter *Limiter
 	// DataDir 是数据目录（备份接口写入 data/backups）。
-	DataDir           string
-	PairingTTLSeconds int
-	Retention         store.RetentionPolicy
-	EventsPolicy      store.EventsPolicy
+	DataDir            string
+	PairingTTLSeconds  int
+	DeviceTokenTTLDays int
+	Retention          store.RetentionPolicy
+	EventsPolicy       store.EventsPolicy
 }
 
 // NewRouter 构建路由。M1 提供健康检查、配对兑换与 vault 密钥读取/写入。
@@ -163,6 +165,19 @@ func (d Deps) requireDevice() gin.HandlerFunc {
 			abortJSON(c, http.StatusUnauthorized, "unauthorized")
 			return
 		}
+		if d.DeviceTokenTTLDays > 0 && dev.ExpiresAt.Valid {
+			nowMS := d.Now().UnixMilli()
+			ttlMS := int64(d.DeviceTokenTTLDays) * 24 * 60 * 60 * 1000
+			if dev.ExpiresAt.Int64 <= nowMS {
+				abortJSON(c, http.StatusUnauthorized, "token_expired")
+				return
+			}
+			if dev.ExpiresAt.Int64-nowMS < ttlMS/2 {
+				if _, err := d.Store.SetDeviceExpiry(dev.DeviceID, sql.NullInt64{Int64: nowMS + ttlMS, Valid: true}); err != nil {
+					d.Logger.Warn("renew device token expiry failed", zap.Error(err))
+				}
+			}
+		}
 		c.Set(ctxKeyDeviceID, dev.DeviceID)
 		c.Set(ctxKeyVaultID, dev.VaultID)
 		c.Next()
@@ -203,7 +218,11 @@ func (d Deps) handleRedeem(c *gin.Context) {
 		return
 	}
 	deviceID := uuid.NewString()
-	if err := d.Store.CreateDevice(deviceID, vaultID, tokenHash, nowMS); err != nil {
+	var expiresAt sql.NullInt64
+	if d.DeviceTokenTTLDays > 0 {
+		expiresAt = sql.NullInt64{Int64: nowMS + int64(d.DeviceTokenTTLDays)*24*60*60*1000, Valid: true}
+	}
+	if err := d.Store.CreateDevice(deviceID, vaultID, tokenHash, nowMS, expiresAt); err != nil {
 		c.Error(err)
 		abortJSON(c, http.StatusInternalServerError, "internal")
 		return

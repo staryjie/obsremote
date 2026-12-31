@@ -75,8 +75,9 @@
 | DELETE | `/admin/api/vaults/:vault_id` | `{confirm:"<vaultId>"}` | 200 `{deleted:{devices, pairingCodes, files, revisions, revisionParents, revisionChunks, blobs, events, blobFilesDeleted}}` |
 | POST | `/admin/api/vaults/:vault_id/pairings` | `{ttlSeconds?}` | 201 `{pairingCode, expiresAt}` |
 | GET | `/admin/api/pairings` | query `vault_id`（可空） | `{pairings:[{id, vaultId, createdAt, expiresAt, usedAt, status}]}` |
-| GET | `/admin/api/devices` | query `vault_id`（可空） | `{devices:[{deviceId, vaultId, createdAt, lastSeenAt, revokedAt, status}]}` |
+| GET | `/admin/api/devices` | query `vault_id`（可空） | `{devices:[{deviceId, vaultId, createdAt, lastSeenAt, expiresAt, revokedAt, status}]}` |
 | POST | `/admin/api/devices/:device_id/revoke` | — | 200 `{revoked:1}` |
+| POST | `/admin/api/devices/:device_id/renew` | — | 200 `{renewed:1, expiresAt}`；未启用过期时 `expiresAt:null` |
 | POST | `/admin/api/gc` | — | 200 `{revisions, revisionParents, revisionChunks, blobs, events, blobFilesDeleted, blobFileErrors}` |
 | POST | `/admin/api/blobs/prune` | — | 200 `{blobRows, blobFiles, orphanFiles, deleted, deletedBytes, failed, errors?}` |
 | GET | `/admin/api/backups` | — | `{backups:[{name, sizeBytes, createdAt}]}` |
@@ -87,7 +88,7 @@
 
 - `ttlSeconds`：缺省或 0 = 配置默认 `auth.pairing_ttl_seconds`；范围 60–86400，越界 400 `invalid_request`。新建 vault 与生成配对码都返回**一次性的明文配对码**（与 CLI 行为一致），列表中不再出现明文。
 - `name`：可选的人类识别名称，去首尾空白后最多 64 个字符、禁止控制字符，否则 400 `invalid_request`；空串表示未命名（界面回退显示短 id）。名称只是管理标签：协议、插件与库内引用的仍是 `vault_id`；`PATCH` 可改名或清除名称。
-- 配对码 `id` = SHA-256 摘要前 12 个 hex 字符（与 CLI 输出一致）；`status` 为 `active` / `used` / `expired`。设备 `status` 为 `active` / `revoked`。时间统一 RFC3339（UTC）。
+- 配对码 `id` = SHA-256 摘要前 12 个 hex 字符（与 CLI 输出一致）；`status` 为 `active` / `used` / `expired`。设备 `status` 为 `active` / `expired` / `revoked`（`expiresAt:null` 表示永不过期）。时间统一 RFC3339（UTC）。
 - 删除 vault：数据库记录用 `store.DeleteVault`，然后 `blob.Store.RemoveVault` 删除密文目录；`confirm` 与路径不一致 → 400 `confirm_mismatch`；vault 不存在 → 404 `vault_not_found`。
 - `GET /admin/api/backups` 与下载的 `name` 必须匹配 `^[A-Za-z0-9][A-Za-z0-9._-]*\.tar\.gz$` 且不含路径分隔符；否则 400 `invalid_request`。新建备份命名 `backup-<UTC yyyymmdd-hhmmss>.tar.gz`，写入 `data/backups`（已存在同名时加 `-1`、`-2` 后缀）。备份在 Hub 运行时执行是安全的（`backup.Create` 用 SQLite 快照，M6 已验证），恢复不在 Web 中执行。
 - 残留密文清理：`POST /admin/api/blobs/prune` 调 `admin.PruneBlobFiles(store, blob, false)`，扫描磁盘 blob 文件并删除 `blobs` 表中没有对应行的（含 GC/vault 删除时物理删除失败的残留），不删 DB 行；响应计数中 `orphanFiles` 为发现的孤儿数、`deleted` 为实际删除数、`failed`/`errors` 为失败文件。另有 CLI 等价命令 `obsremote-hub admin blobs prune [-dry-run]`。
@@ -103,7 +104,7 @@
   2. 主视图：顶栏（版本、健康状态、刷新、退出登录）；标签页：
      - **Vaults**：表格（识别名称 + vault 短 id + 复制完整 id、创建时间、密钥是否已设置、设备数、待用配对码数）+「新建 vault」弹窗（可选填识别名称，留空即未命名；TTL 预设 10 分钟 / 1 小时 / 24 小时）+ 行内操作：生成配对码（弹窗醒目展示 code 与过期时间、一键复制）、改名（留空清除名称）、删除（危险样式；弹窗要求输入完整 vault id 确认）。名称仅用于界面显示，协议与插件只用 `vault_id`。
      - **Pairings**：全部配对码状态表，可按 vault 筛选。
-     - **Devices**：全部设备表（设备 id、vault 短 id、创建、最近出现、吊销时间、状态），行内「吊销」（确认弹窗）。
+     - **Devices**：全部设备表（设备 id、vault 短 id、创建、最近出现、到期时间、吊销时间、状态），行内「续期」「吊销」（确认弹窗）。
      - **Backups**：备份列表、立即备份按钮、逐行下载链接；提示「恢复需停止 Hub 后用 CLI」，并给出 `docs/deploy.md` 中的命令形态。
      - **维护**：GC 按钮 + 结果展示（各计数与 blob 文件删除/失败数）；「清理残留密文」按钮 + 结果展示（blob 行数、磁盘文件数、孤儿文件数、删除数/字节数、失败数）。
 - `fetch` 封装：`credentials: 'same-origin'`、写请求带 `X-Obsremote-Request: 1`、`Content-Type: application/json`；任何 401 自动回到登录视图；错误显示服务器返回的 `error` 码与可读说明。

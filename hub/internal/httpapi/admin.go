@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -177,6 +178,7 @@ func (d Deps) registerAdmin(r *gin.Engine) {
 	adminProtected.GET("/pairings", d.handleAdminListPairings)
 	adminProtected.GET("/devices", d.handleAdminListDevices)
 	adminProtected.POST("/devices/:device_id/revoke", d.handleAdminRevokeDevice)
+	adminProtected.POST("/devices/:device_id/renew", d.handleAdminRenewDevice)
 	adminProtected.POST("/gc", d.handleAdminGC)
 	adminProtected.POST("/blobs/prune", d.handleAdminPruneBlobs)
 	adminProtected.GET("/backups", d.handleAdminListBackups)
@@ -558,10 +560,13 @@ func (d Deps) handleAdminListDevices(c *gin.Context) {
 		return
 	}
 	out := make([]gin.H, 0, len(items))
+	nowMS := d.adminNow().UnixMilli()
 	for _, it := range items {
 		status := "active"
 		if it.RevokedAt.Valid {
 			status = "revoked"
+		} else if d.DeviceTokenTTLDays > 0 && it.ExpiresAt.Valid && it.ExpiresAt.Int64 <= nowMS {
+			status = "expired"
 		}
 		out = append(out, gin.H{
 			"deviceId":   it.DeviceID,
@@ -569,6 +574,7 @@ func (d Deps) handleAdminListDevices(c *gin.Context) {
 			"createdAt":  timeMillisJSON(it.CreatedAt),
 			"lastSeenAt": nullableMillisJSON(it.LastSeenAt.Valid, it.LastSeenAt.Int64),
 			"revokedAt":  nullableMillisJSON(it.RevokedAt.Valid, it.RevokedAt.Int64),
+			"expiresAt":  nullableMillisJSON(it.ExpiresAt.Valid, it.ExpiresAt.Int64),
 			"status":     status,
 		})
 	}
@@ -592,6 +598,33 @@ func (d Deps) handleAdminRevokeDevice(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"revoked": n})
+}
+
+func (d Deps) handleAdminRenewDevice(c *gin.Context) {
+	if d.Store == nil {
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	deviceID := c.Param("device_id")
+	nowMS := d.adminNow().UnixMilli()
+	var expiresAt sql.NullInt64
+	if d.DeviceTokenTTLDays > 0 {
+		expiresAt = sql.NullInt64{Int64: nowMS + int64(d.DeviceTokenTTLDays)*24*60*60*1000, Valid: true}
+	}
+	n, err := d.Store.SetDeviceExpiry(deviceID, expiresAt)
+	if err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	if n == 0 {
+		abortJSON(c, http.StatusNotFound, "device_not_found")
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"renewed":   n,
+		"expiresAt": nullableMillisJSON(expiresAt.Valid, expiresAt.Int64),
+	})
 }
 
 func (d Deps) handleAdminGC(c *gin.Context) {

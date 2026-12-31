@@ -259,11 +259,13 @@ type Device struct {
 	CreatedAt  int64
 	LastSeenAt sql.NullInt64
 	RevokedAt  sql.NullInt64
+	// ExpiresAt 是设备令牌的到期时间（毫秒）；NULL 表示永不过期。
+	ExpiresAt sql.NullInt64
 }
 
-func (s *Store) CreateDevice(deviceID, vaultID string, tokenHash []byte, createdAt int64) error {
-	_, err := s.db.Exec(`INSERT INTO devices(device_id, vault_id, token_hash, created_at) VALUES (?, ?, ?, ?)`,
-		deviceID, vaultID, tokenHash, createdAt)
+func (s *Store) CreateDevice(deviceID, vaultID string, tokenHash []byte, createdAt int64, expiresAt sql.NullInt64) error {
+	_, err := s.db.Exec(`INSERT INTO devices(device_id, vault_id, token_hash, created_at, expires_at) VALUES (?, ?, ?, ?, ?)`,
+		deviceID, vaultID, tokenHash, createdAt, expiresAt)
 	if err != nil {
 		return fmt.Errorf("create device: %w", err)
 	}
@@ -271,10 +273,10 @@ func (s *Store) CreateDevice(deviceID, vaultID string, tokenHash []byte, created
 }
 
 func (s *Store) FindDeviceByTokenHash(tokenHash []byte) (*Device, error) {
-	row := s.db.QueryRow(`SELECT device_id, vault_id, token_hash, created_at, last_seen_at, revoked_at
+	row := s.db.QueryRow(`SELECT device_id, vault_id, token_hash, created_at, last_seen_at, revoked_at, expires_at
 		FROM devices WHERE token_hash = ?`, tokenHash)
 	d := &Device{}
-	err := row.Scan(&d.DeviceID, &d.VaultID, &d.TokenHash, &d.CreatedAt, &d.LastSeenAt, &d.RevokedAt)
+	err := row.Scan(&d.DeviceID, &d.VaultID, &d.TokenHash, &d.CreatedAt, &d.LastSeenAt, &d.RevokedAt, &d.ExpiresAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -302,6 +304,19 @@ func (s *Store) TouchDevice(deviceID string, nowMs int64) error {
 		return fmt.Errorf("touch device: %w", err)
 	}
 	return nil
+}
+
+// SetDeviceExpiry 设置未吊销设备的令牌到期时间（NULL 表示永不过期），返回受影响行数。
+func (s *Store) SetDeviceExpiry(deviceID string, expiresAt sql.NullInt64) (int64, error) {
+	res, err := s.db.Exec(`UPDATE devices SET expires_at = ? WHERE device_id = ? AND revoked_at IS NULL`, expiresAt, deviceID)
+	if err != nil {
+		return 0, fmt.Errorf("set device expiry: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("set device expiry rows: %w", err)
+	}
+	return n, nil
 }
 
 // ---------- admin 查询与清理 ----------
@@ -375,7 +390,7 @@ func (s *Store) ListPairingCodes(vaultID string) ([]PairingCode, error) {
 
 // ListDevices 列出设备；vaultID 为空串表示全部 vault。
 func (s *Store) ListDevices(vaultID string) ([]Device, error) {
-	rows, err := s.db.Query(`SELECT device_id, vault_id, token_hash, created_at, last_seen_at, revoked_at
+	rows, err := s.db.Query(`SELECT device_id, vault_id, token_hash, created_at, last_seen_at, revoked_at, expires_at
 		FROM devices WHERE (? = '' OR vault_id = ?) ORDER BY created_at, device_id`, vaultID, vaultID)
 	if err != nil {
 		return nil, fmt.Errorf("list devices: %w", err)
@@ -384,7 +399,7 @@ func (s *Store) ListDevices(vaultID string) ([]Device, error) {
 	var out []Device
 	for rows.Next() {
 		var d Device
-		if err := rows.Scan(&d.DeviceID, &d.VaultID, &d.TokenHash, &d.CreatedAt, &d.LastSeenAt, &d.RevokedAt); err != nil {
+		if err := rows.Scan(&d.DeviceID, &d.VaultID, &d.TokenHash, &d.CreatedAt, &d.LastSeenAt, &d.RevokedAt, &d.ExpiresAt); err != nil {
 			return nil, fmt.Errorf("scan device: %w", err)
 		}
 		out = append(out, d)

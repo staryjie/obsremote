@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -427,6 +428,87 @@ func TestAdminDeleteVaultAndDeviceRevoke(t *testing.T) {
 	w = a.do(http.MethodGet, "/admin/api/status", cookie, nil, false)
 	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("status after logout = %d", w.Code)
+	}
+}
+
+// A11：设备到期状态与续期。
+func TestAdminDeviceExpiryAndRenew(t *testing.T) {
+	now := time.UnixMilli(1_700_000_000_000)
+	a := newAdminTestEnv(t, func(d *Deps) {
+		d.Now = func() time.Time { return now }
+		d.DeviceTokenTTLDays = 30
+	})
+	cookie := a.login(t)
+
+	w := a.do(http.MethodPost, "/admin/api/vaults", cookie, map[string]any{"ttlSeconds": 600}, true)
+	var created struct {
+		VaultID     string `json:"vaultId"`
+		PairingCode string `json:"pairingCode"`
+	}
+	decodeJSON(t, w, &created)
+	w = a.do(http.MethodPost, "/api/v1/pair/redeem", "", map[string]any{"code": created.PairingCode}, false)
+	if w.Code != http.StatusOK {
+		t.Fatalf("redeem = %d %s", w.Code, w.Body.String())
+	}
+	var redeemed struct {
+		DeviceID string `json:"deviceId"`
+		Token    string `json:"token"`
+	}
+	decodeJSON(t, w, &redeemed)
+
+	if _, err := a.store.SetDeviceExpiry(redeemed.DeviceID, sql.NullInt64{Int64: now.UnixMilli() - 1000, Valid: true}); err != nil {
+		t.Fatalf("set expiry: %v", err)
+	}
+	w = a.do(http.MethodGet, "/admin/api/devices?vault_id="+created.VaultID, cookie, nil, false)
+	var devices struct {
+		Devices []struct {
+			DeviceID  string  `json:"deviceId"`
+			Status    string  `json:"status"`
+			ExpiresAt *string `json:"expiresAt"`
+		} `json:"devices"`
+	}
+	decodeJSON(t, w, &devices)
+	if len(devices.Devices) != 1 || devices.Devices[0].Status != "expired" || devices.Devices[0].ExpiresAt == nil {
+		t.Fatalf("expired devices = %+v", devices.Devices)
+	}
+
+	// 过期设备的令牌不可用。
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/vaults/"+created.VaultID+"/key", nil)
+	req.Header.Set("Authorization", "Bearer "+redeemed.Token)
+	w2 := httptest.NewRecorder()
+	a.router.ServeHTTP(w2, req)
+	if w2.Code != http.StatusUnauthorized || errorCode(t, w2) != "token_expired" {
+		t.Fatalf("expired device access = %d %s", w2.Code, w2.Body.String())
+	}
+
+	// 续期恢复 30 天有效期。
+	w = a.do(http.MethodPost, "/admin/api/devices/"+redeemed.DeviceID+"/renew", cookie, nil, true)
+	if w.Code != http.StatusOK {
+		t.Fatalf("renew = %d %s", w.Code, w.Body.String())
+	}
+	var renewed struct {
+		Renewed   int64   `json:"renewed"`
+		ExpiresAt *string `json:"expiresAt"`
+	}
+	decodeJSON(t, w, &renewed)
+	want := now.UnixMilli() + 30*24*60*60*1000
+	if renewed.Renewed != 1 || renewed.ExpiresAt == nil || *renewed.ExpiresAt != time.UnixMilli(want).UTC().Format(time.RFC3339) {
+		t.Fatalf("renew body = %+v, want expiresAt %d", renewed, want)
+	}
+
+	w = a.do(http.MethodGet, "/admin/api/devices?vault_id="+created.VaultID, cookie, nil, false)
+	decodeJSON(t, w, &devices)
+	if len(devices.Devices) != 1 || devices.Devices[0].Status != "active" {
+		t.Fatalf("renewed devices = %+v", devices.Devices)
+	}
+
+	// 已吊销的设备不可续期。
+	if _, err := a.store.RevokeDevice(redeemed.DeviceID, now.UnixMilli()); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	w = a.do(http.MethodPost, "/admin/api/devices/"+redeemed.DeviceID+"/renew", cookie, nil, true)
+	if w.Code != http.StatusNotFound || errorCode(t, w) != "device_not_found" {
+		t.Fatalf("renew revoked = %d %s", w.Code, w.Body.String())
 	}
 }
 

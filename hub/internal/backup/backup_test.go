@@ -20,7 +20,7 @@ import (
 	"obsremote/hub/internal/store"
 )
 
-const testSchemaVersion = 5
+const testSchemaVersion = 6
 
 func seedData(t *testing.T, dataDir string) (*store.Store, *blob.Store) {
 	t.Helper()

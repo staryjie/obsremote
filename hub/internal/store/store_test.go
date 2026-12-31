@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -152,7 +153,7 @@ func TestPairingCodeLifecycle(t *testing.T) {
 func TestDeviceLifecycle(t *testing.T) {
 	st, _ := openTemp(t)
 	defer func() { _ = st.Close() }()
-	if err := st.CreateDevice("d1", "v1", []byte("th1"), 1000); err != nil {
+	if err := st.CreateDevice("d1", "v1", []byte("th1"), 1000, sql.NullInt64{}); err != nil {
 		t.Fatalf("create device: %v", err)
 	}
 	d, err := st.FindDeviceByTokenHash([]byte("th1"))
@@ -183,6 +184,43 @@ func TestDeviceLifecycle(t *testing.T) {
 	}
 }
 
+func TestDeviceTokenExpiry(t *testing.T) {
+	st, _ := openTemp(t)
+	defer func() { _ = st.Close() }()
+	if err := st.CreateDevice("d1", "v1", []byte("th1"), 1000, sql.NullInt64{Int64: 5000, Valid: true}); err != nil {
+		t.Fatalf("create device: %v", err)
+	}
+	d, err := st.FindDeviceByTokenHash([]byte("th1"))
+	if err != nil || !d.ExpiresAt.Valid || d.ExpiresAt.Int64 != 5000 {
+		t.Fatalf("find = (%+v, %v)", d, err)
+	}
+	n, err := st.SetDeviceExpiry("d1", sql.NullInt64{Int64: 9000, Valid: true})
+	if err != nil || n != 1 {
+		t.Fatalf("set expiry = (%d, %v)", n, err)
+	}
+	devices, err := st.ListDevices("v1")
+	if err != nil || len(devices) != 1 {
+		t.Fatalf("list devices = (%+v, %v)", devices, err)
+	}
+	if dev := devices[0]; !dev.ExpiresAt.Valid || dev.ExpiresAt.Int64 != 9000 {
+		t.Fatalf("list device expiry = %+v", dev.ExpiresAt)
+	}
+	// 吊销后不可再修改到期时间；NULL 表示永不过期。
+	if _, err := st.RevokeDevice("d1", 2000); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	if n, err := st.SetDeviceExpiry("d1", sql.NullInt64{}); err != nil || n != 0 {
+		t.Fatalf("set expiry on revoked = (%d, %v)", n, err)
+	}
+	if err := st.CreateDevice("d2", "v1", []byte("th2"), 1000, sql.NullInt64{}); err != nil {
+		t.Fatalf("create device d2: %v", err)
+	}
+	d2, err := st.FindDeviceByTokenHash([]byte("th2"))
+	if err != nil || d2.ExpiresAt.Valid {
+		t.Fatalf("device without expiry = (%+v, %v)", d2, err)
+	}
+}
+
 func TestListVaultsAndAdminLists(t *testing.T) {
 	st, _ := openTemp(t)
 	defer func() { _ = st.Close() }()
@@ -208,10 +246,10 @@ func TestListVaultsAndAdminLists(t *testing.T) {
 	if err := st.CreatePairingCode([]byte("h-expired"), "v1", now-1000, now-1); err != nil {
 		t.Fatalf("create expired: %v", err)
 	}
-	if err := st.CreateDevice("d1", "v1", []byte("th1"), now); err != nil {
+	if err := st.CreateDevice("d1", "v1", []byte("th1"), now, sql.NullInt64{}); err != nil {
 		t.Fatalf("create d1: %v", err)
 	}
-	if err := st.CreateDevice("d2", "v1", []byte("th2"), now); err != nil {
+	if err := st.CreateDevice("d2", "v1", []byte("th2"), now, sql.NullInt64{}); err != nil {
 		t.Fatalf("create d2: %v", err)
 	}
 	if _, err := st.RevokeDevice("d2", now+2); err != nil {
@@ -284,14 +322,14 @@ func TestDeleteVaultCascades(t *testing.T) {
 	if err := st.CreatePairingCode([]byte("h1"), "v1", 1, 2); err != nil {
 		t.Fatalf("create code: %v", err)
 	}
-	if err := st.CreateDevice("d1", "v1", []byte("t1"), 1); err != nil {
+	if err := st.CreateDevice("d1", "v1", []byte("t1"), 1, sql.NullInt64{}); err != nil {
 		t.Fatalf("create device: %v", err)
 	}
 	// 另建一个 vault，确认删除只影响目标 vault。
 	if err := st.CreateVault("v2", "", 200); err != nil {
 		t.Fatalf("create v2: %v", err)
 	}
-	if err := st.CreateDevice("d2", "v2", []byte("t2"), 1); err != nil {
+	if err := st.CreateDevice("d2", "v2", []byte("t2"), 1, sql.NullInt64{}); err != nil {
 		t.Fatalf("create d2: %v", err)
 	}
 	seed := []string{

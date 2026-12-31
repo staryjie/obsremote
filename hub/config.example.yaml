@@ -22,6 +22,8 @@ auth:
   pairing_ttl_seconds: 600
   # 每个 IP 每分钟最多兑换配对码次数（0 表示使用默认 10）。
   redeem_per_minute: 10
+  # 设备令牌有效期（天）：0 表示永不过期；默认 30。剩余不足一半时滑动续期。
+  device_token_ttl_days: 30
 admin:
   # 管理 Web 界面（/admin/）令牌：留空 = 管理面禁用（全部 404）。
   # 开启时至少 16 个字符，建议用 `openssl rand -base64 24` 之类生成随机串；

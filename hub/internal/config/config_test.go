@@ -23,6 +23,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Limits.MaxBlobBytes != 512*1024*1024 {
 		t.Fatalf("max blob bytes = %d", cfg.Limits.MaxBlobBytes)
 	}
+	if cfg.Auth.DeviceTokenTTLDays != 30 {
+		t.Fatalf("device token ttl default = %d, want 30", cfg.Auth.DeviceTokenTTLDays)
+	}
 }
 
 func TestLoadFileOverridesBlobGraceHours(t *testing.T) {
@@ -46,5 +49,23 @@ func TestLoadFileOverridesBlobGraceHours(t *testing.T) {
 	}
 	if cfg.Limits.MaxBlobBytes != 1024 {
 		t.Fatalf("max blob bytes = %d", cfg.Limits.MaxBlobBytes)
+	}
+}
+
+func TestLoadFileOverridesDeviceTokenTTLDays(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(path, []byte("auth:\n  device_token_ttl_days: 0\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Auth.DeviceTokenTTLDays != 0 {
+		t.Fatalf("device token ttl = %d, want 0", cfg.Auth.DeviceTokenTTLDays)
+	}
+	if cfg.Auth.PairingTTLSeconds != 600 {
+		t.Fatalf("pairing ttl default lost: %d", cfg.Auth.PairingTTLSeconds)
 	}
 }

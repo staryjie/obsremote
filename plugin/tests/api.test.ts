@@ -60,6 +60,15 @@ describe('HubClient', () => {
     });
   });
 
+  it('describes an expired device token clearly', async () => {
+    const fake = new FakeTransport(() => json(401, { error: 'token_expired' }));
+    const client = new HubClient('https://hub.test', fake.transport, 'tok');
+    const error = await client.getVaultKey('v1').catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(HubApiError);
+    expect(error).toMatchObject({ status: 401, code: 'token_expired' });
+    expect((error as Error).message).toContain('续期');
+  });
+
   it('handles non-JSON error bodies', async () => {
     const fake = new FakeTransport(() => ({ status: 502, text: '<html>bad gateway</html>' }));
     const client = new HubClient('https://hub.test', fake.transport);

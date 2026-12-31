@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -240,6 +241,46 @@ func TestRedeemRejectsBadInput(t *testing.T) {
 	code2 := e2.issueCode(t, "v2", time.Now().Add(-time.Minute))
 	if w := e2.doJSON(http.MethodPost, "/api/v1/pair/redeem", "", map[string]any{"code": code2}); w.Code != http.StatusUnauthorized {
 		t.Fatalf("expired code = %d", w.Code)
+	}
+}
+
+func TestDeviceTokenExpiryAndSlidingRenewal(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "db", "obsremote.sqlite"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	now := time.Now()
+	clock := func() time.Time { return now }
+	e := &testEnv{
+		router: NewRouter(Deps{Version: "test", Logger: zap.NewNop(), Store: st, Now: clock, DeviceTokenTTLDays: 30}),
+		store:  st,
+	}
+	code := e.seedVault(t, "v1")
+	token, _, deviceID := e.redeem(t, code)
+	wantExpires := now.Add(30 * 24 * time.Hour).UnixMilli()
+	dev, err := st.FindDeviceByTokenHash(auth.HashToken(token))
+	if err != nil || !dev.ExpiresAt.Valid || dev.ExpiresAt.Int64 != wantExpires {
+		t.Fatalf("initial expiry = (%+v, %v), want %d", dev, err, wantExpires)
+	}
+
+	// 剩余 10 天（不足一半）时滑动续期到 30 天。
+	if n, err := st.SetDeviceExpiry(deviceID, sql.NullInt64{Int64: now.Add(10 * 24 * time.Hour).UnixMilli(), Valid: true}); err != nil || n != 1 {
+		t.Fatalf("set expiry = (%d, %v)", n, err)
+	}
+	if w := e.doJSON(http.MethodGet, "/api/v1/vaults/v1/key", token, nil); w.Code == http.StatusUnauthorized {
+		t.Fatalf("access before expiry = %d %s", w.Code, w.Body.String())
+	}
+	dev, _ = st.FindDeviceByTokenHash(auth.HashToken(token))
+	if !dev.ExpiresAt.Valid || dev.ExpiresAt.Int64 != wantExpires {
+		t.Fatalf("renewed expiry = %+v, want %d", dev.ExpiresAt, wantExpires)
+	}
+
+	// 超过到期时间后返回 token_expired。
+	now = now.Add(31 * 24 * time.Hour)
+	w := e.doJSON(http.MethodGet, "/api/v1/vaults/v1/key", token, nil)
+	if w.Code != http.StatusUnauthorized || errorCode(t, w) != "token_expired" {
+		t.Fatalf("expired access = %d %s", w.Code, w.Body.String())
 	}
 }
 

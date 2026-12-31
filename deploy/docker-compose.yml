@@ -4,6 +4,8 @@ services:
     environment:
       OBSREMOTE_DATA_DIR: /data
       OBSREMOTE_ADMIN_TOKEN: ${OBSREMOTE_ADMIN_TOKEN:-}
+      # 设备令牌有效期（天）：0 表示永不过期；默认 30，剩余不足一半时滑动续期。
+      OBSREMOTE_AUTH_DEVICE_TOKEN_TTL_DAYS: ${OBSREMOTE_AUTH_DEVICE_TOKEN_TTL_DAYS:-30}
     volumes:
       # 数据放在宿主机目录（db/ 与 blobs/），便于备份和迁移。
       # Linux 上首次部署前需： mkdir -p ./data && sudo chown -R 10001:10001 ./data

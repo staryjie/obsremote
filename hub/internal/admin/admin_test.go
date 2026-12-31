@@ -2,6 +2,7 @@ package admin
 
 import (
 	"bytes"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -174,7 +175,7 @@ func TestRunDeviceRevoke(t *testing.T) {
 		t.Fatalf("token: %v", err)
 	}
 	_ = token
-	if err := st.CreateDevice("dev-1", "vault-1", tokenHash, time.Now().UnixMilli()); err != nil {
+	if err := st.CreateDevice("dev-1", "vault-1", tokenHash, time.Now().UnixMilli(), sql.NullInt64{}); err != nil {
 		t.Fatalf("create device: %v", err)
 	}
 
@@ -274,7 +275,7 @@ func TestRunVaultListAndDelete(t *testing.T) {
 	if _, err := st.ConsumePairingCode(auth.HashCode(kv["pairing_code"]), now); err != nil {
 		t.Fatalf("consume: %v", err)
 	}
-	if err := st.CreateDevice("dev-1", vaultID, []byte("token-hash"), now); err != nil {
+	if err := st.CreateDevice("dev-1", vaultID, []byte("token-hash"), now, sql.NullInt64{}); err != nil {
 		t.Fatalf("create device: %v", err)
 	}
 	out.Reset()
@@ -394,7 +395,7 @@ func TestRunDeviceList(t *testing.T) {
 	cfgPath, dataDir := writeConfig(t)
 	st := openAdminStore(t, dataDir)
 	now := time.Now().UnixMilli()
-	if err := st.CreateDevice("dev-x", "vault-1", []byte("th-x"), now); err != nil {
+	if err := st.CreateDevice("dev-x", "vault-1", []byte("th-x"), now, sql.NullInt64{}); err != nil {
 		t.Fatalf("create device: %v", err)
 	}
 	var out, errBuf bytes.Buffer
@@ -418,6 +419,51 @@ func TestRunDeviceList(t *testing.T) {
 	text = out.String()
 	if !strings.Contains(text, "status=revoked") || strings.Contains(text, "revoked_at=-") {
 		t.Fatalf("revoked device list stdout = %q", text)
+	}
+}
+
+func TestRunDeviceRenewAndExpiredList(t *testing.T) {
+	cfgPath, dataDir := writeConfig(t)
+	st := openAdminStore(t, dataDir)
+	now := time.Now().UnixMilli()
+	if err := st.CreateDevice("dev-old", "vault-1", []byte("th-old"), now, sql.NullInt64{Int64: now - 1000, Valid: true}); err != nil {
+		t.Fatalf("create device: %v", err)
+	}
+	var out, errBuf bytes.Buffer
+	if code := Run([]string{"device", "list", "-config", cfgPath, "-vault", "vault-1"}, &out, &errBuf); code != 0 {
+		t.Fatalf("list exit = %d stderr = %s", code, errBuf.String())
+	}
+	text := out.String()
+	if !strings.Contains(text, "status=expired") || strings.Contains(text, "expires_at=-") {
+		t.Fatalf("expired device list stdout = %q", text)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"device", "renew", "-config", cfgPath, "-device-id", "dev-old"}, &out, &errBuf); code != 0 {
+		t.Fatalf("renew exit = %d stderr = %s", code, errBuf.String())
+	}
+	kv := parseKV(t, out.String())
+	if kv["renewed"] != "1" || kv["expires_at"] == "-" || kv["expires_at"] == "" {
+		t.Fatalf("renew stdout = %q", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"device", "list", "-config", cfgPath, "-vault", "vault-1"}, &out, &errBuf); code != 0 {
+		t.Fatalf("list exit = %d stderr = %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "status=active") {
+		t.Fatalf("renewed device list stdout = %q", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"device", "renew", "-config", cfgPath, "-device-id", "nope"}, &out, &errBuf); code != 1 {
+		t.Fatalf("renew unknown exit = %d stderr = %s", code, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "device not found or revoked") {
+		t.Fatalf("renew unknown stderr = %q", errBuf.String())
 	}
 }
 
@@ -446,7 +492,7 @@ func TestRunBackupAndRestore(t *testing.T) {
 	if kv["out"] != backupPath {
 		t.Fatalf("out = %q", kv["out"])
 	}
-	if kv["files"] != "2" || kv["blobs"] != "1" || kv["schema"] != "5" {
+	if kv["files"] != "2" || kv["blobs"] != "1" || kv["schema"] != "6" {
 		t.Fatalf("unexpected backup summary: %v", kv)
 	}
 	if _, err := os.Stat(backupPath); err != nil {
@@ -467,7 +513,7 @@ func TestRunBackupAndRestore(t *testing.T) {
 		t.Fatalf("restore exit = %d stderr = %s", code, errBuf.String())
 	}
 	kv = parseKV(t, out.String())
-	if kv["restored_files"] != "2" || kv["schema"] != "5" || kv["previous_db"] == "-" || !strings.Contains(kv["previous_db"], "db.pre-restore-") {
+	if kv["restored_files"] != "2" || kv["schema"] != "6" || kv["previous_db"] == "-" || !strings.Contains(kv["previous_db"], "db.pre-restore-") {
 		t.Fatalf("unexpected restore summary: %v", kv)
 	}
 	if !strings.Contains(kv["previous_blobs"], "blobs.pre-restore-") {
