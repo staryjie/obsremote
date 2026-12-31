@@ -161,3 +161,5 @@
   - `DELETE /admin/api/vaults/:vault_id` 响应里的 `deleted.blobs` 是数据库登记的 blob 行数（`DeleteCounts.Blobs`），物理密文目录由 `blobDirRemoved` 反映——与 §5 表格的字段名保持一致，但含义以本条为准。
   - 登录限速器与设备配对兑换限速器各自独立（`AdminLoginLimiter` 与 `RedeemLimiter` 分开），默认都是 10 次/分钟/IP。
   - `go test ./...` 全绿（`httpapi` 3.7s，其余包正常）；`go vet ./...` 无输出。
+
+- **追加：备份恢复（0.0.16，`feature/web-backup-restore` 分支）**：`internal/backup/pending.go` 的请求/结果文件与 `ApplyPendingRestore`、`backup.Validate` 抽出；`main.go` 在 `store.Open` 前执行待恢复；`httpapi/admin.go` 上传/登记/取消接口与 GET 列表的 `restore` 字段；WebUI Backups 页上传、恢复弹窗、待恢复/上次结果展示与轮询。`go test ./...`（backup、httpapi 新测试）与 `node --check app.js` 通过；已部署 fnOS 并用管理 API 登录确认 `GET /admin/api/backups` 返回 `restore:{pending,last}`。
