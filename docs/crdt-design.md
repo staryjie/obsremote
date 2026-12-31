@@ -200,7 +200,7 @@ ALTER TABLE events ADD COLUMN update_id TEXT;
 
 ### 5.5 快照压缩（`maybeSnapshot`）
 
-- **触发**（D5）：`index.files[fileId]` 的 `updatesSinceSnapshot >= 64` 或 `bytesSinceSnapshot >= 512 KiB`，且当前无未完成上传；或用户手动命令（可选，本期不做 UI）。
+- **触发**（D5）：`index.files[fileId]` 的 `updatesSinceSnapshot >= 64` 或 `bytesSinceSnapshot >= 512 KiB`，且当前无未完成上传；或用户手动命令 `obsremote: 生成当前笔记协同快照`（S13）。
 - **内容**：`snapshotPlain = Y.encodeStateAsUpdate(doc)`（完整状态）；`blobId = blobIdFor(snapshotPlain)`；`encryptBlob` → `putBlob`（已存在则跳过）→ `POST .../snapshots {snapshotId: uuid, blobId, coveredSeq: cursor, ciphertextBytes}`。
 - **coveredSeq 合法性**：`cursor` 一定是已应用的本文件最大 `seq`，且 `cursor ≤ maxUpdateSeq`（服务端校验）；提交失败（400/409/网络）→ 下轮重试（同一 `snapshotId` 复用，409 视为已完成）。
 - **成功后**：`snapshotId/coveredSeq` 更新到 index，计数器清零；不删除旧 updates/旧快照（D8）；新设备只需最新快照 + `since=coveredSeq` 的 updates。
@@ -358,3 +358,15 @@ ALTER TABLE events ADD COLUMN update_id TEXT;
 - Hub：新增 `hub/internal/realtime/broker.go`（`Broker.Subscribe/Publish/PublishAwareness/Devices`，在线设备与订阅只在内存）；`httpapi/events.go` 的 WS 处理改为可读客户端帧：`hello` 带 `devices`、上下线广播 `presence`、`awareness` 转发（载荷上限 4 KiB，超限/解析失败忽略该帧）；`router.Deps.Realtime`（nil 时 `NewRouter` 自动创建）；`hub/cmd/obsremote-hub/main.go` 创建并传入 Broker。
 - 插件：`crypto/aead.ts` 的 `BlobRole` 增 `awareness`；`remote/wsClient.ts` 增 `sendAwareness`、`onAwareness`、`onPresence` 与 `hello.devices`；`crdt/coordinator.ts` 为每个文档创建 `Awareness`，`setEditorPresence` 写本地状态 `{user:{name,color}}`、`handleAwarenessFrame` 合并远端、`sendAwareness` 加密广播、心跳 15s 与 60ms 节流、`resendAwareness`；`crdt/editorBinding.ts` 把 awareness 传给 `yCollab`，`onBoundChange` 带 fileId；`main.ts` 接线 presence/awareness 与 `onlineDeviceCount`；`settings.ts` 状态多行显示参与文件数与在线设备数。
 - 测试：`tests/crdt-coordinator.test.ts` 新增「在线状态：编辑器绑定设置本地 awareness，加密帧对端可解密合并，解绑后移除」；`tests/wsClient.test.ts` 新增 awareness/presence 测试与 FakeWebSocket 发送/readyState。`go test ./...` 全过；`npm run typecheck` 通过；`npm test` 32 文件 270 用例通过。
+
+### S13（编辑器绑定首次评估修复，0.0.12）
+
+- 背景：真机重启/解锁后远端光标与用户名不出现（其他窗口没有任何协作者状态）；实机抓包显示本地 awareness 恒为 `{}`，心跳每 15s 对所有协同文件重发空状态。
+- 根因：`editorBinding.refreshAll()` 在重启/解锁时先于内存索引载入执行，`editorTarget()` 里 `isCrdtFile()` 依赖 `index !== null` 而返回 `null`，绑定被静默放弃且之后不再评估。
+- 修复：`crdt/coordinator.ts` 的 `editorTarget()` 先 `await ensureIndex()` 再判断；`main.ts` 在 `applyCrdtSettings()` 与 `onReport` 的 `pullAll()` 后补 `.then(() => editorBinding?.refreshAll())`；`tests/crdt-coordinator.test.ts` 新增「内存索引尚未加载时先读取本地索引，不静默返回 null」。真机验证通过（0.0.12）。
+
+### S14（手动生成协同快照，2026-12-31）
+
+- `crdt/coordinator.ts`：`maybeSnapshot` 抽出 `writeSnapshot(fileId): Promise<boolean>`；新增 `snapshotNow(fileId): Promise<boolean>` —— 校验未销毁/未暂停/已 `ensureIndex` 且为协同文件、路径符合条件后 `ensureDoc` + `pull`（拉齐远端更新），再写完整状态快照并重置 `updatesSinceSnapshot/bytesSinceSnapshot`；成功/冲突视为成功，其他失败 notify 并返回 `false`。
+- `main.ts`：新命令 `obsremote: 生成当前笔记协同快照`（`checkCallback` 仅 `.md`）→ `snapshotCrdtForPath`：未解锁/协同未开启/未参与协同给出 Notice，成功提示「已生成协同快照」。
+- 测试：`tests/crdt-coordinator.test.ts` 新增「手动快照：snapshotNow 立即上传完整状态并重置计数」；`npm run typecheck`、`npm test` 32 文件 272 用例通过；`npm run build` 通过。

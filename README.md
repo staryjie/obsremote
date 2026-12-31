@@ -115,7 +115,7 @@ go run ./cmd/obsremote-hub admin vault create [-name 名称]
 
 - 默认关闭。开关是 **vault 级**设置（存 Hub，所有设备共享）：解锁后在设置页「协同编辑（实验）」打开，本 vault 内符合条件的 `.md` 都参与协同（非 `.md`、二进制以及被主排除规则排除的文件本来就不参与）。「协同排除规则」仍是本机设置，每行一个 glob。
 - 用命令 `obsremote: 切换当前笔记协同` 把当前笔记加入/移出协同。首次连接会以本地文本种入协作文档（`initDoc`），之后本地编辑按行 diff 转成 Yjs 操作、以 `doc_updates` 加密上传；远端新 update 通过 `doc_update` 事件到达并合并，两人改不同位置会直接收敛成一份文本。
-- 协调器状态存 `state/crdt/<vaultId>/index.json`；每 64 次 update 自动生成快照（`doc_snapshots`）；新设备从快照 + updates 还原。
+- 协调器状态存 `state/crdt/<vaultId>/index.json`；每 64 次 update 自动生成快照（`doc_snapshots`）；命令面板 `obsremote: 生成当前笔记协同快照` 可立即为当前笔记生成一份快照（先拉齐远端更新，再上传完整状态并重置计数）；新设备从快照 + updates 还原。
 - 历史面板仍是物化修订快照：选旧版本恢复时通过 `onRestoreHistory` 把文本替换成旧版本并发布为当前修订。
 - 打开中的笔记若绑定了编辑器（CM6 `yCollab`），远端更新直接作用于编辑器、由 Obsidian 自动保存而不写盘；未打开时直接写入本地文件。
 - 在线状态与多人光标：协同文档加载后，插件为每个文档创建 Yjs `Awareness`，绑定编辑器时把本地用户状态（设备短名 + 按设备取色）经加密 awareness 帧广播；同 vault 的其他设备合并后由 `yCollab` 显示协作者光标与名字，设置页显示当前在线设备数（含本机），解绑/关闭文件后光标消失。在线列表与光标帧只在 Hub 内存中转发，不落盘。

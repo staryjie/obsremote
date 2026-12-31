@@ -149,6 +149,17 @@ export default class ObsremotePlugin extends Plugin {
       },
     });
 
+    this.addCommand({
+      id: 'snapshot-current-file-crdt',
+      name: '生成当前笔记协同快照',
+      checkCallback: (checking) => {
+        const file = this.app.workspace.getActiveFile();
+        if (!file || !file.path.endsWith('.md')) return false;
+        if (!checking) void this.snapshotCrdtForPath(file.path);
+        return true;
+      },
+    });
+
     this.app.workspace.onLayoutReady(() => {
       this.registerEvent(
         this.app.workspace.on('file-menu', (menu, file) => {
@@ -249,6 +260,31 @@ export default class ObsremotePlugin extends Plugin {
     } catch (error) {
       this.lastError = describeError(error);
       new Notice(`obsremote: 重置协作文档失败：${this.lastError}`, 8000);
+      this.updateStatus();
+    }
+  }
+
+  /** 为当前协同笔记立即生成一份 Hub 协同快照（减少恢复到旧快照后的追赶量）。 */
+  async snapshotCrdtForPath(path: string): Promise<void> {
+    const coordinator = this.crdt;
+    if (!coordinator || !this.settings.crdtEnabled || !this.isUnlocked()) {
+      new Notice('obsremote: 协同编辑未开启或插件未解锁', 6000);
+      return;
+    }
+    try {
+      const fileId = await coordinator.fileIdForPath(path);
+      if (!fileId) {
+        new Notice('obsremote: 当前笔记未参与协同，无法生成快照', 6000);
+        return;
+      }
+      const ok = await coordinator.snapshotNow(fileId);
+      new Notice(
+        ok ? 'obsremote: 已生成协同快照' : 'obsremote: 当前笔记未参与协同，无法生成快照',
+        6000,
+      );
+    } catch (error) {
+      this.lastError = describeError(error);
+      new Notice(`obsremote: 生成协同快照失败：${this.lastError}`, 8000);
       this.updateStatus();
     }
   }

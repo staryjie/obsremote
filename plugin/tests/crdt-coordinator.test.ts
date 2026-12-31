@@ -556,6 +556,32 @@ describe('CrdtCoordinator（M8 §5）', () => {
     expect(snapshotText).toBe(big);
   });
 
+  it('手动快照：snapshotNow 立即上传完整状态并重置计数', async () => {
+    const d = await makeDevice();
+    d.io.put('notes/a.md', 'base');
+    track(d.engine, 'file-1', 'notes/a.md');
+    await d.coordinator.pullAll();
+    const first = d.hub.doc('file-1').snapshot!.snapshotId;
+
+    await d.coordinator.onLocalFileTextChange('file-1', 'notes/a.md', 'base\nmanual');
+    expect(d.hub.doc('file-1').snapshot!.snapshotId).toBe(first);
+    expect((await loadCrdtIndex(d.io, VAULT_DIR, VAULT_ID))!.files['file-1'].updatesSinceSnapshot).toBe(1);
+
+    const ok = await d.coordinator.snapshotNow('file-1');
+    expect(ok).toBe(true);
+    const doc = d.hub.doc('file-1');
+    expect(doc.snapshot!.snapshotId).not.toBe(first);
+    expect(doc.snapshot!.coveredSeq).toBe(doc.updates[doc.updates.length - 1].seq);
+    const index = await loadCrdtIndex(d.io, VAULT_DIR, VAULT_ID);
+    expect(index!.files['file-1']).toMatchObject({
+      snapshotId: doc.snapshot!.snapshotId,
+      coveredSeq: doc.snapshot!.coveredSeq,
+      updatesSinceSnapshot: 0,
+      bytesSinceSnapshot: 0,
+    });
+    expect(docText(newDocFromBytes(await plainOf(d, doc.snapshot!.blobId)))).toBe('base\nmanual');
+  });
+
   it('本地游标落后于最新快照（服务端已裁剪更新）时用最新快照补齐', async () => {
     const d = await makeDevice();
     d.io.put('notes/a.md', 'base');

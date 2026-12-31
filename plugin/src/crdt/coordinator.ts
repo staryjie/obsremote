@@ -836,6 +836,15 @@ export class CrdtCoordinator {
     const doc = this.docs.get(fileId);
     if (!entry || !doc) return;
     if (entry.updatesSinceSnapshot < SNAPSHOT_UPDATES && entry.bytesSinceSnapshot < SNAPSHOT_BYTES) return;
+    await this.writeSnapshot(fileId);
+  }
+
+  /** 写一份协同快照（自动阈值触发或手动命令调用）。 */
+  private async writeSnapshot(fileId: string): Promise<boolean> {
+    const index = await this.ensureIndex();
+    const entry = index.files[fileId];
+    const doc = this.docs.get(fileId);
+    if (!entry || !doc) return false;
     const snapshotPlain = encodeFullState(doc);
     const blobId = await blobIdFor(snapshotPlain, this.opts.subkeys.blobIdKey);
     const existing = await this.opts.api.headBlob(this.opts.vaultId, blobId);
@@ -863,7 +872,7 @@ export class CrdtCoordinator {
     } catch (error) {
       if (!isConflict(error)) {
         this.notify(`协同快照上传失败：${describe(error)}`);
-        return;
+        return false;
       }
     }
     entry.snapshotId = snapshotId;
@@ -871,6 +880,21 @@ export class CrdtCoordinator {
     entry.updatesSinceSnapshot = 0;
     entry.bytesSinceSnapshot = 0;
     await this.persistEntry(fileId);
+    return true;
+  }
+
+  /** 手动命令：立即把当前协同文档写成 Hub 快照（先拉齐远端更新），减少恢复到旧快照后的追赶量。 */
+  async snapshotNow(fileId: string): Promise<boolean> {
+    if (this.disposed || this.suspended.has(fileId)) return false;
+    await this.ensureIndex();
+    if (!this.isCrdtFile(fileId)) return false;
+    const tracked = await this.opts.engine.trackedFiles();
+    const path = tracked[fileId]?.path;
+    if (!path || !this.isEligiblePath(path)) return false;
+    const doc = await this.ensureDoc(fileId, path);
+    if (!doc) return false;
+    await this.pull(fileId);
+    return this.writeSnapshot(fileId);
   }
 
   /** 设置/维护：当前协同文件 index 快照（只读，供状态展示与测试）。 */
