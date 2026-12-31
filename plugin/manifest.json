@@ -1,7 +1,7 @@
 {
   "id": "obsremote",
   "name": "Obsidian Remote Sync",
-  "version": "0.0.13",
+  "version": "0.0.14",
   "minAppVersion": "1.8.7",
   "description": "自托管、端到端加密的 Obsidian vault 实时同步。",
   "author": "staryjie",
