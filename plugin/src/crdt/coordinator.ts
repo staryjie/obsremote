@@ -99,6 +99,8 @@ export class CrdtCoordinator {
   private readonly suspended = new Set<string>();
   private readonly pending = new Map<string, Uint8Array[]>();
   private readonly pendingUpdateIds = new Map<string, string>();
+  /** 每个文件当前在途/排队的上传链，保证同一文件的 uploadPending 串行执行 */
+  private readonly uploading = new Map<string, Promise<void>>();
   private readonly timers = new Map<string, Partial<Record<TimerKind, ReturnType<typeof setTimeout>>>>();
   private enabledOverride: boolean | null = null;
   private excludesOverride: string[] | null = null;
@@ -249,7 +251,12 @@ export class CrdtCoordinator {
   async applyLocalText(fileId: string, path: string, text: string): Promise<void> {
     const doc = await this.runtimeDoc(fileId, path);
     if (!doc) return;
-    if (docText(doc) === text) return;
+    if (docText(doc) === text) {
+      // 编辑器绑定时 yCollab 已经把改动写进 Y.Doc，磁盘文件只是它的镜像；
+      // 待上传 update 仍需发出去，否则远端永远收不到这次修改。
+      if ((this.pending.get(fileId) ?? []).length > 0) await this.flushPendingUpload(fileId);
+      return;
+    }
     applyTextChanges(doc, diffTextToOps(docText(doc), text), 'local');
     await this.flushPendingUpload(fileId);
   }
@@ -506,7 +513,15 @@ export class CrdtCoordinator {
     this.docs.set(fileId, doc);
     doc.on('update', (update: Uint8Array, origin: unknown) => {
       if (origin === REMOTE_ORIGIN) return;
-      this.enqueueUpdate(fileId, update);
+      // 本地文本 diff（applyLocalText / ensureDoc）由调用方随后显式 flush，这里只入队
+      if (origin === 'local') {
+        this.enqueueUpdate(fileId, update);
+        return;
+      }
+      // 编辑器绑定（yCollab）产生的 update：入队并安排上传
+      void Promise.resolve(this.noteLocalUpdate(fileId, update)).catch(() => {
+        // 失败已在 uploadPending 内 notify，这里只吞掉拒绝避免未处理的 Promise 拒绝
+      });
     });
   }
 
@@ -611,8 +626,19 @@ export class CrdtCoordinator {
     }
   }
 
-  /** 上传所有待上传 update（串行，按 file）。 */
+  /** 上传所有待上传 update（同一文件串行：排队到前一次上传之后再执行）。 */
   async uploadPending(fileId: string): Promise<void> {
+    const prev = this.uploading.get(fileId) ?? Promise.resolve();
+    const run = prev.catch(() => undefined).then(() => this.drainPending(fileId));
+    this.uploading.set(fileId, run);
+    try {
+      await run;
+    } finally {
+      if (this.uploading.get(fileId) === run) this.uploading.delete(fileId);
+    }
+  }
+
+  private async drainPending(fileId: string): Promise<void> {
     if (this.suspended.has(fileId)) return;
     const pending = this.pending.get(fileId);
     const doc = this.docs.get(fileId);

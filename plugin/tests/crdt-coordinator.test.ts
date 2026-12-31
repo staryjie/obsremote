@@ -309,6 +309,48 @@ describe('CrdtCoordinator（M8 §5）', () => {
     expect(doc.updates).toHaveLength(1);
   });
 
+  it('编辑器绑定改 Y.Doc 时本地 update 自动上传并同步到另一端', async () => {
+    const a = await makeDevice();
+    a.io.put('notes/a.md', 'base\nline2\nline3\n');
+    track(a.engine, 'file-1', 'notes/a.md');
+    await a.coordinator.pullAll();
+
+    const b = await makeDevice({ hub: a.hub, deviceId: 'dev-2' });
+    b.io.put('notes/a.md', 'base\nline2\nline3\n');
+    track(b.engine, 'file-1', 'notes/a.md');
+    await b.coordinator.pullAll();
+
+    // 模拟 yCollab 在编辑器里删除 line3：改动只进 Y.Doc，磁盘/文件事件尚未发生
+    const doc = await a.coordinator.bindFile('file-1', 'notes/a.md');
+    const ytext = doc!.getText('content');
+    ytext.delete(ytext.toString().indexOf('line3'), 'line3\n'.length);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(a.hub.doc('file-1').updates).toHaveLength(1);
+
+    await b.coordinator.onDocEvent('file-1');
+    expect(await b.coordinator.boundText('file-1')).toBe('base\nline2\n');
+    expect(b.io.text('notes/a.md')).toBe('base\nline2\n');
+  });
+
+  it('文件文本与 doc 一致但仍有待上传 update 时不会丢弃', async () => {
+    const d = await makeDevice();
+    d.io.put('notes/a.md', 'base');
+    track(d.engine, 'file-1', 'notes/a.md');
+    await d.coordinator.pullAll();
+
+    const doc = await d.coordinator.bindFile('file-1', 'notes/a.md');
+    d.hub.failNextUpdate = true;
+    doc!.getText('content').insert(4, ' edited');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(d.hub.doc('file-1').updates).toHaveLength(0);
+    expect(d.notices.some((n) => n.includes('协同更新上传失败'))).toBe(true);
+
+    // 编辑器保存后文件与 doc 文本一致（applyLocalText 走「相等」分支），pending 必须补发
+    await d.coordinator.onLocalFileTextChange('file-1', 'notes/a.md', 'base edited');
+    expect(d.hub.doc('file-1').updates).toHaveLength(1);
+    expect(await d.coordinator.boundText('file-1')).toBe('base edited');
+  });
+
   it('第二设备加入：下载快照与 updates，本地离线文本差异转成 update', async () => {
     const a = await makeDevice();
     a.io.put('notes/a.md', 'base');
