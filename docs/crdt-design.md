@@ -259,7 +259,7 @@ ALTER TABLE events ADD COLUMN update_id TEXT;
 - 二进制文件、非 `.md` 文件不参与 CRDT；协同关闭时回到 M4 的文件级冲突合并（可能产生冲突副本）。
 - 外部工具修改按行级 diff 转 update（`node-diff3 diffIndices`），粒度到行/字符区间，不保留工具级编辑轨迹；大文件 diff 的耗时与 `Y.Text` 单事务应用的内存需在验收中观察。
 - 乱序/损坏 update 会使该文件停止收敛（Yjs 依赖因果链，不跳过）：可用命令 `obsremote: 从最新快照重置当前笔记协同`（`CrdtCoordinator.resetFromSnapshot`）丢弃本地协作文档与未上传的 update，用 Hub 最新快照 + 后续 updates 重建（要求该文件已有 Hub 快照；远端已删除而暂停的文件不支持），或关闭该文件的协同。
-- 不做多端光标/在线状态（awareness 网络广播）、多用户协同（vault 仍单用户）、移动端 UI 验证（`isDesktopOnly` 仍为 true，后续移动端里程碑再处理）。
+- 不做多端光标/在线状态（awareness 网络广播）、多用户协同（vault 仍单用户）、移动端 UI 验证（`isDesktopOnly` 已于 0.0.6 放开，移动端可加载插件，未系统验证）。
 - 编辑器绑定若与 Obsidian 的 CM6 版本不兼容，按 D2 备选方案退化（需额外实现与验收）。
 
 ## 8. 决策点（均带推荐）
