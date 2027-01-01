@@ -51,6 +51,8 @@ export default class ObsremotePlugin extends Plugin {
   private crdtRefreshInFlight = false;
   private statusReportTimer: ReturnType<typeof setInterval> | null = null;
   private reportingStatus = false;
+  /** 应用进入后台的时刻；回到前台时据此判断是否需要强制重连。 */
+  private hiddenAt: number | null = null;
 
   async onload(): Promise<void> {
     await this.loadSettings();
@@ -61,6 +63,20 @@ export default class ObsremotePlugin extends Plugin {
       void this.onStatusClick();
     });
     this.updateStatus();
+
+    // 移动端（iOS）应用挂起后事件通道/定时器都会失效：回到前台或网络恢复时主动重连
+    this.registerDomEvent(document, 'visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        this.hiddenAt = Date.now();
+        return;
+      }
+      const awayMs = this.hiddenAt === null ? 0 : Date.now() - this.hiddenAt;
+      this.hiddenAt = null;
+      this.onAppResumed(awayMs);
+    });
+    this.registerDomEvent(window, 'online', () => {
+      this.onAppResumed(0);
+    });
 
     this.settingTab = new ObsremoteSettingTab(this.app, this);
     this.addSettingTab(this.settingTab);
@@ -813,6 +829,22 @@ export default class ObsremotePlugin extends Plugin {
   private handlePresence(devices: string[]): void {
     this.presenceCount = devices.length;
     this.crdt?.resendAwareness();
+    this.refreshSettings();
+  }
+
+  /** 回到前台或网络恢复：立刻重建事件通道（触发 hello → 游标落后即对账），并刷新状态。 */
+  private onAppResumed(awayMs: number): void {
+    if (!this.isUnlocked() || !this.settings.autoSyncEnabled) return;
+    if (this.socket) {
+      // 短暂切窗且连接正常时不打断；挂起超过 3 秒或连接已断开时强制重连
+      if (this.wsState !== 'connected' || awayMs >= 3000) this.socket.reconnectNow();
+    } else {
+      this.startAutoSync();
+    }
+    this.editorBinding?.refreshAll();
+    this.crdt?.resendAwareness();
+    void this.reportDeviceStatus();
+    this.updateStatus();
     this.refreshSettings();
   }
 

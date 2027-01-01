@@ -244,6 +244,55 @@ describe('HubEventSocket', () => {
     expect(states[states.length - 1].retryInMs).toBe(1000);
   });
 
+  it('reconnectNow reconnects immediately and resets the backoff', async () => {
+    const { socket, states } = setup();
+    socket.start();
+    await flush();
+    const first = FakeWebSocket.instances[0];
+    first.emitOpen();
+    first.emitClose();
+    expect(states[states.length - 1]).toMatchObject({ state: 'reconnecting', retryInMs: 1000 });
+
+    socket.reconnectNow();
+    await flush();
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    expect(FakeWebSocket.instances[1].url).toContain('ticket=tk2');
+    expect(states[states.length - 1]).toMatchObject({ state: 'connecting' });
+
+    const second = FakeWebSocket.instances[1];
+    second.emitOpen();
+    second.emitClose();
+    expect(states[states.length - 1]).toMatchObject({ state: 'reconnecting', retryInMs: 1000 });
+  });
+
+  it('reconnectNow replaces a socket that still looks connected without scheduling a second reconnect', async () => {
+    const { socket, states } = setup();
+    socket.start();
+    await flush();
+    const first = FakeWebSocket.instances[0];
+    first.emitOpen();
+
+    socket.reconnectNow();
+    await flush();
+    expect(first.closeCalls).toBe(1);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(120_000);
+    await flush();
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    expect(states[states.length - 1].state).toBe('connecting');
+  });
+
+  it('reconnectNow does nothing after stop', async () => {
+    const { socket } = setup();
+    socket.start();
+    await flush();
+    socket.stop();
+    socket.reconnectNow();
+    await vi.advanceTimersByTimeAsync(120_000);
+    await flush();
+    expect(FakeWebSocket.instances).toHaveLength(1);
+  });
+
   it('stop() closes the socket and never reconnects', async () => {
     const { socket, states } = setup();
     socket.start();

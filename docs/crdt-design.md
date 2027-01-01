@@ -273,7 +273,7 @@ ALTER TABLE events ADD COLUMN update_id TEXT;
 - 二进制文件、非 `.md` 文件不参与 CRDT；协同关闭时回到 M4 的文件级冲突合并（可能产生冲突副本）。
 - 外部工具修改按行级 diff 转 update（`node-diff3 diffIndices`），粒度到行/字符区间，不保留工具级编辑轨迹。大文件基准（2027-01-01，`plugin/bench/`，`npm run bench:crdt`）：16 MiB 时 tail-append / middle-insert / delete-half / scattered-edit(10 处) 的 diff 约 36–223 ms、apply ≤5 ms；整文重写（每行一个 change，共约 24.7 万个）的 apply 在加保护前需 68.8 s（Yjs 每次 insert/delete 按索引定位并 `splice` struct 数组，O(changes × 文本长度)），现 `applyTextChanges` 在「变更数 × 文本长度」超过 5e9 时退化为整文替换（16 MiB 时 apply 约 105 ms，但 update 体积 21.6 MB、稳定堆 +40 MB，且该次编辑失去细粒度合并）。
 - 乱序/损坏 update 会使该文件停止收敛（Yjs 依赖因果链，不跳过）：可用命令 `obsremote: 从最新快照重置当前笔记协同`（`CrdtCoordinator.resetFromSnapshot`）丢弃本地协作文档与未上传的 update，用 Hub 最新快照 + 后续 updates 重建（要求该文件已有 Hub 快照；远端已删除而暂停的文件不支持），或关闭该文件的协同。
-- 在线状态/多人光标是「尽力而为」的展示：在线设备列表与 awareness 只存在 Hub 进程内存（重启即清空），经 WS 广播给同一 vault 的其他连接；光标的本地状态在编辑器绑定时产生，解绑/关闭文件后移除；断线期间状态不保留。多用户协同仍不做（vault 仍是单用户），移动端 UI 未系统验证（`isDesktopOnly` 已于 0.0.6 放开）。
+- 在线状态/多人光标是「尽力而为」的展示：在线设备列表与 awareness 只存在 Hub 进程内存（重启即清空），经 WS 广播给同一 vault 的其他连接；光标的本地状态在编辑器绑定时产生，解绑/关闭文件后移除；断线期间状态不保留。多用户协同仍不做（vault 仍是单用户），移动端已做基础适配（0.0.24 起应用回到前台或网络恢复时主动重连事件通道并触发对账），系统验证进行中（`isDesktopOnly` 已于 0.0.6 放开）。
 - 编辑器绑定对 Obsidian/CM6 API 做运行时能力检测与失败保护（`crdt/cm6Support.ts` + `editorBinding.ts`）：缺少所需 API（`EditorView`、`ViewPlugin.fromClass`、`Compartment`、`Transaction.addToHistory`、`editorInfoField`、`yCollab`）时不注册编辑器扩展；挂载/对齐/yCollab 配置抛错时解绑并降级为文件同步（协调器物化写盘），设置页显示原因、每个路径只提示一次；自研极简绑定（D2 备选）仍属未做的退路。
 
 ## 8. 决策点（均带推荐）

@@ -145,6 +145,26 @@ export class HubEventSocket {
     this.handlers.onStateChange('idle');
   }
 
+  /**
+   * 应用从后台回到前台或网络恢复时调用：丢弃退避等待与旧连接，立刻重新建连。
+   * 移动端（iOS）挂起后原 WebSocket 可能已失效但不会及时触发 onclose，需要上层主动触发。
+   */
+  reconnectNow(): void {
+    if (this.stopped) return;
+    this.clearTimers();
+    const socket = this.socket;
+    this.socket = null;
+    if (socket) {
+      try {
+        socket.close();
+      } catch {
+        // 已经关闭或尚未建立
+      }
+    }
+    this.attempt = 0;
+    void this.connect();
+  }
+
   /** 发送一条 awareness 密文帧；未连接时忽略（重连后会由协调器重发当前在线状态）。 */
   sendAwareness(fileId: string, payload: Uint8Array): void {
     const socket = this.socket;

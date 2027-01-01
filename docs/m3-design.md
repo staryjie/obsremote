@@ -231,7 +231,7 @@ export class SyncScheduler {
 - 分块上传仍未实现（单 blob）；大文件一次上传。（后续 CDC 分块已实现，见 [docs/cdc-design.md](./cdc-design.md)。）
 - 事件触发后做的是**状态驱动全量对账**（listFiles + 按需拉 manifest），不是按事件逐条增量下载；流量/耗时优化留待后续。
 - Hub 单实例（WS ticket 在内存）；多实例部署需外部 ticket 存储，不在 M3。
-- 移动端未验证（理论上 Obsidian 移动端 WebSocket 可用）。
+- 移动端：0.0.24 起做了基础适配（回到前台/网络恢复时主动重连事件通道并触发对账）；系统验证进行中。
 - 自动同步只在解锁后生效（VDK 不落盘）。
 
 ## 6. 实现拆分（每步测试/构建全绿再提交，squash 合 develop）
