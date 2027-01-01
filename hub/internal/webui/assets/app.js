@@ -110,6 +110,28 @@ function copyButton(text, label = '复制') {
   }, label);
 }
 
+/** 状态：小圆点 + 文字，避免满屏彩色胶囊。 */
+function stateDot(text, tone = 'muted') {
+  return h('span', { class: 'state ' + tone }, h('span', { class: 'dot' }), text);
+}
+
+/** 结果区：label 小字 + 等宽数值，按网格排开。 */
+function resultGrid(el, fields) {
+  el.replaceChildren(...fields.map(([label, value]) => h('div', { class: 'result-item' },
+    h('span', { class: 'result-label', text: label }),
+    h('span', { class: 'result-value', text: String(value) }),
+  )));
+  el.classList.add('result-grid');
+  el.hidden = false;
+}
+
+/** 空态：连表格外框一起隐藏，避免留下一条空边框线。 */
+function setTableEmpty(table, empty) {
+  table.hidden = empty;
+  const wrap = table.closest('.table-wrap');
+  if (wrap) wrap.hidden = empty;
+}
+
 // ---------- API ----------
 
 class ApiError extends Error {
@@ -288,15 +310,21 @@ async function enterApp() {
 
 // ---------- 状态与标签 ----------
 
-async function loadStatus() {
-  const st = await api('GET', '/status');
+function applyStatus(st) {
   state.status = st;
   $('#app-version').textContent = st.version || '';
-  $('#stat-vaults').textContent = `vaults ${st.counts.vaults}`;
-  $('#stat-keyed').textContent = `已设密钥 ${st.counts.keyedVaults}`;
-  $('#stat-devices').textContent = `活跃设备 ${st.counts.activeDevices}`;
-  $('#stat-online').textContent = `在线设备 ${st.counts.onlineDevices ?? 0}`;
-  $('#stat-pending').textContent = `待用配对码 ${st.counts.pendingPairings}`;
+  const c = st.counts || {};
+  const online = c.onlineDevices ?? 0;
+  $('#stat-vaults').textContent = String(c.vaults ?? 0);
+  $('#stat-keyed').textContent = String(c.keyedVaults ?? 0);
+  $('#stat-devices').textContent = String(c.activeDevices ?? 0);
+  $('#stat-online').textContent = String(online);
+  $('#stat-online-item').classList.toggle('live', online > 0);
+  $('#stat-pending').textContent = String(c.pendingPairings ?? 0);
+}
+
+async function loadStatus() {
+  applyStatus(await api('GET', '/status'));
 }
 
 function switchTab(name) {
@@ -342,7 +370,7 @@ async function loadVaults() {
 function syncVaultFilters() {
   for (const select of [$('#pairings-filter'), $('#devices-filter')]) {
     const current = select.value;
-    select.replaceChildren(h('option', { value: '' }, '全部 vaults'));
+    select.replaceChildren(h('option', { value: '' }, '全部 Vault'));
     for (const v of state.vaults) {
       select.append(h('option', { value: v.vaultId, title: v.vaultId }, vaultLabel(v)));
     }
@@ -355,37 +383,64 @@ function renderVaults() {
   const tbody = $('#vaults-table tbody');
   tbody.replaceChildren();
   const empty = state.vaults.length === 0;
-  table.hidden = empty;
+  setTableEmpty(table, empty);
   $('#vaults-empty').hidden = !empty;
 
   for (const v of state.vaults) {
+    const pending = v.pendingDevices ?? 0;
     tbody.append(h('tr', {},
       h('td', {},
         v.name ? h('div', { class: 'vault-name', text: v.name }) : null,
-        h('span', { class: 'mono', title: v.vaultId }, shortId(v.vaultId), ' ', copyButton(v.vaultId)),
+        h('div', { class: 'cell-sub' },
+          h('span', { class: 'mono', title: v.vaultId }, shortId(v.vaultId)), ' ',
+          copyButton(v.vaultId)),
+        h('div', { class: 'cell-sub', text: '创建 ' + fmtTime(v.createdAt) }),
       ),
-      h('td', { text: fmtTime(v.createdAt) }),
-      h('td', {}, h('span', { class: 'badge ' + (v.keySet ? 'ok' : 'warn') }, v.keySet ? '已设置' : '未设置')),
       h('td', {},
-        h('span', { text: `${v.activeDevices}/${v.devices}` }),
+        h('div', { class: 'state-list' },
+          stateDot(v.keySet ? '密钥已设' : '密钥未设', v.keySet ? 'ok' : 'warn'),
+          stateDot(v.crdtEnabled ? '协同开' : '协同关', v.crdtEnabled ? 'ok' : 'muted'),
+        ),
+      ),
+      h('td', {},
+        h('span', { class: 'mono', text: `${v.activeDevices}/${v.devices}` }),
         h('div', { class: 'cell-sub', text: `在线 ${v.onlineDevices ?? 0}` }),
       ),
       h('td', {},
-        h('span', { class: 'badge ' + ((v.pendingDevices ?? 0) > 0 ? 'warn' : 'ok') }, (v.pendingDevices ?? 0) > 0 ? `待同步 ${v.pendingDevices}` : '已同步'),
-        ' ',
-        h('span', { class: 'badge ' + (v.crdtEnabled ? 'ok' : 'muted') }, v.crdtEnabled ? '协同开' : '协同关'),
+        stateDot(pending > 0 ? `待同步 ${pending}` : '已同步', pending > 0 ? 'warn' : 'ok'),
         h('div', { class: 'cell-sub', title: '最近活动时间', text: `最近活动 ${fmtTime(v.lastActivityAt)}` }),
         h('div', { class: 'cell-sub', text: `密文 ${fmtBytes(v.blobBytes)} · 文件 ${v.files ?? 0}` }),
       ),
-      h('td', { text: String(v.pendingPairings) }),
-      h('td', { class: 'ops' },
-        h('button', { type: 'button', onclick: () => openVaultStatus(v.vaultId, v) }, '状态'),
-        h('button', { type: 'button', onclick: () => createPairing(v.vaultId) }, '生成配对码'),
-        h('button', { type: 'button', onclick: () => renameVaultModal(v) }, '改名'),
-        h('button', { type: 'button', class: 'danger', onclick: () => confirmDeleteVault(v) }, '删除'),
+      h('td', {}, h('span', { class: 'mono', text: String(v.pendingPairings) })),
+      h('td', {},
+        h('div', { class: 'ops' },
+          h('button', { type: 'button', onclick: () => openVaultStatus(v.vaultId, v) }, '状态'),
+          h('button', { type: 'button', onclick: () => createPairing(v.vaultId) }, '生成配对码'),
+          h('button', { type: 'button', onclick: () => openVaultActions(v) }, '操作'),
+        ),
       ),
     ));
   }
+}
+
+/** 操作弹层：把低频操作收进一张列表，避免每行 4-5 个按钮。 */
+function openActionSheet(title, items) {
+  openModal(title, [
+    h('div', { class: 'sheet-list' }, ...items.map((item) => h('button', {
+      type: 'button',
+      class: item.danger ? 'danger' : '',
+      onclick: () => { closeModal(); item.onClick(); },
+    }, item.label))),
+  ], [
+    h('button', { type: 'button', onclick: closeModal }, '取消'),
+  ]);
+}
+
+function openVaultActions(vault) {
+  openActionSheet('Vault 操作 · ' + vaultLabel(vault), [
+    { label: '修改名称', onClick: () => renameVaultModal(vault) },
+    { label: '删除 vault', danger: true, onClick: () => confirmDeleteVault(vault) },
+  ]);
 }
 
 function newVaultModal() {
@@ -525,18 +580,23 @@ function renderPairings() {
   const tbody = $('#pairings-table tbody');
   tbody.replaceChildren();
   const empty = state.pairings.length === 0;
-  table.hidden = empty;
+  setTableEmpty(table, empty);
   $('#pairings-empty').hidden = !empty;
 
   for (const p of state.pairings) {
-    const badge = p.status === 'active' ? 'ok' : p.status === 'used' ? 'muted' : 'warn';
+    const status = p.status === 'active'
+      ? { text: '有效', tone: 'ok' }
+      : p.status === 'used'
+        ? { text: '已使用', tone: 'muted' }
+        : { text: '已过期', tone: 'warn' };
     tbody.append(h('tr', {},
       h('td', { class: 'mono', text: p.id }),
       h('td', { title: p.vaultId }, vaultLabelById(p.vaultId)),
       h('td', { text: fmtTime(p.createdAt) }),
-      h('td', { text: fmtTime(p.expiresAt) }),
-      h('td', { text: p.usedAt ? fmtTime(p.usedAt) : '—' }),
-      h('td', {}, h('span', { class: 'badge ' + badge }, p.status)),
+      h('td', {},
+        stateDot(status.text, status.tone),
+        h('div', { class: 'cell-sub', text: p.usedAt ? '使用于 ' + fmtTime(p.usedAt) : '过期时间 ' + fmtTime(p.expiresAt) }),
+      ),
     ));
   }
 }
@@ -556,47 +616,53 @@ function renderDevices() {
   const tbody = $('#devices-table tbody');
   tbody.replaceChildren();
   const empty = state.devices.length === 0;
-  table.hidden = empty;
+  setTableEmpty(table, empty);
   $('#devices-empty').hidden = !empty;
 
-  const statusClass = { active: 'ok', disabled: 'warn', expired: 'warn', revoked: 'muted' };
-  const statusText = { active: '正常', disabled: '已禁用', expired: '已过期', revoked: '已吊销' };
   for (const d of state.devices) {
-    const ops = h('td', { class: 'ops' });
-    if (d.status === 'active') {
-      ops.append(h('button', { type: 'button', onclick: () => confirmDisableDevice(d) }, '禁用'));
-    }
-    if (d.status === 'disabled') {
-      ops.append(h('button', { type: 'button', onclick: () => confirmEnableDevice(d) }, '启用'));
-    }
-    if (d.status === 'active' || d.status === 'disabled' || d.status === 'expired') {
-      ops.append(h('button', { type: 'button', onclick: () => confirmRenewDevice(d) }, '续期'));
-    }
-    if (d.status === 'active' || d.status === 'disabled') {
-      ops.append(h('button', { type: 'button', class: 'danger', onclick: () => confirmRevokeDevice(d) }, '吊销'));
-    }
-    ops.append(h('button', { type: 'button', class: 'danger', onclick: () => confirmDeleteDevice(d) }, '删除'));
+    const renew = d.status === 'active' || d.status === 'disabled' || d.status === 'expired';
     tbody.append(h('tr', {},
       h('td', {},
         d.name ? h('div', { class: 'vault-name', text: d.name }) : null,
-        h('span', { class: 'mono', title: d.deviceId }, shortId(d.deviceId), ' ', copyButton(d.deviceId)),
+        h('div', { class: 'cell-sub' },
+          h('span', { class: 'mono', title: d.deviceId }, shortId(d.deviceId)), ' ',
+          copyButton(d.deviceId)),
+        h('div', { class: 'cell-sub', text: [d.platform || '未知平台', d.appVersion].filter(Boolean).join(' · ') }),
       ),
       h('td', { title: d.vaultId }, vaultLabelById(d.vaultId)),
       h('td', {},
-        h('span', { text: d.platform || '—' }),
-        d.appVersion ? h('div', { class: 'cell-sub', text: d.appVersion }) : null,
+        stateDot(DEVICE_STATUS_TEXT[d.status] || d.status, DEVICE_STATUS_TONE[d.status] || 'warn'),
+        h('div', { class: 'cell-sub' }, stateDot(d.online ? '在线' : '离线', d.online ? 'ok' : 'muted')),
+        d.disabledAt ? h('div', { class: 'cell-sub', text: '禁用 ' + fmtTime(d.disabledAt) }) : null,
       ),
-      h('td', {}, d.online ? h('span', { class: 'badge ok' }, '在线') : h('span', { class: 'badge muted' }, '离线')),
-      h('td', {}, syncBadge(d), h('div', { class: 'cell-sub', text: `cursor ${d.cursorSeq ?? 0}` })),
-      h('td', { text: d.lastSeenAt ? fmtTime(d.lastSeenAt) : '—' }),
+      h('td', {}, syncBadge(d), h('div', { class: 'cell-sub mono', text: `cursor ${d.cursorSeq ?? 0}` })),
       h('td', { text: d.expiresAt ? fmtTime(d.expiresAt) : '永不过期' }),
+      h('td', { text: d.lastSeenAt ? fmtTime(d.lastSeenAt) : '—' }),
       h('td', {},
-        h('span', { class: 'badge ' + (statusClass[d.status] || 'warn') }, statusText[d.status] || d.status),
-        d.disabledAt ? h('div', { class: 'cell-sub', text: fmtTime(d.disabledAt) }) : null,
+        h('div', { class: 'ops' },
+          renew ? h('button', { type: 'button', onclick: () => confirmRenewDevice(d) }, '续期') : null,
+          h('button', { type: 'button', onclick: () => openDeviceActions(d) }, '操作'),
+        ),
       ),
-      ops,
     ));
   }
+}
+
+const DEVICE_STATUS_TEXT = { active: '正常', disabled: '已禁用', expired: '已过期', revoked: '已吊销' };
+const DEVICE_STATUS_TONE = { active: 'ok', disabled: 'warn', expired: 'warn', revoked: 'muted' };
+
+function openDeviceActions(device) {
+  const items = [];
+  if (device.status === 'active') items.push({ label: '禁用', onClick: () => confirmDisableDevice(device) });
+  if (device.status === 'disabled') items.push({ label: '启用', onClick: () => confirmEnableDevice(device) });
+  if (device.status === 'active' || device.status === 'disabled' || device.status === 'expired') {
+    items.push({ label: '续期', onClick: () => confirmRenewDevice(device) });
+  }
+  if (device.status === 'active' || device.status === 'disabled') {
+    items.push({ label: '吊销', danger: true, onClick: () => confirmRevokeDevice(device) });
+  }
+  items.push({ label: '删除设备', danger: true, onClick: () => confirmDeleteDevice(device) });
+  openActionSheet('设备操作 · ' + deviceLabel(device), items);
 }
 
 function deviceLabel(device) {
@@ -759,7 +825,7 @@ function renderBackups() {
   const tbody = $('#backups-table tbody');
   tbody.replaceChildren();
   const empty = state.backups.length === 0;
-  table.hidden = empty;
+  setTableEmpty(table, empty);
   $('#backups-empty').hidden = !empty;
 
   for (const b of state.backups) {
@@ -767,9 +833,11 @@ function renderBackups() {
       h('td', { class: 'mono', text: b.name }),
       h('td', { text: fmtBytes(b.sizeBytes) }),
       h('td', { text: fmtTime(b.createdAt) }),
-      h('td', { class: 'actions' },
-        h('a', { href: '/admin/api/backups/' + encodeURIComponent(b.name), download: b.name }, '下载'),
-        h('button', { type: 'button', onclick: () => restoreBackupModal(b) }, '恢复'),
+      h('td', {},
+        h('div', { class: 'ops' },
+          h('a', { class: 'button', href: '/admin/api/backups/' + encodeURIComponent(b.name), download: b.name }, '下载'),
+          h('button', { type: 'button', onclick: () => restoreBackupModal(b) }, '恢复'),
+        ),
       ),
     ));
   }
@@ -784,31 +852,28 @@ function renderRestoreStatus() {
     const p = restore.pending;
     box.hidden = false;
     box.append(h('div', {},
-      h('strong', {}, '待恢复：'),
-      h('span', { class: 'mono', text: p.backup }),
-      `（登记于 ${fmtTime(p.requestedAt)}，Hub 正在自动重启执行）`,
-      ' ',
-      h('button', { type: 'button', onclick: cancelRestore }, '取消待恢复'),
+      h('div', { class: 'state-list' },
+        stateDot('待恢复', 'warn'),
+        h('span', { class: 'mono', text: p.backup }),
+        h('span', { class: 'muted', text: `登记于 ${fmtTime(p.requestedAt)}，Hub 正在自动重启执行` }),
+      ),
+      h('div', { class: 'cell-sub' }, h('button', { type: 'button', onclick: cancelRestore }, '取消待恢复')),
     ));
   }
   if (restore.last) {
     const last = restore.last;
     box.hidden = false;
-    const line = h('div', {},
-      h('strong', {}, '上次恢复：'),
-      h('span', { class: 'badge ' + (last.ok ? 'ok' : 'warn'), text: last.ok ? '成功' : '失败' }),
-      ' ',
-      h('span', { class: 'mono', text: last.backup }),
-      `（${fmtTime(last.appliedAt)}）`,
-    );
-    if (last.ok && last.summary) {
-      const s = last.summary;
-      line.append(h('div', { class: 'cell-sub', text: `文件 ${s.restoredFiles} · 数据 ${fmtBytes(s.totalBytes)} · schema ${s.schemaVersion} · 旧数据保留：${s.previousDb || '—'} / ${s.previousBlobs || '—'}` }));
-    }
-    if (!last.ok && last.error) {
-      line.append(h('div', { class: 'cell-sub', text: '错误：' + last.error }));
-    }
-    box.append(line);
+    box.append(h('div', {},
+      h('div', { class: 'state-list' },
+        stateDot(last.ok ? '上次恢复成功' : '上次恢复失败', last.ok ? 'ok' : 'danger'),
+        h('span', { class: 'mono', text: last.backup }),
+        h('span', { class: 'muted', text: `（${fmtTime(last.appliedAt)}）` }),
+      ),
+      last.ok && last.summary
+        ? h('div', { class: 'cell-sub', text: `文件 ${last.summary.restoredFiles} · 数据 ${fmtBytes(last.summary.totalBytes)} · schema ${last.summary.schemaVersion} · 旧数据保留：${last.summary.previousDb || '—'} / ${last.summary.previousBlobs || '—'}` })
+        : null,
+      !last.ok && last.error ? h('div', { class: 'cell-sub', text: '错误：' + last.error }) : null,
+    ));
   }
 }
 
@@ -894,8 +959,7 @@ async function runGC() {
       ['文档更新', res.docUpdates], ['文档快照', res.docSnapshots],
       ['删除密文件', res.blobFilesDeleted], ['删除失败', res.blobFileErrors],
     ];
-    $('#gc-result').replaceChildren(...fields.map(([label, value]) => h('div', { text: `${label}: ${value}` })));
-    $('#gc-result').hidden = false;
+    resultGrid($('#gc-result'), fields);
     toast('GC 完成');
     await loadStatus();
   } catch (err) { handleError(err); } finally { button.disabled = false; }
@@ -911,8 +975,7 @@ async function pruneBlobFiles() {
       ['孤立残留文件', res.orphanFiles], ['已删除', res.deleted],
       ['释放空间', fmtBytes(res.deletedBytes)], ['删除失败', res.failed],
     ];
-    $('#prune-result').replaceChildren(...fields.map(([label, value]) => h('div', { text: `${label}: ${value}` })));
-    $('#prune-result').hidden = false;
+    resultGrid($('#prune-result'), fields);
     toast(res.orphanFiles === 0 ? '没有残留密文需要清理' : '残留密文清理完成');
     await loadStatus();
   } catch (err) { handleError(err); } finally { button.disabled = false; }
@@ -936,14 +999,14 @@ function statCard(label, value) {
 function syncBadge(dev) {
   if (dev.status !== 'active') {
     const text = dev.status === 'revoked' ? '已吊销' : dev.status === 'disabled' ? '已禁用' : '已过期';
-    return h('span', { class: 'badge muted' }, text);
+    return stateDot(text, dev.status === 'expired' ? 'warn' : 'muted');
   }
-  if (!dev.reportedAt) return h('span', { class: 'badge muted' }, '未上报');
+  if (!dev.reportedAt) return stateDot('未上报', 'muted');
   const parts = [];
   if ((dev.lag ?? 0) > 0) parts.push(`落后 ${dev.lag} 条`);
   if ((dev.pendingUploads ?? 0) > 0) parts.push(`待上传 ${dev.pendingUploads}`);
-  if (parts.length === 0) return h('span', { class: 'badge ok' }, '已同步');
-  return h('span', { class: 'badge warn' }, parts.join(' · '));
+  if (parts.length === 0) return stateDot('已同步', 'ok');
+  return stateDot(parts.join(' · '), 'warn');
 }
 
 function buildVaultStatusBody(data) {
@@ -955,13 +1018,10 @@ function buildVaultStatusBody(data) {
 
   body.push(h('div', { class: 'status-head' },
     h('span', { class: 'mono break', text: vault.vaultId || '' }),
-    ' ',
     copyButton(vault.vaultId || ''),
-    ' ',
-    h('span', { class: 'badge ' + (vault.crdtEnabled ? 'ok' : 'muted') }, vault.crdtEnabled ? '协同开' : '协同关'),
-    ' ',
-    h('span', { class: 'badge ' + ((stats.pendingDevices ?? 0) > 0 ? 'warn' : 'ok') },
-      (stats.pendingDevices ?? 0) > 0 ? `待同步设备 ${stats.pendingDevices}` : '全部已同步'),
+    stateDot(vault.crdtEnabled ? '协同开' : '协同关', vault.crdtEnabled ? 'ok' : 'muted'),
+    stateDot((stats.pendingDevices ?? 0) > 0 ? `待同步设备 ${stats.pendingDevices}` : '全部已同步',
+      (stats.pendingDevices ?? 0) > 0 ? 'warn' : 'ok'),
   ));
 
   body.push(h('div', { class: 'stat-grid' },
@@ -985,14 +1045,15 @@ function buildVaultStatusBody(data) {
       tbody.append(h('tr', {},
         h('td', {},
           dev.name ? h('div', { class: 'vault-name', text: dev.name }) : null,
-          h('span', { class: 'mono', title: dev.deviceId }, shortId(dev.deviceId)),
+          h('div', { class: 'cell-sub mono' }, shortId(dev.deviceId)),
         ),
         h('td', {},
-          h('span', { class: 'badge ' + (dev.online ? 'ok' : 'muted') }, dev.online ? '在线' : '离线'),
-          ' ',
-          h('span', { class: 'badge ' + (dev.status === 'active' ? 'ok' : 'warn') }, dev.status),
+          h('div', { class: 'state-list' },
+            stateDot(dev.online ? '在线' : '离线', dev.online ? 'ok' : 'muted'),
+            stateDot(DEVICE_STATUS_TEXT[dev.status] || dev.status, DEVICE_STATUS_TONE[dev.status] || 'warn'),
+          ),
         ),
-        h('td', {}, syncBadge(dev), h('div', { class: 'cell-sub', text: `cursor ${dev.cursorSeq ?? 0}` })),
+        h('td', {}, syncBadge(dev), h('div', { class: 'cell-sub mono', text: `cursor ${dev.cursorSeq ?? 0}` })),
         h('td', { text: dev.lastSyncAt ? fmtTime(dev.lastSyncAt) : (dev.reportedAt ? fmtTime(dev.reportedAt) : '未上报') }),
         h('td', { class: 'mono break', title: dev.lastError || '' }, dev.lastError || '—'),
       ));
@@ -1085,15 +1146,9 @@ async function boot() {
     if (res.status === 401) { showLogin(); return; }
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const st = await res.json();
-    state.status = st;
     showApp();
     connectLive();
-    $('#app-version').textContent = st.version || '';
-    $('#stat-vaults').textContent = `vaults ${st.counts.vaults}`;
-    $('#stat-keyed').textContent = `已设密钥 ${st.counts.keyedVaults}`;
-    $('#stat-devices').textContent = `活跃设备 ${st.counts.activeDevices}`;
-    $('#stat-online').textContent = `在线设备 ${st.counts.onlineDevices ?? 0}`;
-    $('#stat-pending').textContent = `待用配对码 ${st.counts.pendingPairings}`;
+    applyStatus(st);
     switchTab('vaults');
   } catch {
     showLogin('无法连接到 Hub，请刷新重试');

@@ -8,51 +8,57 @@
 </head>
 <body>
   <main id="login-view" class="login" hidden>
-    <section class="card login-card">
-      <h1>obsremote</h1>
-      <p class="muted">Hub 管理控制台</p>
+    <section class="login-card">
+      <div class="login-head">
+        <h1>obsremote</h1>
+        <p class="login-sub">Obsidian 局域网同步 Hub · 管理控制台</p>
+      </div>
       <form id="login-form" autocomplete="off">
         <label for="login-token">管理令牌</label>
-        <input id="login-token" name="token" type="password" autocomplete="current-password" required>
+        <input id="login-token" name="token" type="password" autocomplete="current-password" spellcheck="false" autocapitalize="off" enterkeyhint="done" placeholder="输入管理令牌" required>
+        <p class="login-hint">令牌来自 Hub 配置的 admin.token（环境变量 OBSREMOTE_ADMIN_TOKEN）。</p>
         <p id="login-error" class="error" role="alert" hidden></p>
-        <button class="primary" type="submit">进入</button>
+        <button class="primary" type="submit">登录</button>
       </form>
+      <p class="login-foot">仅限局域网访问 · 登录状态保存在此浏览器</p>
     </section>
   </main>
 
-  <div id="app-view" hidden>
-    <header class="topbar">
-      <div class="brand"><strong>obsremote</strong> 管理 <span id="app-version" class="chip"></span></div>
-      <div class="top-actions">
-        <button id="btn-refresh" type="button">刷新</button>
-        <button id="btn-logout" type="button">退出登录</button>
-      </div>
-    </header>
-    <div class="layout">
-      <section class="status" aria-live="polite">
-        <span class="chip" id="stat-vaults">vaults 0</span>
-        <span class="chip" id="stat-keyed">已设密钥 0</span>
-        <span class="chip" id="stat-devices">活跃设备 0</span>
-        <span class="chip" id="stat-online">在线设备 0</span>
-        <span class="chip" id="stat-pending">待用配对码 0</span>
-      </section>
+  <div id="app-view" class="shell" hidden>
+    <aside class="sidebar">
+      <div class="brand"><strong>obsremote</strong><span id="app-version" class="version mono"></span></div>
 
       <nav class="tabs" role="tablist" aria-label="管理功能">
-        <button role="tab" data-tab="vaults" aria-selected="true">Vaults</button>
+        <button role="tab" data-tab="vaults" aria-selected="true">Vault</button>
         <button role="tab" data-tab="pairings" aria-selected="false">配对码</button>
         <button role="tab" data-tab="devices" aria-selected="false">设备</button>
         <button role="tab" data-tab="backups" aria-selected="false">备份</button>
         <button role="tab" data-tab="maintenance" aria-selected="false">维护</button>
       </nav>
 
-      <section id="tab-vaults" class="panel" role="tabpanel">
+      <div class="sidebar-foot">
+        <button id="btn-refresh" type="button" class="quiet">刷新</button>
+        <button id="btn-logout" type="button" class="quiet">退出登录</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <div class="readout" aria-live="polite">
+        <span class="readout-item"><span class="readout-label">Vault</span><span class="readout-value mono" id="stat-vaults">0</span></span>
+        <span class="readout-item"><span class="readout-label">已设密钥</span><span class="readout-value mono" id="stat-keyed">0</span></span>
+        <span class="readout-item"><span class="readout-label">活跃设备</span><span class="readout-value mono" id="stat-devices">0</span></span>
+        <span class="readout-item" id="stat-online-item"><span class="readout-label">在线设备</span><span class="readout-value mono" id="stat-online">0</span></span>
+        <span class="readout-item"><span class="readout-label">待用配对码</span><span class="readout-value mono" id="stat-pending">0</span></span>
+      </div>
+
+      <section id="tab-vaults" class="panel" role="tabpanel" aria-label="Vault">
         <div class="panel-head">
-          <h2>Vaults</h2>
+          <h2>Vault</h2>
           <button class="primary" id="btn-new-vault" type="button">新建 vault</button>
         </div>
         <div class="table-wrap">
           <table id="vaults-table">
-            <thead><tr><th>名称 / Vault ID</th><th>创建</th><th>密钥</th><th>设备</th><th>同步状态</th><th>待用配对码</th><th>操作</th></tr></thead>
+            <thead><tr><th>Vault</th><th>状态</th><th>设备</th><th>同步</th><th>待用配对码</th><th>操作</th></tr></thead>
             <tbody></tbody>
           </table>
         </div>
@@ -62,11 +68,11 @@
       <section id="tab-pairings" class="panel" role="tabpanel" hidden>
         <div class="panel-head">
           <h2>配对码</h2>
-          <label class="inline">筛选 <select id="pairings-filter"><option value="">全部 vaults</option></select></label>
+          <label class="inline">筛选 <select id="pairings-filter"><option value="">全部 Vault</option></select></label>
         </div>
         <div class="table-wrap">
           <table id="pairings-table">
-            <thead><tr><th>ID</th><th>Vault</th><th>创建</th><th>过期</th><th>已使用</th><th>状态</th></tr></thead>
+            <thead><tr><th>配对码</th><th>Vault</th><th>创建</th><th>状态</th></tr></thead>
             <tbody></tbody>
           </table>
         </div>
@@ -77,13 +83,13 @@
         <div class="panel-head">
           <h2>设备</h2>
           <div class="actions">
-            <label class="inline">筛选 <select id="devices-filter"><option value="">全部 vaults</option></select></label>
+            <label class="inline">筛选 <select id="devices-filter"><option value="">全部 Vault</option></select></label>
             <button id="btn-prune-devices" type="button">清理已失效设备</button>
           </div>
         </div>
         <div class="table-wrap">
           <table id="devices-table">
-            <thead><tr><th>设备</th><th>Vault</th><th>平台</th><th>在线</th><th>同步</th><th>最近出现</th><th>到期时间</th><th>状态</th><th>操作</th></tr></thead>
+            <thead><tr><th>设备</th><th>Vault</th><th>状态</th><th>同步</th><th>到期</th><th>最近出现</th><th>操作</th></tr></thead>
             <tbody></tbody>
           </table>
         </div>
@@ -94,7 +100,7 @@
         <div class="panel-head">
           <h2>备份</h2>
           <div class="actions">
-            <label class="inline">上传 <input type="file" id="backup-file" accept=".tar.gz,application/gzip"></label>
+            <input type="file" id="backup-file" accept=".tar.gz,application/gzip" aria-label="选择备份文件">
             <button id="btn-upload-backup" type="button">上传备份</button>
             <button class="primary" id="btn-new-backup" type="button">立即备份</button>
           </div>
@@ -108,23 +114,31 @@
           </table>
         </div>
         <p class="muted empty" id="backups-empty" hidden>还没有备份，点击「立即备份」创建。</p>
-        <p class="muted">「恢复」：页面登记请求并校验备份包后，Hub 会自动重启，并在打开数据库之前执行恢复（无需手动操作，页面会自动重连显示结果）；旧的 db 与 blobs 会保留为 <code>*.pre-restore-&lt;时间&gt;</code>。</p>
+        <p class="muted">恢复会登记请求并校验备份包，Hub 随后自动重启并在打开数据库前执行恢复，页面自动重连显示结果。旧的 db 与 blobs 保留为 <code>*.pre-restore-&lt;时间&gt;</code>。</p>
       </section>
 
       <section id="tab-maintenance" class="panel" role="tabpanel" hidden>
         <div class="panel-head">
           <h2>维护</h2>
-          <div class="actions">
-            <button class="primary" id="btn-gc" type="button">运行 GC</button>
-            <button id="btn-prune-blobs" type="button">清理残留密文</button>
-          </div>
         </div>
-        <p class="muted">按配置的保留策略立即清理过期修订、孤立 blob 元数据与过期事件（每日也会自动运行一次）。</p>
+        <div class="task">
+          <div class="task-body">
+            <h3>立即清理</h3>
+            <p class="muted">按保留策略清理过期修订、孤立 blob 元数据、过期事件与 CRDT 文档层数据，每日也会自动执行一次。</p>
+          </div>
+          <button class="primary" id="btn-gc" type="button">运行 GC</button>
+        </div>
         <div id="gc-result" class="result" hidden></div>
-        <p class="muted">「清理残留密文」删除 blobs 表已无记录、磁盘上仍然残留的密文文件（例如 GC 时物理删除失败的残留）。</p>
+        <div class="task">
+          <div class="task-body">
+            <h3>清理残留密文</h3>
+            <p class="muted">删除 blobs 表中已无记录、磁盘上仍然残留的密文文件（例如 GC 时物理删除失败的残留）。</p>
+          </div>
+          <button id="btn-prune-blobs" type="button">清理残留密文</button>
+        </div>
         <div id="prune-result" class="result" hidden></div>
       </section>
-    </div>
+    </main>
 
     <div id="toast" class="toast" role="status" hidden></div>
 
