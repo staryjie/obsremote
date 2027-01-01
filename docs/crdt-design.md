@@ -271,7 +271,7 @@ ALTER TABLE events ADD COLUMN update_id TEXT;
 - 历史与回滚的粒度仍是「物化修订快照」，不是每次字符编辑；协同不改变 M5 的展示与恢复语义（只是恢复走 CRDT 替换文本）。
 - `doc_updates` / `doc_snapshots` 的清理已实现（D8）：每日 GC 对每个文件保留最新快照，删除 `seq <= 最新快照 covered_seq` 且 `created_at` 早于 `now - retention.doc_grace_hours`（默认 24h）的更新与超宽限期的旧快照；引用计数在裁剪之后重算。游标落后于最新快照的设备在 `pull` 时先用最新快照补齐再拉取后续更新。
 - 二进制文件、非 `.md` 文件不参与 CRDT；协同关闭时回到 M4 的文件级冲突合并（可能产生冲突副本）。
-- 外部工具修改按行级 diff 转 update（`node-diff3 diffIndices`），粒度到行/字符区间，不保留工具级编辑轨迹；大文件 diff 的耗时与 `Y.Text` 单事务应用的内存需在验收中观察。
+- 外部工具修改按行级 diff 转 update（`node-diff3 diffIndices`），粒度到行/字符区间，不保留工具级编辑轨迹。大文件基准（2027-01-01，`plugin/bench/`，`npm run bench:crdt`）：16 MiB 时 tail-append / middle-insert / delete-half / scattered-edit(10 处) 的 diff 约 36–223 ms、apply ≤5 ms；整文重写（每行一个 change，共约 24.7 万个）的 apply 在加保护前需 68.8 s（Yjs 每次 insert/delete 按索引定位并 `splice` struct 数组，O(changes × 文本长度)），现 `applyTextChanges` 在「变更数 × 文本长度」超过 5e9 时退化为整文替换（16 MiB 时 apply 约 105 ms，但 update 体积 21.6 MB、稳定堆 +40 MB，且该次编辑失去细粒度合并）。
 - 乱序/损坏 update 会使该文件停止收敛（Yjs 依赖因果链，不跳过）：可用命令 `obsremote: 从最新快照重置当前笔记协同`（`CrdtCoordinator.resetFromSnapshot`）丢弃本地协作文档与未上传的 update，用 Hub 最新快照 + 后续 updates 重建（要求该文件已有 Hub 快照；远端已删除而暂停的文件不支持），或关闭该文件的协同。
 - 在线状态/多人光标是「尽力而为」的展示：在线设备列表与 awareness 只存在 Hub 进程内存（重启即清空），经 WS 广播给同一 vault 的其他连接；光标的本地状态在编辑器绑定时产生，解绑/关闭文件后移除；断线期间状态不保留。多用户协同仍不做（vault 仍是单用户），移动端 UI 未系统验证（`isDesktopOnly` 已于 0.0.6 放开）。
 - 编辑器绑定对 Obsidian/CM6 API 做运行时能力检测与失败保护（`crdt/cm6Support.ts` + `editorBinding.ts`）：缺少所需 API（`EditorView`、`ViewPlugin.fromClass`、`Compartment`、`Transaction.addToHistory`、`editorInfoField`、`yCollab`）时不注册编辑器扩展；挂载/对齐/yCollab 配置抛错时解绑并降级为文件同步（协调器物化写盘），设置页显示原因、每个路径只提示一次；自研极简绑定（D2 备选）仍属未做的退路。
@@ -370,3 +370,10 @@ ALTER TABLE events ADD COLUMN update_id TEXT;
 - `crdt/coordinator.ts`：`maybeSnapshot` 抽出 `writeSnapshot(fileId): Promise<boolean>`；新增 `snapshotNow(fileId): Promise<boolean>` —— 校验未销毁/未暂停/已 `ensureIndex` 且为协同文件、路径符合条件后 `ensureDoc` + `pull`（拉齐远端更新），再写完整状态快照并重置 `updatesSinceSnapshot/bytesSinceSnapshot`；成功/冲突视为成功，其他失败 notify 并返回 `false`。
 - `main.ts`：新命令 `obsremote: 生成当前笔记协同快照`（`checkCallback` 仅 `.md`）→ `snapshotCrdtForPath`：未解锁/协同未开启/未参与协同给出 Notice，成功提示「已生成协同快照」。
 - 测试：`tests/crdt-coordinator.test.ts` 新增「手动快照：snapshotNow 立即上传完整状态并重置计数」；`npm run typecheck`、`npm test` 32 文件 272 用例通过；`npm run build` 通过。
+
+### S15（大文件 diff 性能基准与大量变更保护，2027-01-01）
+
+- 基准脚本：`plugin/bench/crdt-diff-bench.ts`（单组合 worker，`--size --mode --runs` 输出 JSON）+ `plugin/bench/run-crdt-diff-bench.mjs`（esbuild 打包、`node --expose-gc` 逐组合子进程、Markdown 表、`--json`）；`npm run bench:crdt`。覆盖 256 KiB–16 MiB × 5 种编辑模式（tail-append / middle-insert / scattered-edit / delete-half / full-rewrite）。
+- 结果（中位数，ms；16 MiB）：tail-append diff 36 / apply 5.0；middle-insert 168 / 1.7；delete-half 93 / 0.9；scattered-edit(10 处) 223 / 2.5；full-rewrite 443 / 105（保护后）。diff 随行数近似线性增长；**瓶颈在 apply**：保护前 full-rewrite（24.7 万个 change）在 16 MiB 需 68.8 s，CPU 剖析热点为 `findIndexCleanStart`（Yjs 按索引定位并 `splice` struct 数组），即 O(changes × 文本长度)。
+- 保护：`crdt/doc.ts` 新增 `WHOLE_REPLACE_WORK_LIMIT = 5_000_000_000`（变更数 × 当前文本长度）+ `applyChangesToText`；`applyTextChanges` 超预算时改走 `replaceDocText`。16 MiB full-rewrite 的 apply 由 68.8 s 降到 105 ms，但 update 由 9.7 MB 增至 21.6 MB、稳定堆 +40 MB，并失去细粒度合并（只有超阈值的大量变更才触发）。
+- 测试：`tests/crdt-doc.test.ts` 新增「变更数超预算时回退整文替换且结果正确、单事务」。基准结果 JSON 为本地产物（`.gitignore` 忽略）。

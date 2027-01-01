@@ -87,11 +87,40 @@ export function diffTextToOps(oldText: string, newText: string): TextChange[] {
 }
 
 /**
+ * 逐条 Y.Text 索引应用的代价与「变更数 × 当前文本长度」成正比：Yjs 每次 insert/delete 都要按索引
+ * 定位并切分内部 struct 数组（O(n) 的 splice）。基准实测 16 MiB 文档整文重写（约 24.7 万个 change）
+ * 需要约 69 s，而整文替换（一次 delete + 一次 insert，约 55 ms）结果文本一致。
+ * 超过下面预算（变更数 × 字符数）时退化为整文替换，避免秒级卡顿；代价是失去该次编辑的细粒度合并。
+ */
+const WHOLE_REPLACE_WORK_LIMIT = 5_000_000_000;
+
+/** 把按 oldText 偏移升序排列的变更作用到 oldText 上，得到新文本（回退路径用）。 */
+function applyChangesToText(text: string, changes: TextChange[]): string {
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const change of changes) {
+    if (change.from < cursor) {
+      throw new Error('applyTextChanges: changes must be sorted and non-overlapping');
+    }
+    parts.push(text.slice(cursor, change.from), change.insert);
+    cursor = change.to;
+  }
+  parts.push(text.slice(cursor));
+  return parts.join('');
+}
+
+/**
  * 把字符区间变更应用到 Y.Text（单事务）。
  * 变更坐标基于变更前的文本；应用过程中按已应用的增量补偿后续偏移。
+ * 变更极多时改用整文替换（见 WHOLE_REPLACE_WORK_LIMIT）。
  */
 export function applyTextChanges(doc: Y.Doc, changes: TextChange[], origin?: unknown): void {
   if (changes.length === 0) return;
+  const current = docText(doc);
+  if (changes.length * current.length > WHOLE_REPLACE_WORK_LIMIT) {
+    replaceDocText(doc, applyChangesToText(current, changes), origin);
+    return;
+  }
   const ytext = doc.getText(TEXT_KEY);
   doc.transact(() => {
     let delta = 0;

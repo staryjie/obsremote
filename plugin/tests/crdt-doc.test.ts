@@ -80,6 +80,20 @@ describe('crdt doc helpers', () => {
     expect(updates).toHaveLength(1);
   });
 
+  it('falls back to whole-text replace when changes are too many', () => {
+    // 变更数 × 文本长度超过预算时改走整文替换：结果文本必须一致，且仍是一次事务。
+    const lines = Array.from({ length: 20000 }, (_, i) => `第 ${i} 行 line-${i}\n`);
+    const from = lines.join('');
+    const to = lines.map((line, i) => `${line}（已改 ${i}）\n`).join('');
+    const changes = diffTextToOps(from, to);
+    expect(changes.length * from.length).toBeGreaterThan(5_000_000_000);
+    const doc = seedDoc(from);
+    const updates = collectUpdates(doc);
+    applyTextChanges(doc, changes);
+    expect(docText(doc)).toBe(to);
+    expect(updates).toHaveLength(1);
+  });
+
   it('replaces the whole text and emits an update only when changed', () => {
     const doc = seedDoc('old text');
     const updates = collectUpdates(doc);

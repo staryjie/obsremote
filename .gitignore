@@ -1,6 +1,7 @@
 # 依赖与构建产物
 node_modules/
 plugin/main.js
+plugin/bench/results.json
 
 # 本地调研资料（第三方源码/文档抓取）
 .research/
