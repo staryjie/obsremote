@@ -45,6 +45,8 @@ export interface Manifest {
 /** 引擎用到的 Hub 调用子集（HubClient 满足该接口）。 */
 export interface SyncHubApi {
   listFiles(vaultId: string): Promise<FileHeads[]>;
+  /** 单个文件的 head 修订（增量同步用；未实现时退化为全量列表筛选）。 */
+  getFileHeads?(vaultId: string, fileId: string): Promise<FileHeads | null>;
   listRevisions(
     vaultId: string,
     fileId: string,
@@ -340,6 +342,21 @@ export class SyncEngine {
   }
 
   async syncOnce(): Promise<SyncReport> {
+    return this.reconcile(null);
+  }
+
+  /**
+   * 按事件里的 file_id 做增量对账：只处理这些文件的远端→本地（含协同文件元数据），
+   * 不扫描本地新增/修改/删除，也不做本地重命名推断。本地事件、周期对账、
+   * 重连补齐与手动同步仍走全量 syncOnce() 兜底。
+   */
+  async syncFiles(fileIds: readonly string[]): Promise<SyncReport> {
+    const unique = [...new Set(fileIds)].filter((id) => id.length > 0);
+    if (unique.length === 0) return emptyReport();
+    return this.reconcile(unique);
+  }
+
+  private async reconcile(fileIds: readonly string[] | null): Promise<SyncReport> {
     let state: SyncState;
     const loadedState = await loadState(this.stateAdapter, this.vaultDir, this.vaultId);
     if (loadedState) {
@@ -357,7 +374,21 @@ export class SyncEngine {
     // 本次刚记录的远端协同文件（尚未物化、本地没有文件）不算删除。
     const initiallyTracked = new Set(Object.keys(state.files));
 
-    const remote = await this.api.listFiles(this.vaultId);
+    const scoped = fileIds !== null;
+    let remote: FileHeads[];
+    if (fileIds === null) {
+      remote = await this.api.listFiles(this.vaultId);
+    } else if (typeof this.api.getFileHeads === 'function') {
+      remote = [];
+      for (const id of fileIds) {
+        const fh = await this.api.getFileHeads(this.vaultId, id);
+        if (fh && fh.heads.length > 0) remote.push(fh);
+      }
+    } else {
+      // 没有单文件接口时退回全量列表再筛选（兼容旧实现）
+      const wanted = new Set(fileIds);
+      remote = (await this.api.listFiles(this.vaultId)).filter((fh) => wanted.has(fh.fileId));
+    }
     const headsByFile = new Map<string, RevisionInfo[]>();
     for (const fh of remote) if (fh.heads.length > 0) headsByFile.set(fh.fileId, fh.heads);
 
@@ -370,7 +401,7 @@ export class SyncEngine {
 
     // ── 本地重命名推断（§4.6）：按内容 hash 做唯一匹配 ──────────────
     const renamedTo = new Map<string, string>();
-    {
+    if (!scoped) {
       const statePaths = new Set(Object.values(state.files).map((s) => s.path));
       const missingByHash = new Map<string, string[]>();
       const missingSizes = new Set<number>();
@@ -1007,6 +1038,7 @@ export class SyncEngine {
       });
     }
 
+    if (!scoped) {
     // ── 阶段 B：本地 → 远端 ─────────────────────────────────────────
     const entries = await this.vaultIo.list();
     const localPaths = new Set(entries.map((e) => e.path));
@@ -1192,6 +1224,7 @@ export class SyncEngine {
       report.deletedRemote += 1;
       this.crdt?.onFileDeleted?.(fileId);
       await persist();
+    }
     }
 
     return report;

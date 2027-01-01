@@ -202,6 +202,34 @@ func (d Deps) handleListFiles(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"files": out})
 }
 
+// handleGetFileHeads 查询单个文件的 head 修订（GET /files/:file_id），
+// 供插件按事件里的 file_id 做增量同步，避免每次事件都拉全量文件列表。
+func (d Deps) handleGetFileHeads(c *gin.Context) {
+	if !d.checkVault(c) {
+		return
+	}
+	fileID := c.Param("file_id")
+	if !uuidRe.MatchString(fileID) {
+		abortJSON(c, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	heads, ok, err := d.Store.GetFileHeads(c.Param("vault_id"), fileID)
+	if err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	if !ok {
+		abortJSON(c, http.StatusNotFound, "file_not_found")
+		return
+	}
+	out := make([]revisionJSON, 0, len(heads))
+	for _, h := range heads {
+		out = append(out, revisionToJSON(h))
+	}
+	c.JSON(http.StatusOK, gin.H{"fileId": fileID, "heads": out})
+}
+
 // handleListRevisions 列出某个文件的历史修订（GET /revisions?file_id=&limit=&before=），seq 降序。
 func (d Deps) handleListRevisions(c *gin.Context) {
 	if !d.checkVault(c) {

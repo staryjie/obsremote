@@ -82,12 +82,22 @@ class FakeHubApi implements SyncHubApi {
   failNextPutRevision: Error | null = null;
   failListRevisions: Error | null = null;
   inputs: RevisionInput[] = [];
+  listFilesCalls = 0;
+  getFileHeadsCalls: string[] = [];
 
   async listFiles(_vaultId: string): Promise<FileHeads[]> {
+    this.listFilesCalls += 1;
     return [...this.revisions.entries()].map(([fileId, revs]) => {
       const referenced = new Set(revs.flatMap((r) => r.parents));
       return { fileId, heads: revs.filter((r) => !referenced.has(r.revId)) };
     });
+  }
+  async getFileHeads(_vaultId: string, fileId: string): Promise<FileHeads | null> {
+    this.getFileHeadsCalls.push(fileId);
+    const revs = this.revisions.get(fileId);
+    if (!revs) return null;
+    const referenced = new Set(revs.flatMap((r) => r.parents));
+    return { fileId, heads: revs.filter((r) => !referenced.has(r.revId)) };
   }
   async listRevisions(
     _vaultId: string,
@@ -953,5 +963,69 @@ describe('CDC 分块（大文件）', () => {
     expect(report.downloaded).toBe(0);
     expect(report.skipped).toEqual([{ path: 'notes/corrupt.bin', reason: 'chunk_corrupt' }]);
     expect(ctx.io.files.has('notes/corrupt.bin')).toBe(false);
+  });
+});
+
+describe('按文件增量对账（syncFiles）', () => {
+  it('只查事件里的文件、只处理它，不拉全量列表也不上传本地新文件', async () => {
+    const ctx = await makeCtx();
+    ctx.io.put('notes/a.md', 'a1');
+    ctx.io.put('notes/b.md', 'b1');
+    await ctx.engine.syncOnce();
+    const a = await findRemote(ctx.api, ctx.subkeys, 'notes/a.md');
+
+    await seedRemote(ctx.api, ctx.subkeys, {
+      fileId: a.fileId,
+      revId: 'rev-a2',
+      path: 'notes/a.md',
+      text: 'a2',
+      parent: a.head.revId,
+    });
+    ctx.io.put('notes/c.md', 'c-new');
+    ctx.api.listFilesCalls = 0;
+    ctx.api.getFileHeadsCalls = [];
+
+    const report = await ctx.engine.syncFiles([a.fileId]);
+    expect(report.downloaded).toBe(1);
+    expect(report.uploaded).toBe(0);
+    expect(ctx.api.getFileHeadsCalls).toEqual([a.fileId]);
+    expect(ctx.api.listFilesCalls).toBe(0);
+    expect(decode(ctx.io.files.get('notes/a.md')!.bytes)).toBe('a2');
+    expect(decode(ctx.io.files.get('notes/b.md')!.bytes)).toBe('b1');
+    const paths = (await remoteFiles(ctx.api, ctx.subkeys)).map((f) => f.manifest.path);
+    expect(paths).not.toContain('notes/c.md');
+  });
+
+  it('未知 file_id 被忽略，空列表直接返回空报告', async () => {
+    const ctx = await makeCtx();
+    const report = await ctx.engine.syncFiles(['no-such-file']);
+    expect(report.downloaded).toBe(0);
+    expect(report.skipped).toEqual([]);
+
+    ctx.api.listFilesCalls = 0;
+    const empty = await ctx.engine.syncFiles([]);
+    expect(empty.uploaded).toBe(0);
+    expect(ctx.api.listFilesCalls).toBe(0);
+  });
+
+  it('Hub 没有单文件接口时退回全量列表再筛选目标文件', async () => {
+    const ctx = await makeCtx();
+    ctx.io.put('notes/a.md', 'a1');
+    await ctx.engine.syncOnce();
+    const a = await findRemote(ctx.api, ctx.subkeys, 'notes/a.md');
+    await seedRemote(ctx.api, ctx.subkeys, {
+      fileId: a.fileId,
+      revId: 'rev-a2',
+      path: 'notes/a.md',
+      text: 'a2',
+      parent: a.head.revId,
+    });
+    (ctx.api as unknown as { getFileHeads?: unknown }).getFileHeads = undefined;
+    ctx.api.listFilesCalls = 0;
+
+    const report = await ctx.engine.syncFiles([a.fileId]);
+    expect(ctx.api.listFilesCalls).toBe(1);
+    expect(report.downloaded).toBe(1);
+    expect(decode(ctx.io.files.get('notes/a.md')!.bytes)).toBe('a2');
   });
 });

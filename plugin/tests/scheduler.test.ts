@@ -282,4 +282,87 @@ describe('SyncScheduler', () => {
     expect(states[states.length - 1].state).toBe('idle');
     scheduler.stop();
   });
+
+  it('remote events carrying file ids run an incremental sync for just those files', async () => {
+    const engine = {
+      syncOnce: vi.fn(async () => report()),
+      syncFiles: vi.fn(async () => report()),
+    };
+    const { scheduler, cursors } = setup({ engine });
+    scheduler.start();
+    await flush();
+    engine.syncOnce.mockClear();
+
+    scheduler.notifyRemote(7, false, ['f1']);
+    scheduler.notifyRemote(8, false, ['f2', 'f1']);
+    await vi.advanceTimersByTimeAsync(500);
+    await flush();
+    expect(engine.syncFiles).toHaveBeenCalledTimes(1);
+    expect(engine.syncFiles).toHaveBeenCalledWith(['f1', 'f2']);
+    expect(engine.syncOnce).not.toHaveBeenCalled();
+    expect(cursors).toEqual([8]);
+    scheduler.stop();
+  });
+
+  it('a local event turns a pending remote batch into one full reconciliation', async () => {
+    const engine = {
+      syncOnce: vi.fn(async () => report()),
+      syncFiles: vi.fn(async () => report()),
+    };
+    const { scheduler } = setup({ engine });
+    scheduler.start();
+    await flush();
+    engine.syncOnce.mockClear();
+
+    scheduler.notifyRemote(3, false, ['f1']);
+    scheduler.notifyLocal(true);
+    await flush();
+    expect(engine.syncOnce).toHaveBeenCalledTimes(1);
+    expect(engine.syncFiles).not.toHaveBeenCalled();
+
+    // 残留的远端去抖定时器触发时没有新的待办，不应再跑一轮
+    await vi.advanceTimersByTimeAsync(500);
+    await flush();
+    expect(engine.syncOnce).toHaveBeenCalledTimes(1);
+    expect(engine.syncFiles).not.toHaveBeenCalled();
+    scheduler.stop();
+  });
+
+  it('falls back to a full sync when the engine has no syncFiles', async () => {
+    const { scheduler, engine } = setup();
+    scheduler.start();
+    await flush();
+    engine.syncOnce.mockClear();
+
+    scheduler.notifyRemote(2, false, ['f1']);
+    await vi.advanceTimersByTimeAsync(500);
+    await flush();
+    expect(engine.syncOnce).toHaveBeenCalledTimes(1);
+    scheduler.stop();
+  });
+
+  it('a failed incremental round retries as a full reconciliation', async () => {
+    const engine = {
+      syncOnce: vi.fn(async () => report()),
+      syncFiles: vi.fn(async (): Promise<SyncReport> => {
+        throw new Error('incremental boom');
+      }),
+    };
+    const { scheduler, states } = setup({ engine });
+    scheduler.start();
+    await flush();
+    engine.syncOnce.mockClear();
+
+    scheduler.notifyRemote(3, false, ['f1']);
+    await vi.advanceTimersByTimeAsync(500);
+    await flush();
+    expect(engine.syncFiles).toHaveBeenCalledTimes(1);
+    expect(states[states.length - 1]).toEqual({ state: 'error', error: 'incremental boom' });
+
+    await vi.advanceTimersByTimeAsync(5000);
+    await flush();
+    expect(engine.syncOnce).toHaveBeenCalledTimes(1);
+    expect(states[states.length - 1].state).toBe('idle');
+    scheduler.stop();
+  });
 });

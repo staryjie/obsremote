@@ -352,37 +352,64 @@ func (s *Store) ListFileHeads(vaultID string) ([]FileHeads, error) {
 
 	out := make([]FileHeads, 0, len(fileIDs))
 	for _, fileID := range fileIDs {
-		rows, err := s.db.Query(`SELECT `+revisionColumns+` FROM revisions r
-			WHERE r.vault_id = ? AND r.file_id = ?
-			  AND NOT EXISTS (SELECT 1 FROM revision_parents p WHERE p.parent_rev_id = r.rev_id)
-			ORDER BY r.seq`, vaultID, fileID)
+		heads, err := s.fileHeads(vaultID, fileID)
 		if err != nil {
-			return nil, fmt.Errorf("list heads: %w", err)
-		}
-		heads := make([]Revision, 0, 1)
-		for rows.Next() {
-			r, err := scanRevision(rows)
-			if err != nil {
-				_ = rows.Close()
-				return nil, fmt.Errorf("scan head: %w", err)
-			}
-			heads = append(heads, r)
-		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			return nil, fmt.Errorf("list heads: %w", err)
-		}
-		_ = rows.Close()
-		for i := range heads {
-			parents, err := listParents(s.db, heads[i].RevID)
-			if err != nil {
-				return nil, err
-			}
-			heads[i].Parents = parents
+			return nil, err
 		}
 		out = append(out, FileHeads{FileID: fileID, Heads: heads})
 	}
 	return out, nil
+}
+
+// GetFileHeads 查询单个文件的 head 修订（无子修订者为 head，按 seq 升序）。
+// 第二个返回值表示该 vault 是否存在这个文件（不存在时 ok=false，heads 为空）。
+func (s *Store) GetFileHeads(vaultID, fileID string) (heads []Revision, ok bool, err error) {
+	var exists int
+	rowErr := s.db.QueryRow(`SELECT 1 FROM files WHERE vault_id = ? AND file_id = ?`, vaultID, fileID).Scan(&exists)
+	if errors.Is(rowErr, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if rowErr != nil {
+		return nil, false, fmt.Errorf("get file: %w", rowErr)
+	}
+	heads, err = s.fileHeads(vaultID, fileID)
+	if err != nil {
+		return nil, false, err
+	}
+	return heads, true, nil
+}
+
+// fileHeads 查询某个文件的 head 修订（无子修订者为 head），按 seq 升序。
+func (s *Store) fileHeads(vaultID, fileID string) ([]Revision, error) {
+	rows, err := s.db.Query(`SELECT `+revisionColumns+` FROM revisions r
+		WHERE r.vault_id = ? AND r.file_id = ?
+		  AND NOT EXISTS (SELECT 1 FROM revision_parents p WHERE p.parent_rev_id = r.rev_id)
+		ORDER BY r.seq`, vaultID, fileID)
+	if err != nil {
+		return nil, fmt.Errorf("list heads: %w", err)
+	}
+	heads := make([]Revision, 0, 1)
+	for rows.Next() {
+		r, err := scanRevision(rows)
+		if err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("scan head: %w", err)
+		}
+		heads = append(heads, r)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, fmt.Errorf("list heads: %w", err)
+	}
+	_ = rows.Close()
+	for i := range heads {
+		parents, err := listParents(s.db, heads[i].RevID)
+		if err != nil {
+			return nil, err
+		}
+		heads[i].Parents = parents
+	}
+	return heads, nil
 }
 
 // ListRevisions 按 seq 降序列出某个文件的历史修订；beforeSeq>0 表示不含该游标。

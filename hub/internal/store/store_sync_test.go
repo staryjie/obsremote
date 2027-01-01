@@ -240,6 +240,36 @@ func TestListFileHeadsSingleAndMultipleHeads(t *testing.T) {
 	}
 }
 
+func TestGetFileHeadsSingleFile(t *testing.T) {
+	st, _ := openTemp(t)
+	defer func() { _ = st.Close() }()
+	now := int64(1_000_000_000_000)
+	_ = st.UpsertBlob("v1", "blob-m", 1, now)
+
+	_, _, _ = st.CreateRevision("v1", RevisionInput{RevID: "r1", FileID: "f1", ManifestBlobID: "blob-m"}, "d", now)
+	_, _, _ = st.CreateRevision("v1", RevisionInput{RevID: "r2", FileID: "f1", Parents: []string{"r1"}, ManifestBlobID: "blob-m"}, "d", now)
+	_, _, _ = st.CreateRevision("v1", RevisionInput{RevID: "r3", FileID: "f2", ManifestBlobID: "blob-m"}, "d", now)
+	_, _, _ = st.CreateRevision("v1", RevisionInput{RevID: "r4", FileID: "f2", ManifestBlobID: "blob-m"}, "d", now)
+
+	heads, ok, err := st.GetFileHeads("v1", "f1")
+	if err != nil || !ok {
+		t.Fatalf("GetFileHeads f1 = (%v, %v, %v)", heads, ok, err)
+	}
+	if len(heads) != 1 || heads[0].RevID != "r2" || len(heads[0].Parents) != 1 || heads[0].Parents[0] != "r1" {
+		t.Fatalf("f1 heads = %+v", heads)
+	}
+	heads, ok, err = st.GetFileHeads("v1", "f2")
+	if err != nil || !ok || len(heads) != 2 {
+		t.Fatalf("GetFileHeads f2 = (%+v, %v, %v)", heads, ok, err)
+	}
+	if _, ok, err := st.GetFileHeads("v1", "missing"); err != nil || ok {
+		t.Fatalf("missing file = (ok=%v, err=%v), want not found", ok, err)
+	}
+	if _, ok, err := st.GetFileHeads("v2", "f1"); err != nil || ok {
+		t.Fatalf("other vault = (ok=%v, err=%v), want not found", ok, err)
+	}
+}
+
 func TestListRevisionsCursorAndLimit(t *testing.T) {
 	st, _ := openTemp(t)
 	defer func() { _ = st.Close() }()

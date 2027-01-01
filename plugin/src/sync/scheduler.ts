@@ -2,10 +2,11 @@ import type { SyncReport } from './engine';
 
 /**
  * 同步引擎的最小接口（生产环境传 SyncEngine；测试传假实现）。
- * M2 引擎是状态驱动的全量对账，因此事件只需要触发一次 syncOnce，不需要把路径/内容传给引擎。
+ * 全量对账走 syncOnce；若引擎实现了 syncFiles，则携带 file_id 的远端事件只做按文件增量对账。
  */
 export interface SyncEngineLike {
   syncOnce(): Promise<SyncReport>;
+  syncFiles?(fileIds: readonly string[]): Promise<SyncReport>;
 }
 
 export type SchedulerState = 'idle' | 'pending' | 'syncing' | 'error';
@@ -64,6 +65,11 @@ export class SyncScheduler {
   private retryIndex = 0;
   private waiters: Array<() => void> = [];
 
+  /** 需要全量对账的触发（启动/本地事件/周期/手动/重连补齐/远端事件缺 file_id）。 */
+  private fullRequested = false;
+  /** 只做增量对账的远端事件文件集合（同一去抖窗口内合并）。 */
+  private pendingFiles = new Set<string>();
+
   constructor(options: SchedulerOptions) {
     this.options = options;
     this.timers = options.timers ?? {
@@ -83,9 +89,11 @@ export class SyncScheduler {
     this.stopped = false;
     this.retryIndex = 0;
     this.setState('idle');
+    this.fullRequested = true;
     this.trigger();
     if (this.options.reconcileMs > 0) {
       this.intervalTimer = this.timers.setInterval(() => {
+        this.fullRequested = true;
         this.trigger();
       }, this.options.reconcileMs);
     }
@@ -95,6 +103,8 @@ export class SyncScheduler {
     if (this.stopped) return;
     this.stopped = true;
     this.pending = false;
+    this.fullRequested = false;
+    this.pendingFiles.clear();
     this.clearTimer('local');
     this.clearTimer('remote');
     this.clearTimer('retry');
@@ -106,6 +116,7 @@ export class SyncScheduler {
   /** 本机 create/modify → 去抖；delete/rename → immediate=true 立即触发。 */
   notifyLocal(immediate = false): void {
     if (this.stopped) return;
+    this.fullRequested = true;
     if (immediate) {
       this.clearTimer('local');
       this.trigger();
@@ -118,9 +129,17 @@ export class SyncScheduler {
     }, this.options.debounceMs);
   }
 
-  /** 远端事件：记录待更新 cursor；去抖后触发（immediate=true 时立即触发，用于重连补齐）。 */
-  notifyRemote(seq?: number, immediate = false): void {
+  /**
+   * 远端事件：记录待更新 cursor；去抖后触发（immediate=true 时立即触发，用于重连补齐）。
+   * 带 fileIds 且引擎支持 syncFiles 时，这一轮只对账这些文件；否则退回全量对账。
+   */
+  notifyRemote(seq?: number, immediate = false, fileIds?: readonly string[] | null): void {
     if (seq !== undefined && seq > this.seenSeq) this.seenSeq = seq;
+    if (fileIds && fileIds.length > 0 && typeof this.options.engine.syncFiles === 'function') {
+      for (const id of fileIds) if (id.length > 0) this.pendingFiles.add(id);
+    } else {
+      this.fullRequested = true;
+    }
     if (this.stopped) return;
     if (immediate) {
       this.clearTimer('remote');
@@ -140,6 +159,7 @@ export class SyncScheduler {
     const done = new Promise<void>((resolve) => {
       this.waiters.push(resolve);
     });
+    this.fullRequested = true;
     this.trigger();
     return done;
   }
@@ -192,9 +212,21 @@ export class SyncScheduler {
 
   private async executeOnce(): Promise<boolean> {
     if (this.stopped) return true;
+    // 上一轮已消化掉待办（例如远端事件被一次全量对账覆盖，残留的去抖定时器才触发）
+    if (!this.fullRequested && this.pendingFiles.size === 0) return true;
     this.setState('syncing');
     try {
-      const report = await this.options.engine.syncOnce();
+      const fileIds =
+        !this.fullRequested &&
+        this.pendingFiles.size > 0 &&
+        typeof this.options.engine.syncFiles === 'function'
+          ? [...this.pendingFiles]
+          : null;
+      this.pendingFiles.clear();
+      this.fullRequested = false;
+      const report = fileIds
+        ? await this.options.engine.syncFiles!(fileIds)
+        : await this.options.engine.syncOnce();
       if (this.stopped) return true;
       if (this.seenSeq > 0) {
         try {
@@ -209,6 +241,8 @@ export class SyncScheduler {
     } catch (e) {
       const message = describeError(e);
       this.setState('error', message);
+      // 增量失败后下一次重试退回全量对账（同时兜住本轮未处理完的远端事件）
+      this.fullRequested = true;
       this.scheduleRetry();
       return false;
     }

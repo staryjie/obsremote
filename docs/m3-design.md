@@ -229,7 +229,7 @@ export class SyncScheduler {
 
 - 冲突合并与冲突副本仍是 M4；M3 遇到冲突只报告与跳过。
 - 分块上传仍未实现（单 blob）；大文件一次上传。（后续 CDC 分块已实现，见 [docs/cdc-design.md](./cdc-design.md)。）
-- 事件触发后做的是**状态驱动全量对账**（listFiles + 按需拉 manifest），不是按事件逐条增量下载；流量/耗时优化留待后续。
+- 事件触发原先做的是**状态驱动全量对账**（listFiles + 按需拉 manifest）；2027-01-01 起 revision 事件改为按 `file_id` 增量对账（见 §9），本地事件、周期对账、手动同步、重连补齐仍为全量对账。
 - Hub 单实例（WS ticket 在内存）；多实例部署需外部 ticket 存储，不在 M3。
 - 移动端：0.0.24 起做了基础适配（回到前台/网络恢复时主动重连事件通道并触发对账）；系统验证进行中。
 - 自动同步只在解锁后生效（VDK 不落盘）。
@@ -268,3 +268,10 @@ export class SyncScheduler {
 - 插件侧 S5–S8：`api.ts`（`listEvents`/`createWsTicket`）、`wsClient.ts`、`scheduler.ts`，以及 `main.ts` / `settings.ts` / `status.ts` 接线；`npm run typecheck`、`npm test`（128 用例）、`npm run build` 通过。
 - S9 端到端验收（`.dev/m3-acceptance.ts`，真实本地 Hub + Node 文件系统模拟两台设备）：验收项 1–7 全部通过——实时新增（约 1.2s）、实时修改、远端删除落地（进 `.trash`）、回显不产生空修订、冲突只报告且保留本地、锁定期间不同步 / 解锁后补齐、插件重启自动补齐、断线重连后补传与补齐。
 - 验收中发现并修复的 Bug：Broker 订阅 map 曾用零大小结构体指针 `*subscriptionKey` 作键，Go 对零大小对象可能返回相同地址，同一 vault 的第二个订阅者会覆盖第一个（只有后连接的设备能收到事件）。改为以 `*Subscription` 本身为 map 键；新增回归测试 `TestPublishReachesEverySubscriberOfSameVault`（events 包）与 `TestEventsWebSocketBroadcastsToAllDevices`（httpapi 包）。
+
+## 9. 实施记录：事件驱动按文件增量（2027-01-01）
+
+- 范围：只优化「远端 revision 事件」触发路径；本地事件、周期对账、手动同步、重连 `resyncRequired` 仍走全量对账。协同文件（`doc_update`）仍由 CRDT coordinator 单独拉取。
+- Hub：`store.GetFileHeads(vaultID, fileID)`（`ListFileHeads` 复用其 per-file 查询），`GET /api/v1/vaults/{vault_id}/files/{file_id}`（`fileId` 不合法 400，文件不存在 404 `file_not_found`，跨 vault 403）。插件 `HubClient.getFileHeads`（404 → `null`）。
+- 插件 `engine.syncFiles(fileIds)`：只查验事件里出现（且非本机产生）的 `file_id` 的 heads，跳过本地重命名推断与本地上传/删除阶段；Hub 不支持单文件接口时退回 `listFiles` 再筛选（兼容旧 Hub）。任一增量轮失败或 `resyncRequired` → 下一轮强制全量对账。`scheduler.notifyRemote(seq, immediate, fileIds)` 累积待同步 `file_id`，本地事件把增量批转成全量；`main.ts` 的 WS `revision` 回调传入事件 `fileId`。
+- 测试：Hub `store.GetFileHeads` / `GET /files/{file_id}` 覆盖；插件 `engine.test.ts` 3 例、`scheduler.test.ts` 4 例、`api-sync.test.ts` 1 例。`go test ./...`、`npm run typecheck`、`npm test`（32 文件 287 用例）全绿。

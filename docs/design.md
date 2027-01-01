@@ -295,6 +295,7 @@ data/
 | GET | `/vaults/{vault_id}/key` | 取 KDF 参数 + wrapped_key（新设备解锁用）；200 {kdfAlg,kdfOps,kdfMemKib,kdfSalt,wrappedKey,wrappedVer,keyVersion}（base64 标准编码），未注册 404 no_key，跨 vault 403 forbidden |
 | PUT | `/vaults/{vault_id}/key` | 首个设备注册 wrapped_key（仅当为空）；201 {ok:true}，已存在 409 key_exists，校验失败 400 invalid_request |
 | GET | `/vaults/{vault_id}/files` | 文件列表 + 各文件 head 修订（客户端据 manifest 解密还原路径/删除状态） |
+| GET | `/vaults/{vault_id}/files/{file_id}` | 单个文件的 head 修订（增量对账用；文件不在该 vault 则 404 `file_not_found`） |
 | GET | `/vaults/{vault_id}/revisions?file_id=&limit=&before=` | 修订历史（按 seq 倒序） |
 | GET | `/vaults/{vault_id}/blobs/{blob_id}` | 取密文（manifest 或文件块） |
 | HEAD/PUT | `/vaults/{vault_id}/blobs/{blob_id}` | 幂等上传密文（存在即 200，免重复上传） |

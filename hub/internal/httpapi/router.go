@@ -135,6 +135,7 @@ func NewRouter(d Deps) *gin.Engine {
 	vaults.PUT("/settings", d.handlePutVaultSettings)
 	vaults.POST("/revisions", d.handlePutRevision)
 	vaults.GET("/files", d.handleListFiles)
+	vaults.GET("/files/:file_id", d.handleGetFileHeads)
 	vaults.GET("/revisions", d.handleListRevisions)
 	vaults.PUT("/blobs/:blob_id", d.handlePutBlob)
 	vaults.HEAD("/blobs/:blob_id", d.handleHeadBlob)

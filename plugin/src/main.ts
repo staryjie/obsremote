@@ -675,7 +675,8 @@ export default class ObsremotePlugin extends Plugin {
             void this.crdt?.onDocEvent(ev.fileId);
             return;
           }
-          this.scheduler?.notifyRemote(ev.seq);
+          // revision 事件带 fileId：调度器只对账这个文件（增量）；缺 fileId 时退回全量。
+          this.scheduler?.notifyRemote(ev.seq, false, ev.fileId ? [ev.fileId] : null);
         },
         onStateChange: (state, _retryInMs, error) => {
           this.wsState = state;

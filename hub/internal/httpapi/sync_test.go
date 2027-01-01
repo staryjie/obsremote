@@ -374,3 +374,54 @@ func TestRevisionFileMismatchReturnsConflict(t *testing.T) {
 		t.Fatalf("parent from other file = %d %s", w.Code, w.Body.String())
 	}
 }
+
+func TestGetFileHeadsByID(t *testing.T) {
+	e := newSyncEnv(t, 1024)
+	token := e.auth(t, syncVault)
+	if w := e.putBlob(t, token, syncVault, blobA, []byte("content-1")); w.Code != http.StatusCreated {
+		t.Fatalf("put content = %d", w.Code)
+	}
+	if w := e.putBlob(t, token, syncVault, blobB, []byte("manifest-1")); w.Code != http.StatusCreated {
+		t.Fatalf("put manifest = %d", w.Code)
+	}
+	path := "/api/v1/vaults/" + syncVault + "/revisions"
+	rev := map[string]any{
+		"revId":           revID1,
+		"fileId":          fileID1,
+		"parents":         []string{},
+		"blobId":          blobA,
+		"manifestBlobId":  blobB,
+		"ciphertextBytes": 9,
+	}
+	if w := e.doJSON(http.MethodPost, path, token, rev); w.Code != http.StatusCreated {
+		t.Fatalf("create revision = %d %s", w.Code, w.Body.String())
+	}
+
+	// 单文件 heads
+	w := e.doJSON(http.MethodGet, "/api/v1/vaults/"+syncVault+"/files/"+fileID1, token, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("get file heads = %d %s", w.Code, w.Body.String())
+	}
+	var body struct {
+		FileID string           `json:"fileId"`
+		Heads  []map[string]any `json:"heads"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || body.FileID != fileID1 || len(body.Heads) != 1 || body.Heads[0]["revId"] != revID1 {
+		t.Fatalf("file heads body = %s (%v)", w.Body.String(), err)
+	}
+	// 未知 fileId → 404 file_not_found
+	if w := e.doJSON(http.MethodGet, "/api/v1/vaults/"+syncVault+"/files/ffffffff-ffff-4fff-8fff-fffffffffffe", token, nil); w.Code != http.StatusNotFound || errorCode(t, w) != "file_not_found" {
+		t.Fatalf("unknown file = %d %s", w.Code, w.Body.String())
+	}
+	// 非法 fileId → 400 invalid_request
+	if w := e.doJSON(http.MethodGet, "/api/v1/vaults/"+syncVault+"/files/not-a-uuid", token, nil); w.Code != http.StatusBadRequest || errorCode(t, w) != "invalid_request" {
+		t.Fatalf("bad file id = %d %s", w.Code, w.Body.String())
+	}
+	// 跨 vault → 403；无 token → 401
+	if w := e.doJSON(http.MethodGet, "/api/v1/vaults/other/files/"+fileID1, token, nil); w.Code != http.StatusForbidden {
+		t.Fatalf("cross vault = %d", w.Code)
+	}
+	if w := e.doJSON(http.MethodGet, "/api/v1/vaults/"+syncVault+"/files/"+fileID1, "", nil); w.Code != http.StatusUnauthorized {
+		t.Fatalf("no token = %d", w.Code)
+	}
+}

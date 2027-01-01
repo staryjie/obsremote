@@ -207,3 +207,25 @@ describe('HubClient binary blob transport', () => {
     await expect(api3.getBlob(V, BLOB)).rejects.toMatchObject({ status: 0, code: 'misconfigured' });
   });
 });
+
+describe('HubClient getFileHeads', () => {
+  it('查询单个文件 heads，404 映射为 null', async () => {
+    const seen: string[] = [];
+    const transport: Transport = async (req: HttpRequestInit) => {
+      seen.push(`${req.method} ${req.url}`);
+      if (req.url.endsWith(`/files/${FILE}`)) {
+        return okText({ fileId: FILE, heads: [revisionJSON()] });
+      }
+      if (req.url.endsWith('/files/nope')) {
+        return errText('file_not_found', 404);
+      }
+      throw new Error(`unexpected ${req.url}`);
+    };
+    const api = new HubClient('https://hub.example', transport, 'tok-1');
+    const fh = await api.getFileHeads(V, FILE);
+    expect(fh?.fileId).toBe(FILE);
+    expect(fh?.heads[0].revId).toBe(REV);
+    expect(seen[0]).toBe(`GET https://hub.example/api/v1/vaults/v1/files/${FILE}`);
+    expect(await api.getFileHeads(V, 'nope')).toBeNull();
+  });
+});

@@ -362,6 +362,25 @@ export class HubClient {
     });
   }
 
+  /** 查询单个文件的 head 修订（增量同步用）；文件不存在时返回 null。 */
+  async getFileHeads(vaultId: string, fileId: string): Promise<FileHeads | null> {
+    let parsed: unknown;
+    try {
+      parsed = await this.request(
+        'GET',
+        `${this.vaultPath(vaultId)}/files/${encodeURIComponent(fileId)}`,
+      );
+    } catch (e) {
+      if (e instanceof HubApiError && e.status === 404) return null;
+      throw e;
+    }
+    const body = parsed as { fileId?: unknown; heads?: unknown } | null;
+    if (!body || typeof body.fileId !== 'string' || !Array.isArray(body.heads)) {
+      throw new HubApiError(200, 'bad_response', 'Hub 返回的文件条目不完整');
+    }
+    return { fileId: body.fileId, heads: body.heads.map(parseRevision) };
+  }
+
   /** 列出某个文件的历史修订（seq 降序）。 */
   async listRevisions(
     vaultId: string,
