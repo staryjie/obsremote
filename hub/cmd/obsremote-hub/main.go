@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -54,6 +55,23 @@ func main() {
 	}
 	defer func() { _ = logger.Sync() }()
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// 管理会话保存在进程内并在内部重启时保留：执行恢复后管理页不需要重新登录。
+	adminSessions := httpapi.NewAdminSessions(0, time.Now)
+
+	for {
+		restart := runHub(ctx, cfg, logger, adminToken, adminSessions)
+		if !restart || ctx.Err() != nil {
+			break
+		}
+		logger.Info("restarting hub")
+	}
+}
+
+// runHub 运行一次 Hub 服务循环；返回 true 表示管理页登记了恢复请求，需在进程内重启并执行恢复。
+func runHub(ctx context.Context, cfg *config.Config, logger *zap.Logger, adminToken string, adminSessions *httpapi.AdminSessions) bool {
 	// 管理页登记的恢复请求：必须在打开数据库之前执行（会替换 db 与 blobs）。
 	result, restoreErr := backup.ApplyPendingRestore(cfg.DataDir, time.Now())
 	if restoreErr != nil {
@@ -89,6 +107,9 @@ func main() {
 	defer broker.Close()
 	realtimeBroker := realtime.NewBroker()
 	defer realtimeBroker.Close()
+	adminEvents := httpapi.NewAdminEventBus()
+	defer adminEvents.Close()
+	restartCh := make(chan struct{}, 1)
 	router := httpapi.NewRouter(httpapi.Deps{
 		Version:            version,
 		Logger:             logger,
@@ -100,6 +121,8 @@ func main() {
 		Broker:             broker,
 		Realtime:           realtimeBroker,
 		AdminToken:         adminToken,
+		AdminEvents:        adminEvents,
+		AdminSessions:      adminSessions,
 		DataDir:            cfg.DataDir,
 		PairingTTLSeconds:  cfg.Auth.PairingTTLSeconds,
 		DeviceTokenTTLDays: cfg.Auth.DeviceTokenTTLDays,
@@ -115,15 +138,18 @@ func main() {
 			RetentionDays:     cfg.Events.RetentionDays,
 			MaxEventsPerVault: cfg.Events.MaxEventsPerVault,
 		},
+		RequestRestart: func() {
+			select {
+			case restartCh <- struct{}{}:
+			default:
+			}
+		},
 	})
 	srv := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           router,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	// 每日自动 GC：清理过期历史修订、孤立 blob 元数据与过期事件。
 	retention := store.RetentionPolicy{
@@ -136,12 +162,17 @@ func main() {
 		RetentionDays:     cfg.Events.RetentionDays,
 		MaxEventsPerVault: cfg.Events.MaxEventsPerVault,
 	}
+	gcCtx, cancelGC := context.WithCancel(ctx)
+	defer cancelGC()
+	var gcWG sync.WaitGroup
+	gcWG.Add(1)
 	go func() {
+		defer gcWG.Done()
 		ticker := time.NewTicker(24 * time.Hour)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-gcCtx.Done():
 				return
 			case <-ticker.C:
 				counts, deleted, err := st.GC(time.Now().UnixMilli(), retention, eventsPolicy)
@@ -176,17 +207,29 @@ func main() {
 		}
 	}()
 
+	restart := false
 	select {
 	case <-ctx.Done():
 		logger.Info("shutting down")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := srv.Shutdown(shutdownCtx); err != nil {
-			logger.Error("shutdown", zap.Error(err))
-		}
+	case <-restartCh:
+		logger.Info("restarting for pending restore")
+		restart = true
 	case err := <-errc:
 		logger.Fatal("server error", zap.Error(err))
 	}
+
+	// 先停后台 GC，再结束长连接（SSE/WS），最后关闭 HTTP 与数据库，保证重建时不残留访问。
+	cancelGC()
+	gcWG.Wait()
+	adminEvents.Close()
+	realtimeBroker.Close()
+	broker.Close()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		logger.Error("shutdown", zap.Error(err))
+	}
+	return restart
 }
 
 // pruneBackups 按 retention.backup_keep_days / backup_keep_max 清理 data/backups 下的旧备份；

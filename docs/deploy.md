@@ -158,17 +158,16 @@ docker compose start hub
 
 两种方式等价，任选其一。恢复都会替换 `data_dir` 下的数据库与 `blobs`，**不能让 Hub 在恢复期间运行**。
 
-**方式 A（Web 两阶段）**：在 `Backups` 页点「恢复」或「上传备份」后登记待恢复 → 重启 Hub → 页面查看结果：
+**方式 A（Web 在线恢复）**：在 `Backups` 页点「恢复」或「上传备份」后登记待恢复，Hub 会在进程内自动重启并执行恢复；页面自动重连后可查看结果：
 
 ```bash
-docker compose restart hub
 docker compose ps
 curl -fsS http://127.0.0.1:8787/readyz
 ```
 
 - 登记时 Hub 用 `backup.Validate` 完整校验（tar 白名单、manifest sha256/size、SQLite `integrity_check`、schema 版本一致），校验不通过不会写入恢复请求。
-- Hub 启动时在 `store.Open` 之前执行 `backup.ApplyPendingRestore`：成功或失败都会写入 `data/restore-result.json` 并移除 `data/restore-request.json`；失败时旧数据保持，页面显示错误。
-- 待恢复状态会保留直到执行或取消；恢复请求已写入但 Hub 未重启期间，请用页面的「取消待恢复」撤销。
+- 登记成功后 Hub 收到通知，优雅停止 HTTP/SSE/WS 与数据库，在 `store.Open` 之前执行 `backup.ApplyPendingRestore`：成功或失败都会写入 `data/restore-result.json` 并移除 `data/restore-request.json`；失败时旧数据保持，页面显示错误。管理会话保留，页面无需重新登录。
+- 若 Hub 未在运行（或内部重启失败），待恢复请求会保留，下次启动时执行；此时可用页面的「取消待恢复」撤销。
 
 **方式 B（CLI，先停 hub）**：
 

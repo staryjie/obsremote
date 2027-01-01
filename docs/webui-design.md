@@ -10,12 +10,12 @@
 - 配对码生成 / 查看（只显示状态与 id 前缀，不显示明文）
 - 设备列表 / 吊销
 - GC（按配置的保留策略立即清理）
-- 备份列表 / 立即备份 / 上传备份 / 下载备份 / 登记恢复（下次启动执行）
+- 备份列表 / 立即备份 / 上传备份 / 下载备份 / 登记恢复（Hub 进程内自动重启执行）
 - 状态总览（版本、健康、vault/设备/待用配对码计数）
 
 **非目标**：
 - 不做多管理员账号、RBAC、审计日志系统（自托管单管理员，继续沿用「单用户 + 多个 vault」的既有假设）。
-- **恢复（restore）不在 Web 运行期间执行**：`backup.Restore` 会替换 `data_dir` 下的数据库与 blobs 目录，所以 Web 只做「登记待恢复 + 上传/校验备份」，真正的恢复在 Hub 下次启动、打开数据库之前自动执行（`docs/deploy.md` §7）；CLI 命令仍可用，且不能在 Hub 运行时执行。
+- **恢复（restore）不在 Web 服务线程中直接换库**：`backup.Restore` 会替换 `data_dir` 下的数据库与 blobs 目录，所以 Web 只做「登记待恢复 + 上传/校验备份」；登记成功后 Hub 进程收到通知，在进程内优雅重启（停止监听、长连接与 GC），在重新打开数据库之前执行恢复（`docs/deploy.md` §7），管理会话保留、页面自动重连显示结果。CLI 命令仍可用，且不能在 Hub 运行时执行。
 - 不改变设备协议 `/api/v1`（插件与 Hub 的设备接口保持原样），不新增迁移。
 - 实时刷新用 SSE（`GET /admin/api/events`），不用 WebSocket；列表仍可手动刷新。SSE 断线时页面降级为 15 秒低频轮询。
 
@@ -34,7 +34,7 @@
 | A9 | `POST /admin/api/backups` 生成 `data/backups/backup-*.tar.gz` 并返回摘要；下载接口返回的字节与磁盘文件一致；非法文件名（含路径分隔符或 `..`）返回 400。 |
 | A10 | `POST /admin/api/gc` 返回各计数与 blob 文件删除结果；与每日自动 GC、并发设备请求互不破坏（store 内部串行）。 |
 | A11 | `POST /admin/api/backups/upload` 接收 `multipart/form-data` 的 `file` 字段，只接受校验通过的 `.tar.gz` 备份；同名 409 `backup_exists`，无效包 400 `invalid_backup` 且不落盘；无 CSRF 403。 |
-| A12 | `POST /admin/api/backups/restore` 必须 `{name, confirm}` 与备份名一致且备份存在，返回 202 `{status:"pending",...}` 并写入 `data/restore-request.json`；`DELETE /admin/api/backups/restore` 取消待恢复；Hub 下次启动在打开数据库前执行恢复并写 `data/restore-result.json`，列表中返回 `restore.pending` / `restore.last`。 |
+| A12 | `POST /admin/api/backups/restore` 必须 `{name, confirm}` 与备份名一致且备份存在，返回 202 `{status:"pending",...}` 并写入 `data/restore-request.json`，随后调用 `Deps.RequestRestart` 通知 Hub 进程内自动重启；`DELETE /admin/api/backups/restore` 取消待恢复；Hub 重启后在打开数据库前执行恢复并写 `data/restore-result.json`（管理会话保留、页面 SSE 自动重连），列表中返回 `restore.pending` / `restore.last`。 |
 | A13 | 已登录 `GET /admin/api/events` 返回 `text/event-stream` 并先收到 `event: ready`；任意写请求成功后收到 `event: change`；未登录返回 401。 |
 | A14 | 设备禁用后原 token 访问立即 401 `device_disabled` 且在线 WS 连接断开，重新启用后恢复；吊销返回 `device_revoked`；删除后设备记录与同步状态行消失；`POST /admin/api/devices/prune` 只清理已吊销与已过期设备；状态不允许的操作返回 409 `invalid_state`。 |
 
@@ -60,7 +60,7 @@
 - **会话**：进程内存储（不落盘），会话 id = 32 字节随机（base64url，43 字符）。
   - cookie 名 `obsremote_admin`，`Path=/admin`、`HttpOnly`、`SameSite=Lax`；请求为 HTTPS（`r.TLS != nil` 或 `X-Forwarded-Proto: https`）时加 `Secure`。
   - 绝对过期 12 小时，不续期；登出删除；会话表过大时清理过期项。
-  - Hub 重启后需要重新登录（可接受）。
+  - 恢复触发的进程内重启会保留管理会话（管理页无需重新登录）；外部重启（进程退出/`docker compose restart`）后需要重新登录（可接受）。
 - **中间件** `requireAdmin`：有效 cookie → 继续，否则 401 `unauthorized`。写方法（POST/PUT/DELETE）额外要求请求头 `X-Obsremote-Request: 1`（JSON 请求体），否则 403 `csrf_required`。
 - 日志：现有访问日志不记录请求体/Authorization；管理令牌、cookie、配对码明文都不进日志。
 
@@ -105,7 +105,7 @@
 - 删除 vault：数据库记录用 `store.DeleteVault`，然后 `blob.Store.RemoveVault` 删除密文目录；`confirm` 与路径不一致 → 400 `confirm_mismatch`；vault 不存在 → 404 `vault_not_found`。
 - `GET /admin/api/backups` 与下载/上传/恢复的 `name` 必须匹配 `^[A-Za-z0-9][A-Za-z0-9._-]*\.tar\.gz$` 且不含路径分隔符；否则 400 `invalid_request`。新建备份命名 `backup-<UTC yyyymmdd-hhmmss>.tar.gz`，写入 `data/backups`（已存在同名时加 `-1`、`-2` 后缀）。备份在 Hub 运行时执行是安全的（`backup.Create` 用 SQLite 快照，M6 已验证）。
 - 备份清理：`GET /admin/api/backups` 额外返回 `retention: {keepDays, keepMax}`（来自 `retention.backup_keep_days` / `retention.backup_keep_max`，默认 7 / 5，0 表示不限制）；Hub 启动与每日 GC 调用 `backup.Prune` 清理 `data/backups/` 下旧备份（按名称时间、回退 mtime，从最旧删起，最新一份与待恢复请求引用的备份始终保留）。Backups 页显示策略提示；等价 CLI：`obsremote-hub admin backup prune [-config path] [-dry-run]`。
-- 恢复采用两阶段：`POST /admin/api/backups/restore` 先用 `backup.Validate` 完整校验备份（tar 白名单、manifest sha256/size、SQLite integrity_check、schema 版本一致），通过后原子写入 `data/restore-request.json`；Hub 下次启动时在 `store.Open` 之前调用 `backup.ApplyPendingRestore` 执行 `backup.Restore`，并写 `data/restore-result.json`（成功/失败都记录并移除请求；失败时旧数据保持）。恢复成功或失败后页面 `GET /admin/api/backups` 的 `restore.last` 给出结果要点（`restoredFiles`、`totalBytes`、`schemaVersion`、旧目录路径或错误）。共享的 `ValidBackupName`、请求/结果读写函数在 `internal/backup/pending.go`。
+- 恢复流程：`POST /admin/api/backups/restore` 先用 `backup.Validate` 完整校验备份（tar 白名单、manifest sha256/size、SQLite integrity_check、schema 版本一致），通过后原子写入 `data/restore-request.json`，返回 202 后调用 `Deps.RequestRestart` 通知主循环做进程内重启；主循环先停后台 GC 与长连接（SSE/WS）、关闭 HTTP 与数据库，再由下一轮启动在 `store.Open` 之前调用 `backup.ApplyPendingRestore` 执行 `backup.Restore`，并写 `data/restore-result.json`（成功/失败都记录并移除请求；失败时旧数据保持），然后重新监听。`AdminSessions` 在进程内保留，SSE 客户端自动重连后看到结果；页面 `GET /admin/api/backups` 的 `restore.last` 给出结果要点（`restoredFiles`、`totalBytes`、`schemaVersion`、旧目录路径或错误）。共享的 `ValidBackupName`、请求/结果读写函数在 `internal/backup/pending.go`。
 - 上传备份：`MaxBytesReader` 限制 2 GiB（`too_large` 413），`c.FormFile("file")`，写入 `data/backups/` 前先落临时文件并 `backup.Validate`，校验失败即删除临时文件；`chmod 0644` 后重命名为目标名（不覆盖已有文件）。
 - 残留密文清理：`POST /admin/api/blobs/prune` 调 `admin.PruneBlobFiles(store, blob, false)`，扫描磁盘 blob 文件并删除 `blobs` 表中没有对应行的（含 GC/vault 删除时物理删除失败的残留），不删 DB 行；响应计数中 `orphanFiles` 为发现的孤儿数、`deleted` 为实际删除数、`failed`/`errors` 为失败文件。另有 CLI 等价命令 `obsremote-hub admin blobs prune [-dry-run]`。
 - 其他错误码：`invalid_request`（400）、`csrf_required`（403）、`vault_not_found` / `device_not_found` / `not_found`（404）、`invalid_state`（409）、`internal`（500）。
@@ -124,7 +124,7 @@
      - **Vaults**：表格（识别名称 + vault 短 id + 复制完整 id、创建时间、密钥是否已设置、设备数/在线数、同步状态（待同步设备数、协同开关、最近活动、密文占用）、待用配对码数）+「新建 vault」弹窗（可选填识别名称，留空即未命名；TTL 预设 10 分钟 / 1 小时 / 24 小时）+ 行内操作：状态（宽弹窗实时显示该 vault 的在线设备、同步统计、设备明细，随 SSE 事件刷新）、生成配对码（弹窗醒目展示 code 与过期时间、一键复制）、改名（留空清除名称）、删除（危险样式；弹窗要求输入完整 vault id 确认）。名称仅用于界面显示，协议与插件只用 `vault_id`。
      - **Pairings**：全部配对码状态表，可按 vault 筛选。
      - **Devices**：全部设备表（设备名 + 短 id、vault 短 id、平台/版本、在线、同步（已同步 / 落后 N 条 / 待上传 N / 未上报）、最近出现、到期时间、状态），面板顶部「清理已失效设备」按钮（确认弹窗，批量删除已吊销与已过期设备）；行内按状态给出操作（活跃：禁用/续期/吊销/删除；已禁用：启用/续期/吊销/删除；已过期：续期/删除；已吊销：删除），所有操作均经确认弹窗并显示设备名与 ID。
-     - **Backups**：备份列表、立即备份按钮、上传备份（`<input type=file accept=".tar.gz">` +「上传备份」按钮，上传后清空选择框并刷新列表）、逐行下载与「恢复」按钮；「恢复」弹窗要求输入完整备份名确认后登记（`POST /admin/api/backups/restore`）；列表下方显示待恢复状态（含「取消待恢复」按钮）与上次恢复结果（成功/失败、文件数/数据量/schema/旧目录或错误）；提示「登记后重启 Hub 生效；Hub 运行期间不执行恢复」。
+     - **Backups**：备份列表、立即备份按钮、上传备份（`<input type=file accept=".tar.gz">` +「上传备份」按钮，上传后清空选择框并刷新列表）、逐行下载与「恢复」按钮；「恢复」弹窗要求输入完整备份名确认后登记（`POST /admin/api/backups/restore`）；列表下方显示待恢复状态（含「取消待恢复」按钮）与上次恢复结果（成功/失败、文件数/数据量/schema/旧目录或错误）；提示「登记后 Hub 自动重启并执行恢复；页面会自动重连显示结果」。
      - **维护**：GC 按钮 + 结果展示（各计数与 blob 文件删除/失败数）；「清理残留密文」按钮 + 结果展示（blob 行数、磁盘文件数、孤儿文件数、删除数/字节数、失败数）。
 - `fetch` 封装：`credentials: 'same-origin'`、写请求带 `X-Obsremote-Request: 1`、`Content-Type: application/json`；任何 401 自动回到登录视图；错误显示服务器返回的 `error` 码与可读说明。
 - 窄屏：表格横向滚动；按钮点击区 ≥ 32px；焦点可见样式。系统字体，无外链。
@@ -136,7 +136,7 @@
 - 不返回密钥包裹、令牌哈希等敏感字段的完整值；配对码明文只在创建响应中出现一次。
 - 限速：登录按 IP 10 次/分钟；`POST /admin/api/vaults` 等写操作不需要额外限速（管理员已认证）。
 - 下载文件名与创建文件名都走白名单正则，杜绝路径穿越。
-- 上传备份与恢复登记只接受白名单 `.tar.gz` 文件名、2 GiB 上限与完整校验；恢复不在在线进程内换库，避免运行中替换数据库/密文目录导致数据损坏。
+- 上传备份与恢复登记只接受白名单 `.tar.gz` 文件名、2 GiB 上限与完整校验；恢复不在服务线程中换库：登记后进程内重启，先停止监听与连接再替换数据库/密文目录，避免数据损坏。
 
 ## 8. 实现拆分（每个提交一个主题）
 
@@ -152,7 +152,7 @@
 | D1 | 认证方式 | 单个管理令牌（配置/env）+ 内存会话 cookie（HttpOnly） | 每请求带 token 的 Authorization 头（前端存 localStorage）：更易配 CSRF 但 token 会暴露给 XSS；HTTP Basic：无法登出、体验差。 |
 | D2 | 未配置令牌时 | 管理面 404 禁用 | 自动生成并打印日志（用户易漏看，且每次启动可能变）；默认口令（不安全）。 |
 | D3 | 路由与鉴权隔离 | `/admin/api/*` 与 `/admin/` 独立，不复用设备鉴权 | 复用 `/api/v1` 前缀：与设备 token 混在一起，权限模型不清。 |
-| D4 | 恢复（restore） | Web 只登记与校验（两阶段），Hub 下次启动、打开数据库前执行 `backup.Restore` | Web 运行中直接恢复：进程内换库有风险，且要先停 Hub，收益低；纯 CLI：上传/选择备份不方便，仍保留 CLI 作为等价手段。 |
+| D4 | 恢复（restore） | Web 登记与校验后，Hub 进程内优雅重启并在打开数据库前执行 `backup.Restore` | Web 请求线程中直接换库有风险（仍有在线连接与 GC）；先停服务、重启进程再恢复更安全，且无需用户手动重启；纯 CLI 上传/选择备份不方便，仍保留 CLI 作为等价手段。 |
 | D5 | 前端形态 | embed 的原生 HTML/CSS/JS，无构建 | 引入 Vite/React：多一条 Node 构建链，与 hub 的纯 Go 交付不符。 |
 | D6 | v1 功能范围 | 状态 + vault + pairing + device + GC + backup 下载 | 多管理员/审计/设置编辑（保留策略热更新）：超出「把现有 CLI 搬到 Web」的范围。 |
 | D7 | 会话策略 | 绝对过期 12 小时、不续期、不「记住我」；登录 10 次/分钟/IP | 长时间记住登录：便利但漏设备风险；短 1 小时：操作体验差。 |
@@ -177,3 +177,5 @@
 - **追加：管理页 SSE 实时刷新（0.0.19，`feature/admin-sse` 分支）**：`internal/httpapi/adminevents.go` 的 `AdminEventBus`、`handleAdminEvents`（`ready`/`change`/`: ping`）与全局写请求成功通知中间件，WS 连接/断开也触发通知；`router.go` 增加 `Deps.AdminEvents` 并在 `registerAdmin` 注册 `GET /admin/api/events`；前端 `app.js` 用 `EventSource` 替换 10 秒轮询，300ms 防抖刷新状态总览、当前页签与已打开的 vault 状态弹窗，断线自动重连并降级 15 秒轮询，`showLogin` 关闭连接；测试 `adminevents_test.go` 覆盖广播器、401 与 SSE `ready`/`change`。`go test ./...` 与 `node --check app.js` 通过。
 
 - **追加：设备禁用/启用/删除/失效清理（`feature/device-management` 分支）**：迁移 `0008_device_disable.sql` 增加 `devices.disabled_at`；`store` 增加 `GetDevice`、`DisableDevice`、`EnableDevice`、`DeleteDevice`、`DeleteInvalidDevices`，`ListVaults` 的活跃设备数排除已禁用设备；`httpapi/router.go` 的 `requireDevice` 区分 `unauthorized` / `device_revoked` / `device_disabled` / `token_expired`；`httpapi/admin.go` 增加 disable/enable/delete/prune 接口，`realtime.Broker.DisconnectDevice` 在禁用、吊销、删除、清理后关闭该设备的在线订阅；CLI 增加 `device disable|enable|delete|prune` 并在 `device list` 显示 `disabled_at` 与 `status=disabled`；WebUI 增加「清理已失效设备」按钮与按状态的设备操作，插件 `HubApiError` 增加 `device_disabled`/`device_revoked` 文案。相关测试：`store_test.go`、`broker_test.go`、`admin_devices_test.go`、`admin_test.go`；`go test ./...`、`go vet ./...`、`npm run typecheck`、`npm test`（32 文件 275 用例）与 `node --check app.js` 通过。
+
+- **追加：备份恢复的在线执行（0.0.23，`feature/web-restore-auto-restart` 分支）**：`main.go` 拆出 `runHub` 循环，恢复登记后由 `Deps.RequestRestart` 通知进程内重启（保留 `AdminSessions`，停 GC/SSE/WS 与数据库后重新执行 `ApplyPendingRestore` 并监听）；`adminevents.go` 增加 `Close()`/`Closed()` 让 SSE 在重启时退出；`router.go` 增加 `RequestRestart`；`admin.go` 恢复登记成功后触发重启；UI 与文档文案改为自动重启；测试增加 `TestAdminEventsSSEClosesOnBusClose` 与恢复触发重启计数断言。

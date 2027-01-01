@@ -108,7 +108,7 @@
           </table>
         </div>
         <p class="muted empty" id="backups-empty" hidden>还没有备份，点击「立即备份」创建。</p>
-        <p class="muted">「恢复」分两步：页面登记请求并校验备份包后，需要重启 Hub（例如 <code>docker compose restart hub</code>）；Hub 下次启动、打开数据库之前执行恢复，旧的 db 与 blobs 会保留为 <code>*.pre-restore-&lt;时间&gt;</code>，恢复后需重新登录管理页查看结果。</p>
+        <p class="muted">「恢复」：页面登记请求并校验备份包后，Hub 会自动重启，并在打开数据库之前执行恢复（无需手动操作，页面会自动重连显示结果）；旧的 db 与 blobs 会保留为 <code>*.pre-restore-&lt;时间&gt;</code>。</p>
       </section>
 
       <section id="tab-maintenance" class="panel" role="tabpanel" hidden>

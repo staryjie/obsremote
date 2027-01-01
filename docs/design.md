@@ -565,7 +565,7 @@ limits:
 - **M5 历史与回滚（已完成）**：修订列表、只读预览与恢复（以当前全部 heads 为 parents 提交新修订）、已删除文件入口；历史弹窗、命令/右键菜单与设置页入口已实现。详细设计与实施记录见 [docs/m5-design.md](./m5-design.md)。
 - **M6 部署（已完成）**：Docker Compose（默认仅局域网 HTTP，可选 Caddy HTTPS）、绑定目录数据卷与可配端口、`admin backup/restore`、`docs/deploy.md` 运维文档。详细设计与实施记录见 [docs/m6-design.md](./m6-design.md)。
 - **M2 补充：CDC 分块（已完成）**：Gear-CDC 固定参数切块、`revision_chunks` 表、`PUT /revisions` 的 `chunkBlobIds`、插件分块上传与逐块校验下载；详细设计与实施记录见 [docs/cdc-design.md](./cdc-design.md)。
-- **M7 管理 Web 界面（已完成）**：Hub 同一二进制内嵌 `/admin/` 页面，用管理令牌登录后完成 vault 新建/删除、配对码生成、设备续期/吊销/禁用/启用/删除与失效设备批量清理、GC、残留密文清理、备份创建/下载/上传等原 CLI 功能；备份恢复采用两阶段（Web 登记并校验，Hub 下次启动、打开数据库前执行 `backup.Restore`，页面显示结果），CLI `admin restore` 仍可用。详细设计与实施记录见 [docs/webui-design.md](./webui-design.md)。
+- **M7 管理 Web 界面（已完成）**：Hub 同一二进制内嵌 `/admin/` 页面，用管理令牌登录后完成 vault 新建/删除、配对码生成、设备续期/吊销/禁用/启用/删除与失效设备批量清理、GC、残留密文清理、备份创建/下载/上传等原 CLI 功能；备份恢复为 Web 登记并校验后 Hub 进程内自动重启、在重新打开数据库前执行 `backup.Restore`（页面自动重连并显示结果），CLI `admin restore` 仍可用。详细设计与实施记录见 [docs/webui-design.md](./webui-design.md)。
 - **M8 笔记级 CRDT 协同（已完成）**：vault 级「协同编辑」开关（存 Hub、默认关闭、各设备共享）下对 `.md` 启用 Yjs 文档层（文档级 Y.Text 字符合并、`doc_updates`/`doc_snapshots`、`doc_update` 事件、物化修订快照与历史/恢复联动），Hub 仍零知识。插件端协调器、CM6 编辑器绑定、设置与命令均已实现，真实验收通过；编辑器绑定对 CM6/Obsidian API 做运行时能力检测，缺失或不兼容时自动降级为文件同步并提示。详细设计与决策点见 [docs/crdt-design.md](./crdt-design.md)。
 - **后续**：移动端（iOS/Android）。
 

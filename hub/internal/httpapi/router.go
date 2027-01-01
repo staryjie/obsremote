@@ -63,6 +63,9 @@ type Deps struct {
 	BackupKeepMax  int
 	Retention      store.RetentionPolicy
 	EventsPolicy   store.EventsPolicy
+	// RequestRestart 在管理页提交恢复请求后调用，通知宿主进程做内部重启（返回 202 之后）。
+	// 为 nil 时恢复请求仍需外部重启 Hub 才会执行。
+	RequestRestart func()
 }
 
 // NewRouter 构建路由。M1 提供健康检查、配对兑换与 vault 密钥读取/写入。

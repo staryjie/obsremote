@@ -1152,6 +1152,9 @@ func (d Deps) handleAdminRequestRestore(c *gin.Context) {
 		"backup":      requested.Backup,
 		"requestedAt": requested.RequestedAt,
 	})
+	if d.RequestRestart != nil {
+		d.RequestRestart()
+	}
 }
 
 // handleAdminCancelRestore 删除待执行的恢复请求。

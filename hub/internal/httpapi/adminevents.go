@@ -20,10 +20,34 @@ const (
 type AdminEventBus struct {
 	mu      sync.Mutex
 	clients map[chan struct{}]struct{}
+	closed  chan struct{}
 }
 
 func NewAdminEventBus() *AdminEventBus {
-	return &AdminEventBus{clients: make(map[chan struct{}]struct{})}
+	return &AdminEventBus{clients: make(map[chan struct{}]struct{}), closed: make(chan struct{})}
+}
+
+// Close 告知所有已连接的 SSE handler 退出（Hub 内部重启/优雅关闭时调用）。
+// 关闭后 Notify 不再广播；重复调用安全。
+func (b *AdminEventBus) Close() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	select {
+	case <-b.closed:
+	default:
+		close(b.closed)
+	}
+}
+
+// Closed 返回在 Close 时关闭的信号通道。
+func (b *AdminEventBus) Closed() <-chan struct{} {
+	if b == nil {
+		return nil
+	}
+	return b.closed
 }
 
 // Notify 通知所有连接有数据变更；不阻塞，慢客户端丢弃本次通知。
@@ -72,6 +96,7 @@ func (d Deps) notifyAdminChanges() gin.HandlerFunc {
 func (d Deps) handleAdminEvents(c *gin.Context) {
 	ch, unsubscribe := d.AdminEvents.subscribe()
 	defer unsubscribe()
+	closed := d.AdminEvents.Closed()
 
 	w := c.Writer
 	header := w.Header()
@@ -90,6 +115,8 @@ func (d Deps) handleAdminEvents(c *gin.Context) {
 	defer ticker.Stop()
 	for {
 		select {
+		case <-closed:
+			return
 		case <-c.Request.Context().Done():
 			return
 		case <-ticker.C:

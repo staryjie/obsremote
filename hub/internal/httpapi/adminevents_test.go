@@ -109,3 +109,56 @@ func readAdminSSEEvent(t *testing.T, r *bufio.Reader) string {
 		}
 	}
 }
+
+func TestAdminEventsSSEClosesOnBusClose(t *testing.T) {
+	bus := NewAdminEventBus()
+	e := newAdminTestEnv(t, func(d *Deps) { d.AdminEvents = bus })
+	cookie := e.login(t)
+
+	srv := httptest.NewServer(e.router)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/admin/api/events", nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.AddCookie(&http.Cookie{Name: adminSessionCookie, Value: cookie})
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("sse get: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	reader := bufio.NewReader(resp.Body)
+	if ev := readAdminSSEEvent(t, reader); ev != "ready" {
+		t.Fatalf("first event = %q", ev)
+	}
+	// 读完 ready 事件的剩余行，直到空行。
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read ready tail: %v", err)
+		}
+		if line == "\n" {
+			break
+		}
+	}
+
+	bus.Close()
+	done := make(chan error, 1)
+	go func() {
+		for {
+			if _, err := reader.ReadString('\n'); err != nil {
+				done <- err
+				return
+			}
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("SSE handler did not exit after AdminEventBus.Close")
+	}
+}

@@ -786,7 +786,7 @@ function renderRestoreStatus() {
     box.append(h('div', {},
       h('strong', {}, '待恢复：'),
       h('span', { class: 'mono', text: p.backup }),
-      `（登记于 ${fmtTime(p.requestedAt)}，重启 Hub 后执行）`,
+      `（登记于 ${fmtTime(p.requestedAt)}，Hub 正在自动重启执行）`,
       ' ',
       h('button', { type: 'button', onclick: cancelRestore }, '取消待恢复'),
     ));
@@ -795,7 +795,7 @@ function renderRestoreStatus() {
     const last = restore.last;
     box.hidden = false;
     const line = h('div', {},
-      h('strong', {}, '上次启动时恢复：'),
+      h('strong', {}, '上次恢复：'),
       h('span', { class: 'badge ' + (last.ok ? 'ok' : 'warn'), text: last.ok ? '成功' : '失败' }),
       ' ',
       h('span', { class: 'mono', text: last.backup }),
@@ -830,7 +830,7 @@ function restoreBackupModal(b) {
     try {
       await api('POST', '/backups/restore', { name: b.name, confirm: input.value.trim() });
       closeModal();
-      toast('恢复请求已登记：重启 Hub 后执行');
+      toast('恢复请求已登记，Hub 正在自动重启并执行恢复…');
       await loadBackups();
     } catch (err) {
       handleError(err);
@@ -838,8 +838,8 @@ function restoreBackupModal(b) {
     }
   });
   openModal('恢复备份 · ' + b.name, [
-    h('p', {}, '恢复会替换 Hub 的数据库与密文目录。页面只登记恢复请求并校验备份包；请随后重启 Hub（例如 docker compose restart hub），Hub 下次启动、打开数据库之前执行恢复。'),
-    h('p', { class: 'muted' }, '旧的 db 与 blobs 会保留为 *.pre-restore-<时间>；恢复完成后需要重新登录管理页查看结果。'),
+    h('p', {}, '恢复会替换 Hub 的数据库与密文目录。页面登记恢复请求并校验备份包后，Hub 会自动重启并在打开数据库之前执行恢复（页面会自动重连并显示结果）。'),
+    h('p', { class: 'muted' }, '旧的 db 与 blobs 会保留为 *.pre-restore-<时间>；管理页登录状态会保留。'),
     h('label', { for: 'restore-confirm' }, '输入备份名称以确认'),
     input,
   ], [

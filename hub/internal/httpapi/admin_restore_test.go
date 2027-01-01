@@ -41,9 +41,11 @@ func (a *adminTestEnv) uploadBackup(t *testing.T, cookie, filename string, conte
 }
 
 func TestAdminBackupUploadAndRestoreRequest(t *testing.T) {
+	restarts := 0
 	a := newAdminTestEnv(t, func(d *Deps) {
 		d.BackupKeepDays = 7
 		d.BackupKeepMax = 5
+		d.RequestRestart = func() { restarts++ }
 	})
 	cookie := a.login(t)
 
@@ -103,6 +105,9 @@ func TestAdminBackupUploadAndRestoreRequest(t *testing.T) {
 	w = a.do(http.MethodPost, "/admin/api/backups/restore", cookie, map[string]any{"name": created.Name, "confirm": created.Name}, true)
 	if w.Code != http.StatusAccepted {
 		t.Fatalf("restore request = %d %s", w.Code, w.Body.String())
+	}
+	if restarts != 1 {
+		t.Fatalf("RequestRestart calls = %d, want 1", restarts)
 	}
 	var accepted struct {
 		Status      string `json:"status"`
@@ -189,5 +194,8 @@ func TestAdminBackupUploadAndRestoreRequest(t *testing.T) {
 	w = a.do(http.MethodPost, "/admin/api/backups/restore", cookie, map[string]any{"name": "uploaded-backup.tar.gz", "confirm": "uploaded-backup.tar.gz"}, true)
 	if w.Code != http.StatusAccepted {
 		t.Fatalf("restore uploaded backup = %d %s", w.Code, w.Body.String())
+	}
+	if restarts != 2 {
+		t.Fatalf("RequestRestart calls = %d, want 2", restarts)
 	}
 }
