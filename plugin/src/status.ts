@@ -103,6 +103,15 @@ export function connectionState(input: ConnectionInput): ConnectionState {
       tooltip: `obsremote：同步失败，点击重试（${reason}）· 事件通道：${ws} · Hub ${hub}`,
     };
   }
+  if (input.unlocked && input.wsState === 'reconnecting') {
+    return {
+      tone: 'busy',
+      label: '重连中',
+      text: 'obsremote: 重连中',
+      detail: '事件通道连接中断，正在自动重连并在恢复后对账…',
+      tooltip: `obsremote：事件通道重连中 · vault ${vault} · Hub ${hub}`,
+    };
+  }
   if (input.unlocked && typeof input.lastSyncAt === 'number' && now - input.lastSyncAt <= SYNCED_WINDOW_MS) {
     const when = clockOf(input.lastSyncAt);
     return {

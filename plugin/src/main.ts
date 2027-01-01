@@ -682,9 +682,16 @@ export default class ObsremotePlugin extends Plugin {
           if (state !== 'connected' && this.presenceCount !== 0) {
             this.presenceCount = 0;
           }
-          if (error) {
+          if (state === 'connected') {
+            // 事件通道重连成功说明 Hub 可达：清掉之前残留的“连接失败”错误状态
+            this.lastError = null;
+          } else if (error && state === 'idle') {
+            // 鉴权失败等不会自动重试的错误才写入持久错误并提示
             this.lastError = error;
             new Notice(`obsremote: ${error}`, 8000);
+          } else if (error) {
+            // 重连期间的瞬时错误交给指数退避重试，不弹提示、不写“连接失败”
+            console.warn('[obsremote] 事件通道重连中：', error);
           }
           if (state === 'connected') void this.reportDeviceStatus();
           this.updateStatus();

@@ -135,6 +135,22 @@ describe('connectionState', () => {
     });
     expect(state.tooltip).toContain('事件通道：连接中');
   });
+
+  it('事件通道重连中显示重连中，不显示为已同步', () => {
+    const state = connectionState({
+      ...base,
+      unlocked: true,
+      paired: true,
+      wsState: 'reconnecting',
+      hubUrl: 'https://sync.example.com',
+      lastSyncAt: 1_000,
+      nowMs: 2_000,
+    });
+    expect(state.tone).toBe('busy');
+    expect(state.label).toBe('重连中');
+    expect(state.text).toBe('obsremote: 重连中');
+    expect(state.detail).toContain('自动重连');
+  });
 });
 
 describe('shortId', () => {
