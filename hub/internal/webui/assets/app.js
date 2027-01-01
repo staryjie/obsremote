@@ -935,7 +935,8 @@ function statCard(label, value) {
 
 function syncBadge(dev) {
   if (dev.status !== 'active') {
-    return h('span', { class: 'badge muted' }, dev.status === 'revoked' ? '已吊销' : '已过期');
+    const text = dev.status === 'revoked' ? '已吊销' : dev.status === 'disabled' ? '已禁用' : '已过期';
+    return h('span', { class: 'badge muted' }, text);
   }
   if (!dev.reportedAt) return h('span', { class: 'badge muted' }, '未上报');
   const parts = [];
