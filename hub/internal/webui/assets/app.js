@@ -538,7 +538,7 @@ async function createPairing(vaultId) {
   } catch (err) { handleError(err); }
 }
 
-function showPairingCode(code, expiresAt, vaultId) {
+function showPairingCode(code, expiresAt, vaultId, title = '配对码已生成') {
   const copy = h('button', {
     type: 'button', class: 'primary',
     onclick: async () => {
@@ -552,7 +552,7 @@ function showPairingCode(code, expiresAt, vaultId) {
     h('p', { class: 'muted' }, '过期时间：' + fmtTime(expiresAt)),
   ];
   if (vaultId) body.push(h('p', { class: 'muted mono break' }, 'vault ' + vaultId));
-  openModal('配对码已生成', body, [h('button', { type: 'button', onclick: closeModal }, '关闭')]);
+  openModal(title, body, [h('button', { type: 'button', onclick: closeModal }, '关闭')]);
   copy.focus();
 }
 
@@ -648,6 +648,9 @@ function renderPairings() {
         stateDot(status.text, status.tone),
         h('div', { class: 'cell-sub', text: p.usedAt ? '使用于 ' + fmtTime(p.usedAt) : '过期时间 ' + fmtTime(p.expiresAt) }),
       ),
+      h('td', {}, p.status === 'active' && p.code
+        ? h('button', { type: 'button', onclick: () => showPairingCode(p.code, p.expiresAt, p.vaultId, '查看配对码') }, '查看')
+        : h('span', { class: 'muted', text: '—' })),
     ));
   }
 }

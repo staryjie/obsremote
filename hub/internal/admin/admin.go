@@ -268,7 +268,7 @@ func issuePairingCode(st *store.Store, vaultID string, now time.Time, ttl time.D
 		if err != nil {
 			return "", time.Time{}, err
 		}
-		err = st.CreatePairingCode(auth.HashCode(code), vaultID, now.UnixMilli(), expiresAt.UnixMilli())
+		err = st.CreatePairingCode(auth.HashCode(code), code, vaultID, now.UnixMilli(), expiresAt.UnixMilli())
 		if errors.Is(err, store.ErrCodeTaken) {
 			continue
 		}

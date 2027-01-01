@@ -224,9 +224,10 @@ func (s *Store) SetVaultKey(vaultID, kdfAlg string, kdfOps, kdfMemKib int, kdfSa
 
 // ---------- pairing codes ----------
 
-func (s *Store) CreatePairingCode(codeHash []byte, vaultID string, createdAt, expiresAt int64) error {
-	_, err := s.db.Exec(`INSERT INTO pairing_codes(code_hash, vault_id, created_at, expires_at) VALUES (?, ?, ?, ?)`,
-		codeHash, vaultID, createdAt, expiresAt)
+// CreatePairingCode 登记配对码：codeHash 用于兑换校验，code 是明文，供管理页在有效期内再次查看。
+func (s *Store) CreatePairingCode(codeHash []byte, code, vaultID string, createdAt, expiresAt int64) error {
+	_, err := s.db.Exec(`INSERT INTO pairing_codes(code_hash, code, vault_id, created_at, expires_at) VALUES (?, ?, ?, ?, ?)`,
+		codeHash, code, vaultID, createdAt, expiresAt)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
 			return ErrCodeTaken
@@ -236,10 +237,10 @@ func (s *Store) CreatePairingCode(codeHash []byte, vaultID string, createdAt, ex
 	return nil
 }
 
-// ConsumePairingCode 原子地消费一个未使用且未过期的配对码，返回所属 vault_id。
+// ConsumePairingCode 原子地消费一个未使用且未过期的配对码，返回所属 vault_id；同时清空明文。
 func (s *Store) ConsumePairingCode(codeHash []byte, nowMs int64) (string, error) {
 	var vaultID string
-	err := s.db.QueryRow(`UPDATE pairing_codes SET used_at = ?
+	err := s.db.QueryRow(`UPDATE pairing_codes SET used_at = ?, code = ''
 		WHERE code_hash = ? AND used_at IS NULL AND expires_at > ?
 		RETURNING vault_id`, nowMs, codeHash, nowMs).Scan(&vaultID)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -469,9 +470,10 @@ func (s *Store) ListVaults(nowMs int64) ([]VaultSummary, error) {
 	return out, nil
 }
 
-// PairingCode 是一条配对码记录（只存哈希，无法还原明文）。
+// PairingCode 是一条配对码记录：哈希用于兑换校验；明文只保留到被消费或过期，之后由 GC 清空。
 type PairingCode struct {
 	CodeHash  []byte
+	Code      string
 	VaultID   string
 	CreatedAt int64
 	ExpiresAt int64
@@ -480,7 +482,7 @@ type PairingCode struct {
 
 // ListPairingCodes 列出配对码；vaultID 为空串表示全部 vault。
 func (s *Store) ListPairingCodes(vaultID string) ([]PairingCode, error) {
-	rows, err := s.db.Query(`SELECT code_hash, vault_id, created_at, expires_at, used_at FROM pairing_codes
+	rows, err := s.db.Query(`SELECT code_hash, code, vault_id, created_at, expires_at, used_at FROM pairing_codes
 		WHERE (? = '' OR vault_id = ?) ORDER BY created_at, code_hash`, vaultID, vaultID)
 	if err != nil {
 		return nil, fmt.Errorf("list pairing codes: %w", err)
@@ -489,7 +491,7 @@ func (s *Store) ListPairingCodes(vaultID string) ([]PairingCode, error) {
 	var out []PairingCode
 	for rows.Next() {
 		var c PairingCode
-		if err := rows.Scan(&c.CodeHash, &c.VaultID, &c.CreatedAt, &c.ExpiresAt, &c.UsedAt); err != nil {
+		if err := rows.Scan(&c.CodeHash, &c.Code, &c.VaultID, &c.CreatedAt, &c.ExpiresAt, &c.UsedAt); err != nil {
 			return nil, fmt.Errorf("scan pairing code: %w", err)
 		}
 		out = append(out, c)

@@ -125,10 +125,15 @@ func TestPairingCodeLifecycle(t *testing.T) {
 	defer func() { _ = st.Close() }()
 	now := int64(1_000_000)
 	hash := []byte("code-hash-1")
-	if err := st.CreatePairingCode(hash, "v1", now, now+60_000); err != nil {
+	if err := st.CreatePairingCode(hash, "CODE-1", "v1", now, now+60_000); err != nil {
 		t.Fatalf("create code: %v", err)
 	}
-	if err := st.CreatePairingCode(hash, "v1", now, now+60_000); !errors.Is(err, ErrCodeTaken) {
+	// 未消费前应能看到明文，供管理页再次查看。
+	codes, err := st.ListPairingCodes("v1")
+	if err != nil || len(codes) != 1 || codes[0].Code != "CODE-1" {
+		t.Fatalf("list active code = (%+v, %v)", codes, err)
+	}
+	if err := st.CreatePairingCode(hash, "CODE-1", "v1", now, now+60_000); !errors.Is(err, ErrCodeTaken) {
 		t.Fatalf("duplicate code err = %v, want ErrCodeTaken", err)
 	}
 	vaultID, err := st.ConsumePairingCode(hash, now+1)
@@ -139,7 +144,7 @@ func TestPairingCodeLifecycle(t *testing.T) {
 		t.Fatalf("reuse err = %v, want ErrInvalidCode", err)
 	}
 	expired := []byte("code-hash-2")
-	if err := st.CreatePairingCode(expired, "v1", now, now-1); err != nil {
+	if err := st.CreatePairingCode(expired, "CODE-2", "v1", now, now-1); err != nil {
 		t.Fatalf("create expired: %v", err)
 	}
 	if _, err := st.ConsumePairingCode(expired, now); !errors.Is(err, ErrInvalidCode) {
@@ -147,6 +152,52 @@ func TestPairingCodeLifecycle(t *testing.T) {
 	}
 	if _, err := st.ConsumePairingCode([]byte("unknown"), now); !errors.Is(err, ErrInvalidCode) {
 		t.Fatalf("unknown err = %v, want ErrInvalidCode", err)
+	}
+	// 消费后明文应立即清空。
+	codes, err = st.ListPairingCodes("v1")
+	if err != nil || len(codes) != 2 || codes[0].Code != "" {
+		t.Fatalf("list after consume = (%+v, %v)", codes, err)
+	}
+}
+
+func TestGCClearsUsedAndExpiredPairingCodePlaintext(t *testing.T) {
+	st, _ := openTemp(t)
+	defer func() { _ = st.Close() }()
+	now := int64(1_000_000)
+	for _, c := range []struct {
+		hash    string
+		code    string
+		expires int64
+	}{
+		{"h-used", "USED-CODE", now + 60_000},
+		{"h-expired", "EXPIRED-CODE", now - 1},
+		{"h-active", "ACTIVE-CODE", now + 60_000},
+	} {
+		if err := st.CreatePairingCode([]byte(c.hash), c.code, "v1", now, c.expires); err != nil {
+			t.Fatalf("create %s: %v", c.hash, err)
+		}
+	}
+	if _, err := st.ConsumePairingCode([]byte("h-used"), now); err != nil {
+		t.Fatalf("consume: %v", err)
+	}
+	if _, _, err := st.GC(now, RetentionPolicy{}, EventsPolicy{}); err != nil {
+		t.Fatalf("gc: %v", err)
+	}
+	codes, err := st.ListPairingCodes("v1")
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	for _, c := range codes {
+		switch string(c.CodeHash) {
+		case "h-used", "h-expired":
+			if c.Code != "" {
+				t.Fatalf("%s plaintext not cleared: %q", c.CodeHash, c.Code)
+			}
+		case "h-active":
+			if c.Code != "ACTIVE-CODE" {
+				t.Fatalf("active plaintext = %q", c.Code)
+			}
+		}
 	}
 }
 
@@ -331,16 +382,16 @@ func TestListVaultsAndAdminLists(t *testing.T) {
 	if err := st.SetVaultKey("v1", "argon2id13", 3, 262144, make([]byte, 16), make([]byte, 66), 1, 1); err != nil {
 		t.Fatalf("set key: %v", err)
 	}
-	if err := st.CreatePairingCode([]byte("h-active"), "v1", now, now+60_000); err != nil {
+	if err := st.CreatePairingCode([]byte("h-active"), "ACTIVE-CODE", "v1", now, now+60_000); err != nil {
 		t.Fatalf("create active: %v", err)
 	}
-	if err := st.CreatePairingCode([]byte("h-used"), "v1", now, now+60_000); err != nil {
+	if err := st.CreatePairingCode([]byte("h-used"), "USED-CODE", "v1", now, now+60_000); err != nil {
 		t.Fatalf("create used: %v", err)
 	}
 	if _, err := st.ConsumePairingCode([]byte("h-used"), now+1); err != nil {
 		t.Fatalf("consume used: %v", err)
 	}
-	if err := st.CreatePairingCode([]byte("h-expired"), "v1", now-1000, now-1); err != nil {
+	if err := st.CreatePairingCode([]byte("h-expired"), "EXPIRED-CODE", "v1", now-1000, now-1); err != nil {
 		t.Fatalf("create expired: %v", err)
 	}
 	if err := st.CreateDevice("d1", "v1", []byte("th1"), now, sql.NullInt64{}); err != nil {
@@ -416,7 +467,7 @@ func TestDeleteVaultCascades(t *testing.T) {
 	if err := st.CreateVault("v1", "", 100); err != nil {
 		t.Fatalf("create vault: %v", err)
 	}
-	if err := st.CreatePairingCode([]byte("h1"), "v1", 1, 2); err != nil {
+	if err := st.CreatePairingCode([]byte("h1"), "C1", "v1", 1, 2); err != nil {
 		t.Fatalf("create code: %v", err)
 	}
 	if err := st.CreateDevice("d1", "v1", []byte("t1"), 1, sql.NullInt64{}); err != nil {

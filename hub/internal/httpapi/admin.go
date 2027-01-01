@@ -406,7 +406,7 @@ func (d Deps) issueAdminPairingCode(vaultID string, now time.Time, ttlSeconds in
 		if err != nil {
 			return "", time.Time{}, err
 		}
-		err = d.Store.CreatePairingCode(auth.HashCode(code), vaultID, now.UnixMilli(), expiresAt.UnixMilli())
+		err = d.Store.CreatePairingCode(auth.HashCode(code), code, vaultID, now.UnixMilli(), expiresAt.UnixMilli())
 		if errors.Is(err, store.ErrCodeTaken) {
 			continue
 		}
@@ -623,14 +623,19 @@ func (d Deps) handleAdminListPairings(c *gin.Context) {
 		} else if it.ExpiresAt <= now {
 			status = "expired"
 		}
-		out = append(out, gin.H{
+		entry := gin.H{
 			"id":        id,
 			"vaultId":   it.VaultID,
 			"createdAt": timeMillisJSON(it.CreatedAt),
 			"expiresAt": timeMillisJSON(it.ExpiresAt),
 			"usedAt":    nullableMillisJSON(it.UsedAt.Valid, it.UsedAt.Int64),
 			"status":    status,
-		})
+		}
+		// 只有仍然有效的配对码才返回明文，方便管理页再次查看/复制；使用或过期后只保留哈希。
+		if status == "active" && it.Code != "" {
+			entry["code"] = it.Code
+		}
+		out = append(out, entry)
 	}
 	c.JSON(http.StatusOK, gin.H{"pairings": out})
 }

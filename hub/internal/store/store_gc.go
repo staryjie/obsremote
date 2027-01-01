@@ -276,6 +276,12 @@ func (s *Store) GC(nowMs int64, retention RetentionPolicy, events EventsPolicy) 
 		}
 	}
 
+	// 已使用或已过期的配对码清空明文，只保留哈希（有效配对码保留明文供管理页再次查看）。
+	if _, err := tx.Exec(`UPDATE pairing_codes SET code = ''
+		WHERE code <> '' AND (used_at IS NOT NULL OR expires_at <= ?)`, nowMs); err != nil {
+		return c, nil, fmt.Errorf("gc clear pairing codes: %w", err)
+	}
+
 	if err := tx.Commit(); err != nil {
 		return c, nil, fmt.Errorf("commit gc: %w", err)
 	}

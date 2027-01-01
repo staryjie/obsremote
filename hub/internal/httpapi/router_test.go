@@ -87,7 +87,7 @@ func (e *testEnv) issueCode(t *testing.T, vaultID string, expiresAt time.Time) s
 	if err != nil {
 		t.Fatalf("generate code: %v", err)
 	}
-	if err := e.store.CreatePairingCode(auth.HashCode(code), vaultID, time.Now().UnixMilli(), expiresAt.UnixMilli()); err != nil {
+	if err := e.store.CreatePairingCode(auth.HashCode(code), code, vaultID, time.Now().UnixMilli(), expiresAt.UnixMilli()); err != nil {
 		t.Fatalf("create code: %v", err)
 	}
 	return code

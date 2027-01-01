@@ -186,9 +186,10 @@ CREATE TABLE device_status (
   app_version     TEXT NOT NULL DEFAULT ''
 );
 
--- 一次性配对码（只存哈希）
+-- 一次性配对码：code_hash 用于校验；code 仅在有效期内保留明文供管理页再次查看，消费或过期后清空
 CREATE TABLE pairing_codes (
   code_hash      BLOB PRIMARY KEY,
+  code           TEXT NOT NULL DEFAULT '',
   vault_id       TEXT NOT NULL,
   created_at     INTEGER NOT NULL,
   expires_at     INTEGER NOT NULL,
@@ -483,7 +484,7 @@ obsremote/
 - **日志**：zap JSON；禁止打印 token / 配对码 / 密文。
 
 ### 7.1 认证与接入
-- 配对码：随机 8–10 位 base32（去易混字符），只存哈希，TTL 10 分钟、一次性、失败限速。
+- 配对码：随机 8–10 位 base32（去易混字符），以 SHA-256 哈希校验；有效期内另存明文（`pairing_codes.code`，迁移 0009）供管理页再次查看，消费后立即清空、过期后由 GC 清空；TTL 10 分钟、一次性、失败限速。
 - 设备令牌：32 字节随机，`Authorization: Bearer`，服务端存 SHA-256 哈希，可吊销。默认有效期 `auth.device_token_ttl_days`=30 天（0=永不过期）；过期返回 401 `token_expired`；剩余有效期不足一半时自动滑动续期到完整 TTL；管理员可通过 `device renew` / 管理界面续期。设备另有可逆的「禁用」（`devices.disabled_at`）：禁用后令牌访问返回 401 `device_disabled` 并立即断开在线 WS，重新启用后恢复；吊销（不可逆）返回 401 `device_revoked`；设备不存在返回 401 `unauthorized`。已吊销与已过期设备可删除或批量清理（`device prune` / 管理界面「清理已失效设备」）。
 - WS：用一次性 ticket（30s TTL）换连接，避免 token 出现在 URL。
 - 默认仅局域网 HTTP（明文，限可信内网）；可选 Caddy HTTPS（自动签发或内部 CA），见 [docs/deploy.md](./deploy.md) §14。

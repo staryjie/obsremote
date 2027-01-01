@@ -278,6 +278,9 @@ func TestAdminLoginAndVaultCreate(t *testing.T) {
 		if _, hasCode := p["pairingCode"]; hasCode {
 			t.Fatalf("pairing list leaked pairingCode")
 		}
+		if code, _ := p["code"].(string); code == "" {
+			t.Fatalf("active pairing missing plaintext code: %+v", p)
+		}
 	}
 
 	// 登录限速：默认 10 次/分钟，已在上面消耗部分次数，这里换一个独立环境验证。
@@ -297,6 +300,61 @@ func TestAdminLoginAndVaultCreate(t *testing.T) {
 			t.Fatalf("third attempt = %d %s", w.Code, w.Body.String())
 		}
 	})
+}
+
+// 只有仍然有效的配对码才在列表里返回明文；已使用过的只保留哈希。
+func TestAdminListPairingsOnlyExposesActiveCode(t *testing.T) {
+	a := newAdminTestEnv(t, nil)
+	cookie := a.login(t)
+
+	w := a.do(http.MethodPost, "/admin/api/vaults", cookie, map[string]any{"ttlSeconds": 3600}, true)
+	var created struct {
+		VaultID     string `json:"vaultId"`
+		PairingCode string `json:"pairingCode"`
+	}
+	decodeJSON(t, w, &created)
+
+	w = a.do(http.MethodPost, "/admin/api/vaults/"+created.VaultID+"/pairings", cookie, map[string]any{"ttlSeconds": 3600}, true)
+	var second struct {
+		PairingCode string `json:"pairingCode"`
+	}
+	decodeJSON(t, w, &second)
+
+	// 兑换第一个码，使其变为 used。
+	w = a.do(http.MethodPost, "/api/v1/pair/redeem", "", map[string]any{"code": created.PairingCode}, false)
+	if w.Code != http.StatusOK {
+		t.Fatalf("redeem = %d %s", w.Code, w.Body.String())
+	}
+
+	w = a.do(http.MethodGet, "/admin/api/pairings?vault_id="+created.VaultID, cookie, nil, false)
+	if w.Code != http.StatusOK {
+		t.Fatalf("list pairings = %d %s", w.Code, w.Body.String())
+	}
+	var list struct {
+		Pairings []map[string]any `json:"pairings"`
+	}
+	decodeJSON(t, w, &list)
+	if len(list.Pairings) != 2 {
+		t.Fatalf("pairings = %+v", list.Pairings)
+	}
+	sawUsed, sawActive := false, false
+	for _, p := range list.Pairings {
+		switch p["status"] {
+		case "active":
+			sawActive = true
+			if p["code"] != second.PairingCode {
+				t.Fatalf("active pairing code = %v, want %q", p["code"], second.PairingCode)
+			}
+		case "used":
+			sawUsed = true
+			if _, ok := p["code"]; ok {
+				t.Fatalf("used pairing leaked code: %+v", p)
+			}
+		}
+	}
+	if !sawUsed || !sawActive {
+		t.Fatalf("expected used and active pairings: %+v", list.Pairings)
+	}
 }
 
 // A7：删除 vault 需要 confirm 与路径一致，并清理 blob 目录；A8 设备吊销。

@@ -80,7 +80,7 @@
 | PATCH | `/admin/api/vaults/:vault_id` | `{name}` | 200 `{vaultId, name}` |
 | DELETE | `/admin/api/vaults/:vault_id` | `{confirm:"<vaultId>"}` | 200 `{deleted:{devices, pairingCodes, files, revisions, revisionParents, revisionChunks, blobs, events, blobFilesDeleted}}` |
 | POST | `/admin/api/vaults/:vault_id/pairings` | `{ttlSeconds?}` | 201 `{pairingCode, expiresAt}` |
-| GET | `/admin/api/pairings` | query `vault_id`（可空） | `{pairings:[{id, vaultId, createdAt, expiresAt, usedAt, status}]}` |
+| GET | `/admin/api/pairings` | query `vault_id`（可空） | `{pairings:[{id, vaultId, createdAt, expiresAt, usedAt, status, code?}]}`（`code` 仅对 active 条目返回） |
 | GET | `/admin/api/devices` | query `vault_id`（可空） | `{devices:[{deviceId, name, vaultId, createdAt, lastSeenAt, expiresAt, revokedAt, disabledAt, status, online, cursorSeq, pendingUploads, lag, lastSyncAt, lastError, reportedAt, platform, appVersion}]}` |
 | POST | `/admin/api/devices/:device_id/revoke` | — | 200 `{revoked:1}` |
 | POST | `/admin/api/devices/:device_id/renew` | — | 200 `{renewed:1, expiresAt}`；未启用过期时 `expiresAt:null` |
@@ -99,7 +99,7 @@
 
 补充约定：
 
-- `ttlSeconds`：缺省或 0 = 配置默认 `auth.pairing_ttl_seconds`；范围 60–86400，越界 400 `invalid_request`。新建 vault 与生成配对码都返回**一次性的明文配对码**（与 CLI 行为一致），列表中不再出现明文。
+- `ttlSeconds`：缺省或 0 = 配置默认 `auth.pairing_ttl_seconds`；范围 60–86400，越界 400 `invalid_request`。新建 vault 与生成配对码都返回明文配对码（与 CLI 行为一致）；配对码有效期内明文另存于 `pairing_codes.code`（迁移 0009），列表接口只对 `status=active` 的条目返回 `code` 供再次查看，消费时立即清空、过期后由 GC 清空，`used`/`expired` 条目不含 `code`。
 - `name`：可选的人类识别名称，去首尾空白后最多 64 个字符、禁止控制字符，否则 400 `invalid_request`；空串表示未命名（界面回退显示短 id）。名称只是管理标签：协议、插件与库内引用的仍是 `vault_id`；`PATCH` 可改名或清除名称。
 - 配对码 `id` = SHA-256 摘要前 12 个 hex 字符（与 CLI 输出一致）；`status` 为 `active` / `used` / `expired`。设备 `status` 为 `active` / `expired` / `disabled` / `revoked`（优先级 revoked > expired > disabled > active；`expiresAt:null` 表示永不过期；`disabledAt` 非空表示已禁用）。设备鉴权：不存在 401 `unauthorized`，已吊销 401 `device_revoked`，已禁用 401 `device_disabled`，已过期 401 `token_expired`；禁用/吊销/删除/清理会立即关闭该设备的在线 WS 订阅。时间统一 RFC3339（UTC）。
 - 删除 vault：数据库记录用 `store.DeleteVault`，然后 `blob.Store.RemoveVault` 删除密文目录；`confirm` 与路径不一致 → 400 `confirm_mismatch`；vault 不存在 → 404 `vault_not_found`。
@@ -122,7 +122,7 @@
   1. 登录视图：令牌输入框（`type=password`）、错误提示、进入按钮。
   2. 主视图：顶栏（版本、健康状态、刷新、退出登录）；标签页：
      - **Vaults**：表格（识别名称 + vault 短 id + 复制完整 id、创建时间、密钥是否已设置、设备数/在线数、同步状态（待同步设备数、协同开关、最近活动、密文占用）、待用配对码数）+「新建 vault」弹窗（可选填识别名称，留空即未命名；TTL 预设 10 分钟 / 1 小时 / 24 小时）+ 行内操作：状态（宽弹窗实时显示该 vault 的在线设备、同步统计、设备明细，随 SSE 事件刷新）、生成配对码（弹窗醒目展示 code 与过期时间、一键复制）、改名（留空清除名称）、删除（危险样式；弹窗要求输入完整 vault id 确认）。名称仅用于界面显示，协议与插件只用 `vault_id`。
-     - **Pairings**：全部配对码状态表，可按 vault 筛选。
+     - **Pairings**：全部配对码状态表，可按 vault 筛选；有效行显示「查看」按钮，弹窗再次展示可复制的配对码明文（已使用/已过期行不显示）。
      - **Devices**：全部设备表（设备名 + 短 id、vault 短 id、平台/版本、在线、同步（已同步 / 落后 N 条 / 待上传 N / 未上报）、最近出现、到期时间、状态），面板顶部「清理已失效设备」按钮（确认弹窗，批量删除已吊销与已过期设备）；行内按状态给出操作（活跃：禁用/续期/吊销/删除；已禁用：启用/续期/吊销/删除；已过期：续期/删除；已吊销：删除），所有操作均经确认弹窗并显示设备名与 ID。
      - **Backups**：备份列表、立即备份按钮、上传备份（`<input type=file accept=".tar.gz">` +「上传备份」按钮，上传后清空选择框并刷新列表）、逐行下载与「恢复」按钮；「恢复」弹窗要求输入完整备份名确认后登记（`POST /admin/api/backups/restore`）；列表下方显示待恢复状态（含「取消待恢复」按钮）与上次恢复结果（成功/失败、文件数/数据量/schema/旧目录或错误）；提示「登记后 Hub 自动重启并执行恢复；页面会自动重连显示结果」。
      - **维护**：GC 按钮 + 结果展示（各计数与 blob 文件删除/失败数）；「清理残留密文」按钮 + 结果展示（blob 行数、磁盘文件数、孤儿文件数、删除数/字节数、失败数）。
@@ -133,7 +133,7 @@
 
 - 管理面默认关闭；开启需要显式配置长令牌。
 - 会话 cookie `HttpOnly` + `SameSite=Lax`；写请求强制自定义头（跨站表单无法携带），配合 CSP 的 `form-action 'self'`；页面不执行内联脚本（`script-src 'self'`，`app.js` 外链）。
-- 不返回密钥包裹、令牌哈希等敏感字段的完整值；配对码明文只在创建响应中出现一次。
+- 不返回密钥包裹、令牌哈希等敏感字段的完整值；配对码明文只在创建响应及「有效期内」的管理页列表中返回，消费或过期后清空。
 - 限速：登录按 IP 10 次/分钟；`POST /admin/api/vaults` 等写操作不需要额外限速（管理员已认证）。
 - 下载文件名与创建文件名都走白名单正则，杜绝路径穿越。
 - 上传备份与恢复登记只接受白名单 `.tar.gz` 文件名、2 GiB 上限与完整校验；恢复不在服务线程中换库：登记后进程内重启，先停止监听与连接再替换数据库/密文目录，避免数据损坏。
