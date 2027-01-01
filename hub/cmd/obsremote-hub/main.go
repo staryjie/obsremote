@@ -24,9 +24,10 @@ import (
 	"obsremote/hub/internal/httpapi"
 	"obsremote/hub/internal/realtime"
 	"obsremote/hub/internal/store"
+	appversion "obsremote/hub/internal/version"
 )
 
-var version = "0.0.1-dev"
+var version = appversion.Version
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "admin" {

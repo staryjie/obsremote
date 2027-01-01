@@ -18,10 +18,11 @@ import (
 	"obsremote/hub/internal/blob"
 	"obsremote/hub/internal/config"
 	"obsremote/hub/internal/store"
+	appversion "obsremote/hub/internal/version"
 )
 
 // Version 由 main 注入（当前二进制版本），写入备份 manifest。
-var Version = "0.0.1-dev"
+var Version = appversion.Version
 
 const usageText = `用法:
   obsremote-hub admin vault create   [-config path] [-name text] [-ttl seconds]
