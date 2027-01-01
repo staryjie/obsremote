@@ -169,6 +169,7 @@ func (d Deps) registerAdmin(r *gin.Engine) {
 	adminProtected := admin.Group("")
 	adminProtected.Use(d.requireAdmin())
 	adminProtected.POST("/logout", d.handleAdminLogout)
+	adminProtected.GET("/events", d.handleAdminEvents)
 	adminProtected.GET("/status", d.handleAdminStatus)
 	adminProtected.GET("/vaults", d.handleAdminListVaults)
 	adminProtected.GET("/vaults/:vault_id/status", d.handleAdminVaultStatus)

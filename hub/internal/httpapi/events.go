@@ -269,7 +269,11 @@ func (d Deps) handleEventsWS(c *gin.Context) {
 	defer cancel()
 
 	rsub, devices, rcancel := d.Realtime.Subscribe(vaultID, deviceID)
-	defer rcancel()
+	d.AdminEvents.Notify()
+	defer func() {
+		rcancel()
+		d.AdminEvents.Notify()
+	}()
 
 	ctx, cancelConn := context.WithCancel(c.Request.Context())
 	defer cancelConn()

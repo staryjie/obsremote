@@ -17,7 +17,7 @@
 - 不做多管理员账号、RBAC、审计日志系统（自托管单管理员，继续沿用「单用户 + 多个 vault」的既有假设）。
 - **恢复（restore）不在 Web 运行期间执行**：`backup.Restore` 会替换 `data_dir` 下的数据库与 blobs 目录，所以 Web 只做「登记待恢复 + 上传/校验备份」，真正的恢复在 Hub 下次启动、打开数据库之前自动执行（`docs/deploy.md` §7）；CLI 命令仍可用，且不能在 Hub 运行时执行。
 - 不改变设备协议 `/api/v1`（插件与 Hub 的设备接口保持原样），不新增迁移。
-- 不做 WebSocket 实时推送刷新；列表可手动刷新，vault 状态宽弹窗与备份恢复状态每 10 秒轮询。
+- 实时刷新用 SSE（`GET /admin/api/events`），不用 WebSocket；列表仍可手动刷新。SSE 断线时页面降级为 15 秒低频轮询。
 
 ## 2. 验收标准
 
@@ -35,6 +35,7 @@
 | A10 | `POST /admin/api/gc` 返回各计数与 blob 文件删除结果；与每日自动 GC、并发设备请求互不破坏（store 内部串行）。 |
 | A11 | `POST /admin/api/backups/upload` 接收 `multipart/form-data` 的 `file` 字段，只接受校验通过的 `.tar.gz` 备份；同名 409 `backup_exists`，无效包 400 `invalid_backup` 且不落盘；无 CSRF 403。 |
 | A12 | `POST /admin/api/backups/restore` 必须 `{name, confirm}` 与备份名一致且备份存在，返回 202 `{status:"pending",...}` 并写入 `data/restore-request.json`；`DELETE /admin/api/backups/restore` 取消待恢复；Hub 下次启动在打开数据库前执行恢复并写 `data/restore-result.json`，列表中返回 `restore.pending` / `restore.last`。 |
+| A13 | 已登录 `GET /admin/api/events` 返回 `text/event-stream` 并先收到 `event: ready`；任意写请求成功后收到 `event: change`；未登录返回 401。 |
 
 ## 3. 路由与静态资源
 
@@ -71,6 +72,7 @@
 | POST | `/admin/api/login` | `{token}` | 204 + Set-Cookie |
 | POST | `/admin/api/logout` | — | 204（清除 cookie） |
 | GET | `/admin/api/status` | — | `{version, protocolVersion, time, counts:{vaults, keyedVaults, activeDevices, pendingPairings, onlineDevices, pendingDevices}}` |
+| GET | `/admin/api/events` | — | `text/event-stream`（SSE）：连接后先发 `event: ready`，随后每次写请求成功（2xx）发 `event: change`（`data: {}`），空闲每 15 秒发 `: ping` 注释心跳；未登录 401 |
 | GET | `/admin/api/vaults` | — | `{vaults:[{vaultId, name, createdAt, keySet, crdtEnabled, devices, activeDevices, onlineDevices, pendingDevices, pendingPairings, files, revisions, docFiles, docUpdates, docSnapshots, blobCount, blobBytes, latestSeq, lastActivityAt}]}` |
 | GET | `/admin/api/vaults/:vault_id/status` | — | 200 `{vault:{vaultId, name, createdAt, keySet, crdtEnabled}, online:{count, deviceIds}, stats:{files, revisions, docFiles, docUpdates, docSnapshots, blobCount, blobBytes, latestSeq, lastActivityAt, pendingDevices}, devices:[…]}`；vault 不存在 404 `vault_not_found` |
 | POST | `/admin/api/vaults` | `{ttlSeconds?, name?}` | 201 `{vaultId, name, pairingCode, expiresAt}` |
@@ -105,6 +107,7 @@
 - 实现位置：`internal/httpapi/admin.go`（handler + 会话存储）、`internal/webui`（静态资源）。配对码生成沿用 admin 包同一逻辑（3 次重试 `auth.GenerateCode` + `CreatePairingCode(HashCode(code))`），不复用 admin 包的数据库连接。
 - 设备状态：`online` 由实时 broker 的 WS 订阅推导；`pendingDevices` = 设备状态 active、已上报且（`lag = latestSeq - cursorSeq > 0` 或 `pendingUploads > 0`）的设备数；`lag` 与 `pendingDevices` 由 `latestSeq`、设备上报的 cursor 与待上传数计算；`lastActivityAt` 取该 vault 最近一条活动（events / doc_updates / doc_snapshots / revisions / files / blobs 的 created_at 最大值）。设备无法上报时页面显示“未上报”，不阻塞其他信息。
 - 设备状态上报安全：只接受设备名、游标、待上传数、最近同步时间、最近错误码、平台与 app 版本，不接收或存储任何文件路径、文件名或内容。
+- 实时刷新（SSE）：`internal/httpapi/adminevents.go` 的 `AdminEventBus` 是进程内广播（单 Hub 实例内有效；多实例不共享，浏览器 EventSource 断线会自动重连）；全局中间件在任意非 GET 请求返回 2xx 后 Notify，WS 连接/断开（在线数变化）也会 Notify；事件不携带业务数据，页面收到后按当前视图重新拉取，客户端 300ms 防抖合并；响应带 `X-Accel-Buffering: no` 防代理缓冲。
 - 配置/启动：`config.Config` 增加 `Admin{Token string}`（`mapstructure:"admin.token"`）；`main.go` 校验并传入 `httpapi.Deps.AdminToken`；配置为启用/禁用时写一条启动日志（不含令牌值）。
 
 ## 6. 前端
@@ -113,7 +116,7 @@
 - 页面结构：
   1. 登录视图：令牌输入框（`type=password`）、错误提示、进入按钮。
   2. 主视图：顶栏（版本、健康状态、刷新、退出登录）；标签页：
-     - **Vaults**：表格（识别名称 + vault 短 id + 复制完整 id、创建时间、密钥是否已设置、设备数/在线数、同步状态（待同步设备数、协同开关、最近活动、密文占用）、待用配对码数）+「新建 vault」弹窗（可选填识别名称，留空即未命名；TTL 预设 10 分钟 / 1 小时 / 24 小时）+ 行内操作：状态（宽弹窗实时显示该 vault 的在线设备、同步统计、设备明细，打开期间每 10 秒刷新）、生成配对码（弹窗醒目展示 code 与过期时间、一键复制）、改名（留空清除名称）、删除（危险样式；弹窗要求输入完整 vault id 确认）。名称仅用于界面显示，协议与插件只用 `vault_id`。
+     - **Vaults**：表格（识别名称 + vault 短 id + 复制完整 id、创建时间、密钥是否已设置、设备数/在线数、同步状态（待同步设备数、协同开关、最近活动、密文占用）、待用配对码数）+「新建 vault」弹窗（可选填识别名称，留空即未命名；TTL 预设 10 分钟 / 1 小时 / 24 小时）+ 行内操作：状态（宽弹窗实时显示该 vault 的在线设备、同步统计、设备明细，随 SSE 事件刷新）、生成配对码（弹窗醒目展示 code 与过期时间、一键复制）、改名（留空清除名称）、删除（危险样式；弹窗要求输入完整 vault id 确认）。名称仅用于界面显示，协议与插件只用 `vault_id`。
      - **Pairings**：全部配对码状态表，可按 vault 筛选。
      - **Devices**：全部设备表（设备名 + 短 id、vault 短 id、平台/版本、在线、同步（已同步 / 落后 N 条 / 待上传 N / 未上报）、最近出现、到期时间、状态），行内「续期」「吊销」（确认弹窗）。
      - **Backups**：备份列表、立即备份按钮、上传备份（`<input type=file accept=".tar.gz">` +「上传备份」按钮，上传后清空选择框并刷新列表）、逐行下载与「恢复」按钮；「恢复」弹窗要求输入完整备份名确认后登记（`POST /admin/api/backups/restore`）；列表下方显示待恢复状态（含「取消待恢复」按钮）与上次恢复结果（成功/失败、文件数/数据量/schema/旧目录或错误）；提示「登记后重启 Hub 生效；Hub 运行期间不执行恢复」。
@@ -165,3 +168,5 @@
 - **后续（备份自动清理）**：`internal/backup/prune.go` 的 `Prune` + 配置 `retention.backup_keep_days/backup_keep_max`（默认 7/5），`main.go` 启动与每日 GC 调用；`GET /admin/api/backups` 返回 `retention`；Backups 页显示策略；CLI `admin backup prune [-dry-run]`；测试 `prune_test.go`、`config_test.go`、`admin_test.go`、`admin_restore_test.go` 覆盖。
 
 - **追加：备份恢复（0.0.16，`feature/web-backup-restore` 分支）**：`internal/backup/pending.go` 的请求/结果文件与 `ApplyPendingRestore`、`backup.Validate` 抽出；`main.go` 在 `store.Open` 前执行待恢复；`httpapi/admin.go` 上传/登记/取消接口与 GET 列表的 `restore` 字段；WebUI Backups 页上传、恢复弹窗、待恢复/上次结果展示与轮询。`go test ./...`（backup、httpapi 新测试）与 `node --check app.js` 通过；已部署 fnOS 并用管理 API 登录确认 `GET /admin/api/backups` 返回 `restore:{pending,last}`。
+
+- **追加：管理页 SSE 实时刷新（0.0.19，`feature/admin-sse` 分支）**：`internal/httpapi/adminevents.go` 的 `AdminEventBus`、`handleAdminEvents`（`ready`/`change`/`: ping`）与全局写请求成功通知中间件，WS 连接/断开也触发通知；`router.go` 增加 `Deps.AdminEvents` 并在 `registerAdmin` 注册 `GET /admin/api/events`；前端 `app.js` 用 `EventSource` 替换 10 秒轮询，300ms 防抖刷新状态总览、当前页签与已打开的 vault 状态弹窗，断线自动重连并降级 15 秒轮询，`showLogin` 关闭连接；测试 `adminevents_test.go` 覆盖广播器、401 与 SSE `ready`/`change`。`go test ./...` 与 `node --check app.js` 通过。

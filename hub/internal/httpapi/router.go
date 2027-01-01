@@ -48,6 +48,8 @@ type Deps struct {
 	Realtime *realtime.Broker
 	// Tickets 是 WebSocket 一次性 ticket 存储；nil 时 NewRouter 自动创建。
 	Tickets *TicketStore
+	// AdminEvents 是管理页 SSE 的变更广播器；nil 时 NewRouter 自动创建。
+	AdminEvents *AdminEventBus
 	// 管理 Web 界面（M7）：AdminToken 为空时整个管理面（/admin/ 与 /admin/api/）为 404。
 	AdminToken        string
 	AdminSessions     *AdminSessions
@@ -83,9 +85,14 @@ func NewRouter(d Deps) *gin.Engine {
 	if d.AdminLoginLimiter == nil {
 		d.AdminLoginLimiter = NewLimiter(adminLoginPerMinute, time.Minute, d.Now)
 	}
+	if d.AdminEvents == nil {
+		d.AdminEvents = NewAdminEventBus()
+	}
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
 	r.Use(requestID(), accessLog(d.Logger), recovery(d.Logger))
+	// 写请求成功后通知管理页刷新（SSE）。
+	r.Use(d.notifyAdminChanges())
 
 	r.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{

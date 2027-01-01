@@ -164,9 +164,76 @@ function errorText(code) {
   return map[code] || ('请求失败：' + code);
 }
 
+// ---------- 实时刷新（SSE；断线时降级轮询） ----------
+
+let liveSource = null;
+let liveRefreshTimer = null;
+let livePollTimer = null;
+
+function scheduleLiveRefresh(delay = 300) {
+  if (liveRefreshTimer) return;
+  liveRefreshTimer = setTimeout(async () => {
+    liveRefreshTimer = null;
+    if ($('#app-view').hidden) return;
+    await refreshAll();
+    if (vaultStatusVaultId) await refreshVaultStatus();
+  }, delay);
+}
+
+function stopLivePolling() {
+  if (livePollTimer) {
+    clearInterval(livePollTimer);
+    livePollTimer = null;
+  }
+}
+
+function startLivePolling() {
+  if (livePollTimer) return;
+  livePollTimer = setInterval(() => {
+    if (!$('#app-view').hidden) scheduleLiveRefresh(0);
+  }, 15000);
+}
+
+function closeLive() {
+  if (liveSource) {
+    liveSource.close();
+    liveSource = null;
+  }
+  stopLivePolling();
+  if (liveRefreshTimer) {
+    clearTimeout(liveRefreshTimer);
+    liveRefreshTimer = null;
+  }
+}
+
+function connectLive() {
+  if (liveSource) return;
+  if (typeof EventSource !== 'function') {
+    startLivePolling();
+    return;
+  }
+  liveSource = new EventSource('/admin/api/events');
+  liveSource.onopen = () => {
+    stopLivePolling();
+    scheduleLiveRefresh(0);
+  };
+  liveSource.addEventListener('change', () => scheduleLiveRefresh());
+  liveSource.onerror = () => {
+    // 浏览器会自动重连；断线期间用低频轮询兜底，并探测会话是否已过期。
+    startLivePolling();
+    api('GET', '/status').then((st) => { state.status = st; }).catch((err) => {
+      if (err instanceof ApiError && err.status === 401) {
+        closeLive();
+        showLogin('会话已过期，请重新登录');
+      }
+    });
+  };
+}
+
 // ---------- 视图切换 ----------
 
 function showLogin(message) {
+  closeLive();
   $('#app-view').hidden = true;
   $('#login-view').hidden = false;
   const err = $('#login-error');
@@ -212,6 +279,7 @@ async function enterApp() {
   try {
     await loadStatus();
   } catch (err) { handleError(err); return; }
+  connectLive();
   switchTab(state.tab);
 }
 
@@ -752,14 +820,9 @@ async function pruneBlobFiles() {
 
 // ---------- Vault 状态 ----------
 
-let vaultStatusTimer = null;
 let vaultStatusVaultId = null;
 
-function stopVaultStatusPolling() {
-  if (vaultStatusTimer) {
-    clearInterval(vaultStatusTimer);
-    vaultStatusTimer = null;
-  }
+function clearVaultStatus() {
   vaultStatusVaultId = null;
 }
 
@@ -863,7 +926,7 @@ async function refreshVaultStatus() {
 }
 
 async function openVaultStatus(vaultId, vault) {
-  stopVaultStatusPolling();
+  clearVaultStatus();
   vaultStatusVaultId = vaultId;
   openModal('Vault 状态 · ' + vaultLabel(vault || { vaultId, name: '' }), [
     h('p', { class: 'muted', text: '正在加载…' }),
@@ -872,10 +935,6 @@ async function openVaultStatus(vaultId, vault) {
     h('button', { type: 'button', onclick: closeModal }, '关闭'),
   ], { wide: true });
   await refreshVaultStatus();
-  if (vaultStatusVaultId !== vaultId) return;
-  vaultStatusTimer = setInterval(() => {
-    if (vaultStatusVaultId === vaultId) refreshVaultStatus();
-  }, 10000);
 }
 
 // ---------- 弹窗 ----------
@@ -892,7 +951,7 @@ function openModal(title, bodyNodes, actionNodes, opts = {}) {
 
 function closeModal() {
   $('#modal').hidden = true;
-  stopVaultStatusPolling();
+  clearVaultStatus();
 }
 
 // ---------- 启动 ----------
@@ -926,6 +985,7 @@ async function boot() {
     const st = await res.json();
     state.status = st;
     showApp();
+    connectLive();
     $('#app-version').textContent = st.version || '';
     $('#stat-vaults').textContent = `vaults ${st.counts.vaults}`;
     $('#stat-keyed').textContent = `已设密钥 ${st.counts.keyedVaults}`;
