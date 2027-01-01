@@ -193,4 +193,34 @@ func TestDeviceStatusReportAndAdminStatus(t *testing.T) {
 	if w = a.do(http.MethodGet, "/admin/api/vaults/nope/status", cookie, nil, false); w.Code != http.StatusNotFound || errorCode(t, w) != "vault_not_found" {
 		t.Fatalf("missing vault status = %d %s", w.Code, w.Body.String())
 	}
+
+	// 开启协同开关后，列表与详情的 crdtEnabled 必须一致（回归：ListVaults 漏查 crdt_enabled 会一直显示 false）
+	w = a.doBearer(http.MethodPut, "/api/v1/vaults/"+created.VaultID+"/settings", redeemed.Token, map[string]any{"crdtEnabled": true})
+	if w.Code != http.StatusOK {
+		t.Fatalf("enable crdt = %d %s", w.Code, w.Body.String())
+	}
+	w = a.do(http.MethodGet, "/admin/api/vaults", cookie, nil, false)
+	if w.Code != http.StatusOK {
+		t.Fatalf("list vaults after crdt on = %d %s", w.Code, w.Body.String())
+	}
+	var vaultListAfter struct {
+		Vaults []struct {
+			VaultID     string `json:"vaultId"`
+			CRDTEnabled bool   `json:"crdtEnabled"`
+		} `json:"vaults"`
+	}
+	decodeJSON(t, w, &vaultListAfter)
+	if len(vaultListAfter.Vaults) != 1 || !vaultListAfter.Vaults[0].CRDTEnabled {
+		t.Fatalf("vault list crdtEnabled = %+v, want true", vaultListAfter.Vaults)
+	}
+	w = a.do(http.MethodGet, "/admin/api/vaults/"+created.VaultID+"/status", cookie, nil, false)
+	var stAfter struct {
+		Vault struct {
+			CrdtEnabled bool `json:"crdtEnabled"`
+		} `json:"vault"`
+	}
+	decodeJSON(t, w, &stAfter)
+	if !stAfter.Vault.CrdtEnabled {
+		t.Fatalf("vault status crdtEnabled = %+v, want true", stAfter.Vault)
+	}
 }

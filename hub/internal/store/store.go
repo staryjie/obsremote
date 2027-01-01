@@ -335,7 +335,7 @@ type VaultSummary struct {
 // ListVaults 列出全部 vault 及设备/待用配对码数量（管理 CLI 用）。
 func (s *Store) ListVaults(nowMs int64) ([]VaultSummary, error) {
 	rows, err := s.db.Query(`SELECT v.vault_id, v.name, v.created_at, v.kdf_alg, v.kdf_ops, v.kdf_mem_kib, v.kdf_salt, v.wrapped_key,
-		v.wrapped_ver, v.key_version,
+		v.wrapped_ver, v.key_version, v.crdt_enabled,
 		(SELECT COUNT(*) FROM devices d WHERE d.vault_id = v.vault_id),
 		(SELECT COUNT(*) FROM devices d WHERE d.vault_id = v.vault_id AND d.revoked_at IS NULL),
 		(SELECT COUNT(*) FROM pairing_codes p WHERE p.vault_id = v.vault_id AND p.used_at IS NULL AND p.expires_at > ?)
@@ -348,7 +348,7 @@ func (s *Store) ListVaults(nowMs int64) ([]VaultSummary, error) {
 	for rows.Next() {
 		var it VaultSummary
 		if err := rows.Scan(&it.Vault.VaultID, &it.Vault.Name, &it.Vault.CreatedAt, &it.Vault.KdfAlg, &it.Vault.KdfOps, &it.Vault.KdfMemKib,
-			&it.Vault.KdfSalt, &it.Vault.WrappedKey, &it.Vault.WrappedVer, &it.Vault.KeyVersion,
+			&it.Vault.KdfSalt, &it.Vault.WrappedKey, &it.Vault.WrappedVer, &it.Vault.KeyVersion, &it.Vault.CrdtEnabled,
 			&it.Devices, &it.ActiveDevices, &it.PendingPairings); err != nil {
 			return nil, fmt.Errorf("scan vault: %w", err)
 		}
