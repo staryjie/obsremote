@@ -24,6 +24,32 @@ function $all(selector, root = document) {
   return Array.from(root.querySelectorAll(selector));
 }
 
+// ---------- 主题 ----------
+
+const THEME_KEY = 'obsremote-theme';
+
+function applyTheme(theme) {
+  const t = theme === 'light' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = t;
+  const btn = $('#btn-theme');
+  if (btn) {
+    btn.textContent = t === 'dark' ? '切换浅色' : '切换深色';
+    btn.setAttribute('aria-label', t === 'dark' ? '切换到浅色主题' : '切换到深色主题');
+  }
+}
+
+function toggleTheme() {
+  const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+  try { localStorage.setItem(THEME_KEY, next); } catch { /* 忽略：隐私模式等 */ }
+  applyTheme(next);
+}
+
+function initTheme() {
+  let saved = null;
+  try { saved = localStorage.getItem(THEME_KEY); } catch { /* 忽略 */ }
+  applyTheme(saved === 'light' ? 'light' : 'dark');
+}
+
 /** 创建元素：props 支持 class/text/dataset/on* 事件，其余作为属性。 */
 function h(tag, props = {}, ...children) {
   const node = document.createElement(tag);
@@ -195,6 +221,14 @@ let liveSource = null;
 let liveRefreshTimer = null;
 let livePollTimer = null;
 
+function setLiveState(tone, text) {
+  const el = $('#live-state');
+  if (!el) return;
+  el.className = 'live-state ' + tone;
+  const label = $('#live-text');
+  if (label) label.textContent = text;
+}
+
 function scheduleLiveRefresh(delay = 300) {
   if (liveRefreshTimer) return;
   liveRefreshTimer = setTimeout(async () => {
@@ -234,17 +268,20 @@ function closeLive() {
 function connectLive() {
   if (liveSource) return;
   if (typeof EventSource !== 'function') {
+    setLiveState('muted', '轮询刷新 · 15 秒');
     startLivePolling();
     return;
   }
   liveSource = new EventSource('/admin/api/events');
   liveSource.onopen = () => {
+    setLiveState('ok', '实时 · 已连接');
     stopLivePolling();
     scheduleLiveRefresh(0);
   };
   liveSource.addEventListener('change', () => scheduleLiveRefresh());
   liveSource.onerror = () => {
     // 浏览器会自动重连；断线期间用低频轮询兜底，并探测会话是否已过期。
+    setLiveState('warn', '重连中 · 轮询兜底');
     startLivePolling();
     api('GET', '/status').then((st) => { state.status = st; }).catch((err) => {
       if (err instanceof ApiError && err.status === 401) {
@@ -305,7 +342,7 @@ async function enterApp() {
     await loadStatus();
   } catch (err) { handleError(err); return; }
   connectLive();
-  switchTab(state.tab);
+  switchTab(tabFromHash() || state.tab);
 }
 
 // ---------- 状态与标签 ----------
@@ -321,14 +358,28 @@ function applyStatus(st) {
   $('#stat-online').textContent = String(online);
   $('#stat-online-item').classList.toggle('live', online > 0);
   $('#stat-pending').textContent = String(c.pendingPairings ?? 0);
+  $('#last-updated').textContent = '更新于 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
 }
 
 async function loadStatus() {
   applyStatus(await api('GET', '/status'));
 }
 
-function switchTab(name) {
+function tabFromHash() {
+  const name = location.hash.replace(/^#/, '');
+  return TABS.includes(name) ? name : null;
+}
+
+function syncTabFromHash() {
+  const name = tabFromHash();
+  if (name && name !== state.tab) switchTab(name, { fromHash: true });
+}
+
+function switchTab(name, opts = {}) {
   if (!TABS.includes(name)) name = 'vaults';
+  if (!opts.fromHash && location.hash !== '#' + name) {
+    history.pushState(null, '', '#' + name);
+  }
   state.tab = name;
   for (const btn of $all('.tabs [role="tab"]')) {
     const active = btn.dataset.tab === name;
@@ -1101,7 +1152,12 @@ async function openVaultStatus(vaultId, vault) {
 
 // ---------- 弹窗 ----------
 
+let modalOpener = null;
+
 function openModal(title, bodyNodes, actionNodes, opts = {}) {
+  if ($('#modal').hidden) {
+    modalOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  }
   $('#modal-title').textContent = title;
   $('#modal-body').replaceChildren(...bodyNodes);
   $('#modal-actions').replaceChildren(...actionNodes);
@@ -1114,6 +1170,10 @@ function openModal(title, bodyNodes, actionNodes, opts = {}) {
 function closeModal() {
   $('#modal').hidden = true;
   clearVaultStatus();
+  if (modalOpener && document.contains(modalOpener) && modalOpener.offsetParent !== null) {
+    modalOpener.focus();
+  }
+  modalOpener = null;
 }
 
 // ---------- 启动 ----------
@@ -1121,7 +1181,21 @@ function closeModal() {
 function bindEvents() {
   $('#login-form').addEventListener('submit', submitLogin);
   $('#btn-logout').addEventListener('click', logout);
-  $('#btn-refresh').addEventListener('click', refreshAll);
+  $('#btn-theme').addEventListener('click', toggleTheme);
+  $('#btn-refresh').addEventListener('click', async () => {
+    const btn = $('#btn-refresh');
+    if (btn.disabled) return;
+    btn.disabled = true;
+    btn.textContent = '刷新中…';
+    try {
+      await refreshAll();
+    } catch (err) {
+      toast(errorText(err));
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '刷新';
+    }
+  });
   $('#btn-new-vault').addEventListener('click', newVaultModal);
   $('#btn-new-backup').addEventListener('click', createBackup);
   $('#btn-upload-backup').addEventListener('click', uploadBackup);
@@ -1134,12 +1208,27 @@ function bindEvents() {
   $('#pairings-filter').addEventListener('change', () => { loadPairings().catch(handleError); });
   $('#devices-filter').addEventListener('change', () => { loadDevices().catch(handleError); });
   $('#modal').addEventListener('click', (event) => { if (event.target === $('#modal')) closeModal(); });
+  window.addEventListener('hashchange', syncTabFromHash);
+  window.addEventListener('popstate', syncTabFromHash);
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && !$('#modal').hidden) closeModal();
+    const modal = $('#modal');
+    if (modal.hidden) return;
+    if (event.key === 'Escape') { closeModal(); return; }
+    if (event.key !== 'Tab') return;
+    const focusable = $all('a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])', modal)
+      .filter((el) => el.offsetParent !== null);
+    if (focusable.length === 0) { event.preventDefault(); return; }
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    const active = document.activeElement;
+    if (!modal.contains(active)) { event.preventDefault(); first.focus(); return; }
+    if (event.shiftKey && active === first) { event.preventDefault(); last.focus(); }
+    else if (!event.shiftKey && active === last) { event.preventDefault(); first.focus(); }
   });
 }
 
 async function boot() {
+  initTheme();
   bindEvents();
   try {
     const res = await fetch('/admin/api/status', { credentials: 'same-origin' });
@@ -1149,7 +1238,7 @@ async function boot() {
     showApp();
     connectLive();
     applyStatus(st);
-    switchTab('vaults');
+    switchTab(tabFromHash() || 'vaults');
   } catch {
     showLogin('无法连接到 Hub，请刷新重试');
   }

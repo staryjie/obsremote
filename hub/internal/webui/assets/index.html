@@ -1,8 +1,9 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
   <title>obsremote 管理</title>
   <link rel="stylesheet" href="/admin/assets/styles.css">
 </head>
@@ -10,8 +11,9 @@
   <main id="login-view" class="login" hidden>
     <section class="login-card">
       <div class="login-head">
+        <span class="brand-mark" aria-hidden="true"></span>
         <h1>obsremote</h1>
-        <p class="login-sub">Obsidian 局域网同步 Hub · 管理控制台</p>
+        <p class="login-sub">OBSIDIAN LAN SYNC HUB · 管理控制台</p>
       </div>
       <form id="login-form" autocomplete="off">
         <label for="login-token">管理令牌</label>
@@ -26,30 +28,53 @@
 
   <div id="app-view" class="shell" hidden>
     <aside class="sidebar">
-      <div class="brand"><strong>obsremote</strong><span id="app-version" class="version mono"></span></div>
+      <div class="brand"><span class="brand-mark" aria-hidden="true"></span><strong>obsremote</strong><span id="app-version" class="version mono"></span></div>
 
       <nav class="tabs" role="tablist" aria-label="管理功能">
-        <button role="tab" data-tab="vaults" aria-selected="true">Vault</button>
-        <button role="tab" data-tab="pairings" aria-selected="false">配对码</button>
-        <button role="tab" data-tab="devices" aria-selected="false">设备</button>
-        <button role="tab" data-tab="backups" aria-selected="false">备份</button>
-        <button role="tab" data-tab="maintenance" aria-selected="false">维护</button>
+        <button role="tab" data-tab="vaults" aria-selected="true">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="5.5" rx="7.5" ry="2.8"/><path d="M4.5 5.5v6c0 1.55 3.36 2.8 7.5 2.8s7.5-1.25 7.5-2.8v-6"/><path d="M4.5 11.5v6c0 1.55 3.36 2.8 7.5 2.8s7.5-1.25 7.5-2.8v-6"/></svg>
+          <span>Vault</span>
+        </button>
+        <button role="tab" data-tab="pairings" aria-selected="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="m10.8 12.2 8.7-8.7"/><path d="m15.5 7.5 3 3"/></svg>
+          <span>配对码</span>
+        </button>
+        <button role="tab" data-tab="devices" aria-selected="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8"/><path d="M12 16v4"/></svg>
+          <span>设备</span>
+        </button>
+        <button role="tab" data-tab="backups" aria-selected="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="5" rx="1.5"/><path d="M5 9.5V19a1.5 1.5 0 0 0 1.5 1.5h11A1.5 1.5 0 0 0 19 19V9.5"/><path d="M10 13.5h4"/></svg>
+          <span>备份</span>
+        </button>
+        <button role="tab" data-tab="maintenance" aria-selected="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h8"/><circle cx="15" cy="7" r="2.5"/><path d="M17.5 7H20"/><path d="M4 17h2.5"/><circle cx="9" cy="17" r="2.5"/><path d="M11.5 17H20"/></svg>
+          <span>维护</span>
+        </button>
       </nav>
 
       <div class="sidebar-foot">
+        <button id="btn-theme" type="button" class="quiet">切换浅色</button>
         <button id="btn-refresh" type="button" class="quiet">刷新</button>
         <button id="btn-logout" type="button" class="quiet">退出登录</button>
       </div>
     </aside>
 
     <main class="main">
-      <div class="readout" aria-live="polite">
-        <span class="readout-item"><span class="readout-label">Vault</span><span class="readout-value mono" id="stat-vaults">0</span></span>
-        <span class="readout-item"><span class="readout-label">已设密钥</span><span class="readout-value mono" id="stat-keyed">0</span></span>
-        <span class="readout-item"><span class="readout-label">活跃设备</span><span class="readout-value mono" id="stat-devices">0</span></span>
-        <span class="readout-item" id="stat-online-item"><span class="readout-label">在线设备</span><span class="readout-value mono" id="stat-online">0</span></span>
-        <span class="readout-item"><span class="readout-label">待用配对码</span><span class="readout-value mono" id="stat-pending">0</span></span>
-      </div>
+      <section class="readout" aria-label="系统概览">
+        <div class="readout-head">
+          <span class="eyebrow">系统概览</span>
+          <span class="live-state muted" id="live-state"><span class="dot"></span><span id="live-text">连接中</span></span>
+          <span class="readout-updated" id="last-updated"></span>
+        </div>
+        <div class="kpis">
+          <div class="kpi"><span class="kpi-label">Vault</span><span class="kpi-value mono" id="stat-vaults">0</span></div>
+          <div class="kpi"><span class="kpi-label">已设密钥</span><span class="kpi-value mono" id="stat-keyed">0</span></div>
+          <div class="kpi"><span class="kpi-label">活跃设备</span><span class="kpi-value mono" id="stat-devices">0</span></div>
+          <div class="kpi" id="stat-online-item"><span class="kpi-label">在线设备</span><span class="kpi-value mono" id="stat-online">0</span></div>
+          <div class="kpi"><span class="kpi-label">待用配对码</span><span class="kpi-value mono" id="stat-pending">0</span></div>
+        </div>
+      </section>
 
       <section id="tab-vaults" class="panel" role="tabpanel" aria-label="Vault">
         <div class="panel-head">
