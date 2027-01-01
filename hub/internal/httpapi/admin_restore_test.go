@@ -41,7 +41,10 @@ func (a *adminTestEnv) uploadBackup(t *testing.T, cookie, filename string, conte
 }
 
 func TestAdminBackupUploadAndRestoreRequest(t *testing.T) {
-	a := newAdminTestEnv(t, nil)
+	a := newAdminTestEnv(t, func(d *Deps) {
+		d.BackupKeepDays = 7
+		d.BackupKeepMax = 5
+	})
 	cookie := a.login(t)
 
 	w := a.do(http.MethodPost, "/admin/api/backups", cookie, nil, true)
@@ -66,6 +69,10 @@ func TestAdminBackupUploadAndRestoreRequest(t *testing.T) {
 			Pending *backup.RestoreRequest `json:"pending"`
 			Last    *backup.RestoreResult  `json:"last"`
 		} `json:"restore"`
+		Retention struct {
+			KeepDays int `json:"keepDays"`
+			KeepMax  int `json:"keepMax"`
+		} `json:"retention"`
 	}
 	decodeJSON(t, w, &list)
 	if len(list.Backups) != 1 || list.Backups[0].Name != created.Name {
@@ -73,6 +80,9 @@ func TestAdminBackupUploadAndRestoreRequest(t *testing.T) {
 	}
 	if list.Restore.Pending != nil || list.Restore.Last != nil {
 		t.Fatalf("restore should be empty: %+v", list.Restore)
+	}
+	if list.Retention.KeepDays != 7 || list.Retention.KeepMax != 5 {
+		t.Fatalf("retention = %+v", list.Retention)
 	}
 
 	// 登记恢复：CSRF 校验、确认名不一致、备份不存在。

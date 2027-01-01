@@ -847,6 +847,10 @@ func (d Deps) handleAdminListBackups(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"backups": out,
+		"retention": gin.H{
+			"keepDays": d.BackupKeepDays,
+			"keepMax":  d.BackupKeepMax,
+		},
 		"restore": gin.H{
 			"pending": pending,
 			"last":    last,

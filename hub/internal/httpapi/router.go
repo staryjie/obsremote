@@ -56,8 +56,11 @@ type Deps struct {
 	DataDir            string
 	PairingTTLSeconds  int
 	DeviceTokenTTLDays int
-	Retention          store.RetentionPolicy
-	EventsPolicy       store.EventsPolicy
+	// BackupKeepDays / BackupKeepMax 是 data/backups 的自动清理策略（<=0 表示不限制），供管理页展示。
+	BackupKeepDays int
+	BackupKeepMax  int
+	Retention      store.RetentionPolicy
+	EventsPolicy   store.EventsPolicy
 }
 
 // NewRouter 构建路由。M1 提供健康检查、配对兑换与 vault 密钥读取/写入。

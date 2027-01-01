@@ -487,6 +487,7 @@ obsremote/
 - `events.retention_days=7`、`events.max_events_per_vault=100000`；先按时间删过期事件，再按每 vault 数量上限只留最新若干条。
 - GC 同时清理：已删修订的父子边、按引用重算 `blobs.refcount` 后 0 引用的 blob 元数据行（blob 磁盘文件由 M2 blob 存储层负责清理）。
 - blob 文件删除失败的残留（DB 行已删、磁盘文件仍在）不阻塞 GC；由 `admin blobs prune` 或管理界面维护页按「DB 无对应行」判定清理。
+- 备份保留：`retention.backup_keep_days=7`、`retention.backup_keep_max=5`；Hub 启动与每日 GC 时清理 `data/backups/` 下合法备份包（按名称中的 UTC 时间，无时间戳则按文件 mtime，从最旧删起；最新一份与待恢复请求引用的备份始终保留；任一项 `<=0` 表示该维度不限制），手动 `admin backup prune [-dry-run]`；管理页 Backups 读取 `GET /admin/api/backups` 的 `retention` 字段显示策略。
 - 每日自动 GC（Hub 进程内每 24 小时一次，结果写结构化日志）+ 手动 `admin gc`（可带上面的覆盖参数）。
 - 限速：配对码兑换按客户端 IP 固定窗口限速，`auth.redeem_per_minute` 可配（默认 10），超限返回 429 `rate_limited`；过期桶在 bucket 数超过 1024 时清扫。
 
@@ -497,6 +498,8 @@ data_dir: /data
 retention:
   window_days: 30
   max_revisions_per_file: 50
+  backup_keep_days: 7
+  backup_keep_max: 5
 events:
   retention_days: 7
   max_events_per_vault: 100000

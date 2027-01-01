@@ -12,6 +12,11 @@ retention:
   # CRDT 文档层清理宽限期小时数（<=0 表示不清理）：每个文件保留最新快照，
   # 已被最新快照覆盖且创建时间早于 now-grace 的 doc_updates 与旧 doc_snapshots 会被每日 GC 删除。
   doc_grace_hours: 24
+  # data/backups 下备份包的保留天数：早于 now-days 的自动清理；<=0 表示不按天数清理。
+  backup_keep_days: 7
+  # data/backups 下最多保留的备份份数：超出时从最旧的删起；<=0 表示不按份数限制。
+  # 最新一份备份与只待执行的恢复请求引用的备份始终保留。
+  backup_keep_max: 5
 events:
   # 同步事件保留天数。
   retention_days: 7

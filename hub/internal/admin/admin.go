@@ -36,6 +36,7 @@ const usageText = `用法:
   obsremote-hub admin gc             [-config path] [-window-days N] [-max-revisions-per-file N]
                                      [-events-retention-days N] [-max-events-per-vault N]
   obsremote-hub admin backup         [-config path] -out <file.tar.gz>
+  obsremote-hub admin backup prune   [-config path] [-dry-run]
   obsremote-hub admin restore        [-config path] -from <file.tar.gz> -yes
   obsremote-hub admin blobs prune    [-config path] [-dry-run]
 `
@@ -56,6 +57,9 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	case "gc":
 		return runGC(args[1:], stdout, stderr)
 	case "backup":
+		if len(args) > 1 && args[1] == "prune" {
+			return runBackupPrune(args[2:], stdout, stderr)
+		}
 		return runBackup(args[1:], stdout, stderr)
 	case "restore":
 		return runRestore(args[1:], stdout, stderr)
@@ -92,6 +96,30 @@ func runBackup(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "out=%s\nsize_bytes=%d\nfiles=%d\ndb_bytes=%d\nschema=%d\nblobs=%d\n",
 		sum.OutPath, sum.SizeBytes, sum.Files, sum.DBBytes, sum.SchemaVer, sum.BlobFiles)
+	return 0
+}
+
+// runBackupPrune 按保留策略清理 data/backups 下的旧备份（最新一份与待恢复备份始终保留）。
+func runBackupPrune(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("backup prune", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", "", "config yaml path")
+	dryRun := fs.Bool("dry-run", false, "只列出将被删除的备份，不删除")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "load config: %v\n", err)
+		return 1
+	}
+	res, err := backup.Prune(cfg.DataDir, cfg.Retention.BackupKeepDays, cfg.Retention.BackupKeepMax, time.Now(), backup.PruneOptions{DryRun: *dryRun})
+	if err != nil {
+		fmt.Fprintf(stderr, "backup prune: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "removed=%d\nremoved_bytes=%d\nkept=%d\nfailed=%d\n",
+		len(res.Removed), res.RemovedBytes, res.Kept, res.Failed)
 	return 0
 }
 

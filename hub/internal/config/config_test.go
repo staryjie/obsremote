@@ -26,6 +26,27 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Auth.DeviceTokenTTLDays != 30 {
 		t.Fatalf("device token ttl default = %d, want 30", cfg.Auth.DeviceTokenTTLDays)
 	}
+	if cfg.Retention.BackupKeepDays != 7 || cfg.Retention.BackupKeepMax != 5 {
+		t.Fatalf("backup retention defaults = %+v", cfg.Retention)
+	}
+}
+
+func TestLoadFileOverridesBackupRetention(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(path, []byte("retention:\n  backup_keep_days: 3\n  backup_keep_max: 2\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Retention.BackupKeepDays != 3 || cfg.Retention.BackupKeepMax != 2 {
+		t.Fatalf("backup retention = %+v", cfg.Retention)
+	}
+	if cfg.Retention.WindowDays != 30 {
+		t.Fatalf("window_days default lost: %+v", cfg.Retention)
+	}
 }
 
 func TestLoadFileOverridesBlobGraceHours(t *testing.T) {

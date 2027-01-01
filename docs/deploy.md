@@ -148,6 +148,7 @@ docker compose start hub
 ```
 
 - 备份文件建议定期拷到另一台机器或对象存储（异地）。
+- 自动清理：Hub 按 `retention.backup_keep_days`（默认 7 天）与 `retention.backup_keep_max`（默认 5 份）在启动时与每日 GC 时清理 `data/backups/` 下的备份（按文件名中的 UTC 时间、无时间戳按文件 mtime，从最旧删起；最新一份与待恢复请求引用的备份始终保留；配置为 0 表示不限制）。清理范围含 `data/backups/` 下 CLI 手动备份与 Web 备份（`backup-*.tar.gz`、`obsremote-*.tar.gz` 等合法 `.tar.gz` 名称），手动执行：`docker compose exec hub obsremote-hub admin backup prune -dry-run`（去掉 `-dry-run` 即真删）。上面 crontab 的 `find -mtime` 清理行可按需保留或去掉。
 
 ## 7. 恢复
 

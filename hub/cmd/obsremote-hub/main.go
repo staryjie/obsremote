@@ -66,6 +66,9 @@ func main() {
 		logger.Info("pending restore applied", zap.String("backup", result.Backup))
 	}
 
+	// 启动后立即清理一次旧备份，避免 backups 目录无限增长（失败只记日志）。
+	pruneBackups(cfg, logger)
+
 	st, err := store.Open(filepath.Join(cfg.DataDir, "db", "obsremote.sqlite"))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "open store: %v\n", err)
@@ -100,6 +103,8 @@ func main() {
 		DataDir:            cfg.DataDir,
 		PairingTTLSeconds:  cfg.Auth.PairingTTLSeconds,
 		DeviceTokenTTLDays: cfg.Auth.DeviceTokenTTLDays,
+		BackupKeepDays:     cfg.Retention.BackupKeepDays,
+		BackupKeepMax:      cfg.Retention.BackupKeepMax,
 		Retention: store.RetentionPolicy{
 			WindowDays:          cfg.Retention.WindowDays,
 			MaxRevisionsPerFile: cfg.Retention.MaxRevisionsPerFile,
@@ -157,6 +162,7 @@ func main() {
 					zap.Int64("blobs", counts.Blobs),
 					zap.Int64("events", counts.Events),
 					zap.Int("blob_file_errors", failed))
+				pruneBackups(cfg, logger)
 			}
 		}
 	}()
@@ -181,4 +187,22 @@ func main() {
 	case err := <-errc:
 		logger.Fatal("server error", zap.Error(err))
 	}
+}
+
+// pruneBackups 按 retention.backup_keep_days / backup_keep_max 清理 data/backups 下的旧备份；
+// 清理失败不影响 Hub 启动与每日 GC 的其它部分。
+func pruneBackups(cfg *config.Config, logger *zap.Logger) {
+	res, err := backup.Prune(cfg.DataDir, cfg.Retention.BackupKeepDays, cfg.Retention.BackupKeepMax, time.Now(), backup.PruneOptions{})
+	if err != nil {
+		logger.Error("backup prune failed", zap.Error(err))
+		return
+	}
+	if len(res.Removed) == 0 && res.Failed == 0 {
+		return
+	}
+	logger.Info("backup prune done",
+		zap.Int("removed", len(res.Removed)),
+		zap.Int64("removed_bytes", res.RemovedBytes),
+		zap.Int("kept", res.Kept),
+		zap.Int("failed", res.Failed))
 }

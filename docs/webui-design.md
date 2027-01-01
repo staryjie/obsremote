@@ -97,6 +97,7 @@
 - 配对码 `id` = SHA-256 摘要前 12 个 hex 字符（与 CLI 输出一致）；`status` 为 `active` / `used` / `expired`。设备 `status` 为 `active` / `expired` / `revoked`（`expiresAt:null` 表示永不过期）。时间统一 RFC3339（UTC）。
 - 删除 vault：数据库记录用 `store.DeleteVault`，然后 `blob.Store.RemoveVault` 删除密文目录；`confirm` 与路径不一致 → 400 `confirm_mismatch`；vault 不存在 → 404 `vault_not_found`。
 - `GET /admin/api/backups` 与下载/上传/恢复的 `name` 必须匹配 `^[A-Za-z0-9][A-Za-z0-9._-]*\.tar\.gz$` 且不含路径分隔符；否则 400 `invalid_request`。新建备份命名 `backup-<UTC yyyymmdd-hhmmss>.tar.gz`，写入 `data/backups`（已存在同名时加 `-1`、`-2` 后缀）。备份在 Hub 运行时执行是安全的（`backup.Create` 用 SQLite 快照，M6 已验证）。
+- 备份清理：`GET /admin/api/backups` 额外返回 `retention: {keepDays, keepMax}`（来自 `retention.backup_keep_days` / `retention.backup_keep_max`，默认 7 / 5，0 表示不限制）；Hub 启动与每日 GC 调用 `backup.Prune` 清理 `data/backups/` 下旧备份（按名称时间、回退 mtime，从最旧删起，最新一份与待恢复请求引用的备份始终保留）。Backups 页显示策略提示；等价 CLI：`obsremote-hub admin backup prune [-config path] [-dry-run]`。
 - 恢复采用两阶段：`POST /admin/api/backups/restore` 先用 `backup.Validate` 完整校验备份（tar 白名单、manifest sha256/size、SQLite integrity_check、schema 版本一致），通过后原子写入 `data/restore-request.json`；Hub 下次启动时在 `store.Open` 之前调用 `backup.ApplyPendingRestore` 执行 `backup.Restore`，并写 `data/restore-result.json`（成功/失败都记录并移除请求；失败时旧数据保持）。恢复成功或失败后页面 `GET /admin/api/backups` 的 `restore.last` 给出结果要点（`restoredFiles`、`totalBytes`、`schemaVersion`、旧目录路径或错误）。共享的 `ValidBackupName`、请求/结果读写函数在 `internal/backup/pending.go`。
 - 上传备份：`MaxBytesReader` 限制 2 GiB（`too_large` 413），`c.FormFile("file")`，写入 `data/backups/` 前先落临时文件并 `backup.Validate`，校验失败即删除临时文件；`chmod 0644` 后重命名为目标名（不覆盖已有文件）。
 - 残留密文清理：`POST /admin/api/blobs/prune` 调 `admin.PruneBlobFiles(store, blob, false)`，扫描磁盘 blob 文件并删除 `blobs` 表中没有对应行的（含 GC/vault 删除时物理删除失败的残留），不删 DB 行；响应计数中 `orphanFiles` 为发现的孤儿数、`deleted` 为实际删除数、`failed`/`errors` 为失败文件。另有 CLI 等价命令 `obsremote-hub admin blobs prune [-dry-run]`。
@@ -148,7 +149,7 @@
 | D6 | v1 功能范围 | 状态 + vault + pairing + device + GC + backup 下载 | 多管理员/审计/设置编辑（保留策略热更新）：超出「把现有 CLI 搬到 Web」的范围。 |
 | D7 | 会话策略 | 绝对过期 12 小时、不续期、不「记住我」；登录 10 次/分钟/IP | 长时间记住登录：便利但漏设备风险；短 1 小时：操作体验差。 |
 | D8 | 删除 vault 确认 | 服务器要求 `confirm` 等于 vault id；页面须输入完整 vault id | 简单「确定吗」弹窗：防误删不够；输入固定词（如 DELETE）：不看 id 就通过。 |
-| D9 | 备份文件策略 | `data/backups/backup-<UTC>.tar.gz`，下载走 API 白名单校验；不自动清理 | 允许任意文件名：下载有路径穿越风险；自动清理：容易删掉唯一备份。 |
+| D9 | 备份文件策略 | `data/backups/backup-<UTC>.tar.gz`，下载走 API 白名单校验；自动清理由 `retention.backup_keep_days`（默认 7 天）/`backup_keep_max`（默认 5 份）控制，最新一份与待恢复备份始终保留 | 允许任意文件名：下载有路径穿越风险；不做保护直接按时间删：容易删掉唯一备份或待恢复备份。 |
 
 ## 10. 实施记录
 
@@ -161,5 +162,6 @@
   - `DELETE /admin/api/vaults/:vault_id` 响应里的 `deleted.blobs` 是数据库登记的 blob 行数（`DeleteCounts.Blobs`），物理密文目录由 `blobDirRemoved` 反映——与 §5 表格的字段名保持一致，但含义以本条为准。
   - 登录限速器与设备配对兑换限速器各自独立（`AdminLoginLimiter` 与 `RedeemLimiter` 分开），默认都是 10 次/分钟/IP。
   - `go test ./...` 全绿（`httpapi` 3.7s，其余包正常）；`go vet ./...` 无输出。
+- **后续（备份自动清理）**：`internal/backup/prune.go` 的 `Prune` + 配置 `retention.backup_keep_days/backup_keep_max`（默认 7/5），`main.go` 启动与每日 GC 调用；`GET /admin/api/backups` 返回 `retention`；Backups 页显示策略；CLI `admin backup prune [-dry-run]`；测试 `prune_test.go`、`config_test.go`、`admin_test.go`、`admin_restore_test.go` 覆盖。
 
 - **追加：备份恢复（0.0.16，`feature/web-backup-restore` 分支）**：`internal/backup/pending.go` 的请求/结果文件与 `ApplyPendingRestore`、`backup.Validate` 抽出；`main.go` 在 `store.Open` 前执行待恢复；`httpapi/admin.go` 上传/登记/取消接口与 GET 列表的 `restore` 字段；WebUI Backups 页上传、恢复弹窗、待恢复/上次结果展示与轮询。`go test ./...`（backup、httpapi 新测试）与 `node --check app.js` 通过；已部署 fnOS 并用管理 API 登录确认 `GET /admin/api/backups` 返回 `restore:{pending,last}`。

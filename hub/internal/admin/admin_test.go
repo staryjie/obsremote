@@ -564,3 +564,56 @@ func TestRunRestoreRequiresYes(t *testing.T) {
 		t.Fatalf("restore without -from exit = %d", code)
 	}
 }
+
+func TestRunBackupPrune(t *testing.T) {
+	cfgPath, dataDir := writeConfig(t)
+	content := fmt.Sprintf("data_dir: %s\nretention:\n  backup_keep_days: 3\n  backup_keep_max: 2\n",
+		strings.ReplaceAll(dataDir, `\`, `/`))
+	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	dir := filepath.Join(dataDir, "backups")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir backups: %v", err)
+	}
+	names := []string{
+		"backup-20200101-000000.tar.gz",
+		"backup-20200102-000000.tar.gz",
+		"backup-20200103-000000.tar.gz",
+	}
+	for _, name := range names {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("data"), 0o644); err != nil {
+			t.Fatalf("write backup %s: %v", name, err)
+		}
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := Run([]string{"backup", "prune", "-config", cfgPath, "-dry-run"}, &out, &errBuf); code != 0 {
+		t.Fatalf("backup prune -dry-run exit = %d stderr = %s", code, errBuf.String())
+	}
+	kv := parseKV(t, out.String())
+	if kv["removed"] != "2" || kv["removed_bytes"] != "8" || kv["kept"] != "1" || kv["failed"] != "0" {
+		t.Fatalf("dry-run output = %v", kv)
+	}
+	for _, name := range names {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Fatalf("dry-run must not delete %s: %v", name, err)
+		}
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"backup", "prune", "-config", cfgPath}, &out, &errBuf); code != 0 {
+		t.Fatalf("backup prune exit = %d stderr = %s", code, errBuf.String())
+	}
+	kv = parseKV(t, out.String())
+	if kv["removed"] != "2" || kv["kept"] != "1" {
+		t.Fatalf("prune output = %v", kv)
+	}
+	if _, err := os.Stat(filepath.Join(dir, names[0])); !os.IsNotExist(err) {
+		t.Fatalf("oldest backup should be deleted, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, names[2])); err != nil {
+		t.Fatalf("newest backup should be kept: %v", err)
+	}
+}

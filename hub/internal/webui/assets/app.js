@@ -9,6 +9,7 @@ const state = {
   pairings: [],
   devices: [],
   backups: [],
+  backupRetention: null,
   restore: null,
 };
 
@@ -565,9 +566,24 @@ function confirmRevokeDevice(device) {
 async function loadBackups() {
   const data = await api('GET', '/backups');
   state.backups = data.backups || [];
+  state.backupRetention = data.retention || null;
   state.restore = data.restore || null;
   renderBackups();
+  renderBackupRetention();
   renderRestoreStatus();
+}
+
+function renderBackupRetention() {
+  const el = $('#backup-retention');
+  const r = state.backupRetention || {};
+  el.replaceChildren();
+  el.hidden = true;
+  if (!(r.keepDays > 0) && !(r.keepMax > 0)) return;
+  const parts = [];
+  if (r.keepMax > 0) parts.push(`最多保留 ${r.keepMax} 份`);
+  if (r.keepDays > 0) parts.push(`超过 ${r.keepDays} 天的自动清理`);
+  el.hidden = false;
+  el.textContent = `自动清理：${parts.join('，')}；最新一份与待恢复请求引用的备份始终保留（Hub 启动时与每日各执行一次）。`;
 }
 
 function renderBackups() {

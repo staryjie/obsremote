@@ -15,6 +15,10 @@ type Retention struct {
 	// DocGraceHours 是 CRDT 文档层（doc_updates/doc_snapshots）的清理宽限期：
 	// 只删除已被最新快照覆盖且创建时间早于 now-grace 的增量更新、以及超过宽限期的旧快照；<= 0 表示不清理。
 	DocGraceHours int `mapstructure:"doc_grace_hours"`
+	// BackupKeepDays 是 data/backups 下备份包的保留天数：早于 now-days 的会被自动清理；<= 0 表示不按天数清理。
+	BackupKeepDays int `mapstructure:"backup_keep_days"`
+	// BackupKeepMax 是 data/backups 下最多保留的备份份数：超出时从最旧的删起；<= 0 表示不按份数限制。
+	BackupKeepMax int `mapstructure:"backup_keep_max"`
 }
 
 type Events struct {
@@ -60,6 +64,8 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("retention.max_revisions_per_file", 50)
 	v.SetDefault("retention.blob_grace_hours", 24)
 	v.SetDefault("retention.doc_grace_hours", 24)
+	v.SetDefault("retention.backup_keep_days", 7)
+	v.SetDefault("retention.backup_keep_max", 5)
 	v.SetDefault("events.retention_days", 7)
 	v.SetDefault("events.max_events_per_vault", 100000)
 	v.SetDefault("auth.pairing_ttl_seconds", 600)
