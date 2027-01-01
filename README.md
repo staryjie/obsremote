@@ -53,6 +53,11 @@ npm run typecheck
 npm test
 npm run build
 
+# 管理页前端（hub/internal/webui/assets/app.js）的 JS 回归测试：jsdom + vitest
+cd webui-tests
+npm install
+npm test
+
 # Hub：拉依赖、vet/test、启动（默认监听 0.0.0.0:8787，可用 -config 或 OBSREMOTE_* 环境变量）
 cd hub
 go mod tidy

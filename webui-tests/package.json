@@ -1,0 +1,14 @@
+{
+  "name": "obsremote-webui-tests",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Hub 管理页（hub/internal/webui/assets）的 DOM 交互回归测试，独立于插件与 Hub 的构建",
+  "type": "module",
+  "scripts": {
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "jsdom": "31.3.0",
+    "vitest": "5.1.2"
+  }
+}
