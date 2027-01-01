@@ -264,6 +264,8 @@ type Device struct {
 	RevokedAt  sql.NullInt64
 	// ExpiresAt 是设备令牌的到期时间（毫秒）；NULL 表示永不过期。
 	ExpiresAt sql.NullInt64
+	// DisabledAt 是设备被禁用的时间（毫秒）；NULL 表示未禁用。禁用可逆。
+	DisabledAt sql.NullInt64
 }
 
 func (s *Store) CreateDevice(deviceID, vaultID string, tokenHash []byte, createdAt int64, expiresAt sql.NullInt64) error {
@@ -276,15 +278,30 @@ func (s *Store) CreateDevice(deviceID, vaultID string, tokenHash []byte, created
 }
 
 func (s *Store) FindDeviceByTokenHash(tokenHash []byte) (*Device, error) {
-	row := s.db.QueryRow(`SELECT device_id, vault_id, token_hash, name, created_at, last_seen_at, revoked_at, expires_at
+	row := s.db.QueryRow(`SELECT device_id, vault_id, token_hash, name, created_at, last_seen_at, revoked_at, expires_at, disabled_at
 		FROM devices WHERE token_hash = ?`, tokenHash)
 	d := &Device{}
-	err := row.Scan(&d.DeviceID, &d.VaultID, &d.TokenHash, &d.Name, &d.CreatedAt, &d.LastSeenAt, &d.RevokedAt, &d.ExpiresAt)
+	err := row.Scan(&d.DeviceID, &d.VaultID, &d.TokenHash, &d.Name, &d.CreatedAt, &d.LastSeenAt, &d.RevokedAt, &d.ExpiresAt, &d.DisabledAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, fmt.Errorf("find device: %w", err)
+	}
+	return d, nil
+}
+
+// GetDevice 按设备 ID 读取设备记录。
+func (s *Store) GetDevice(deviceID string) (*Device, error) {
+	row := s.db.QueryRow(`SELECT device_id, vault_id, token_hash, name, created_at, last_seen_at, revoked_at, expires_at, disabled_at
+		FROM devices WHERE device_id = ?`, deviceID)
+	d := &Device{}
+	err := row.Scan(&d.DeviceID, &d.VaultID, &d.TokenHash, &d.Name, &d.CreatedAt, &d.LastSeenAt, &d.RevokedAt, &d.ExpiresAt, &d.DisabledAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get device: %w", err)
 	}
 	return d, nil
 }
@@ -299,6 +316,98 @@ func (s *Store) RevokeDevice(deviceID string, nowMs int64) (int64, error) {
 		return 0, fmt.Errorf("revoke device rows: %w", err)
 	}
 	return n, nil
+}
+
+// DisableDevice 禁用设备（可逆），返回受影响行数；已吊销或已禁用的设备不受影响。
+func (s *Store) DisableDevice(deviceID string, nowMs int64) (int64, error) {
+	res, err := s.db.Exec(`UPDATE devices SET disabled_at = ? WHERE device_id = ? AND revoked_at IS NULL AND disabled_at IS NULL`, nowMs, deviceID)
+	if err != nil {
+		return 0, fmt.Errorf("disable device: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("disable device rows: %w", err)
+	}
+	return n, nil
+}
+
+// EnableDevice 解除禁用，返回受影响行数；未禁用的设备不受影响。
+func (s *Store) EnableDevice(deviceID string) (int64, error) {
+	res, err := s.db.Exec(`UPDATE devices SET disabled_at = NULL WHERE device_id = ? AND revoked_at IS NULL AND disabled_at IS NOT NULL`, deviceID)
+	if err != nil {
+		return 0, fmt.Errorf("enable device: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("enable device rows: %w", err)
+	}
+	return n, nil
+}
+
+// DeleteDevice 删除设备记录及其同步状态行，返回受影响行数。
+func (s *Store) DeleteDevice(deviceID string) (int64, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, fmt.Errorf("delete device begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`DELETE FROM device_status WHERE device_id = ?`, deviceID); err != nil {
+		return 0, fmt.Errorf("delete device status: %w", err)
+	}
+	res, err := tx.Exec(`DELETE FROM devices WHERE device_id = ?`, deviceID)
+	if err != nil {
+		return 0, fmt.Errorf("delete device: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("delete device rows: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("delete device commit: %w", err)
+	}
+	return n, nil
+}
+
+// DeleteInvalidDevices 删除全部已吊销与已过期的设备（ttlDays=0 表示不按过期判断），
+// 返回被删除设备的 ID 与所属 vault，便于调用方断开在线连接。
+func (s *Store) DeleteInvalidDevices(nowMs int64, ttlDays int) ([]Device, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, fmt.Errorf("delete invalid devices begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.Query(`SELECT device_id, vault_id FROM devices
+		WHERE revoked_at IS NOT NULL OR (? > 0 AND expires_at IS NOT NULL AND expires_at <= ?)`, ttlDays, nowMs)
+	if err != nil {
+		return nil, fmt.Errorf("list invalid devices: %w", err)
+	}
+	var out []Device
+	for rows.Next() {
+		var d Device
+		if err := rows.Scan(&d.DeviceID, &d.VaultID); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("scan invalid device: %w", err)
+		}
+		out = append(out, d)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("close invalid devices: %w", err)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate invalid devices: %w", err)
+	}
+	for _, d := range out {
+		if _, err := tx.Exec(`DELETE FROM device_status WHERE device_id = ?`, d.DeviceID); err != nil {
+			return nil, fmt.Errorf("delete device status: %w", err)
+		}
+		if _, err := tx.Exec(`DELETE FROM devices WHERE device_id = ?`, d.DeviceID); err != nil {
+			return nil, fmt.Errorf("delete device: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("delete invalid devices commit: %w", err)
+	}
+	return out, nil
 }
 
 func (s *Store) TouchDevice(deviceID string, nowMs int64) error {
@@ -337,7 +446,7 @@ func (s *Store) ListVaults(nowMs int64) ([]VaultSummary, error) {
 	rows, err := s.db.Query(`SELECT v.vault_id, v.name, v.created_at, v.kdf_alg, v.kdf_ops, v.kdf_mem_kib, v.kdf_salt, v.wrapped_key,
 		v.wrapped_ver, v.key_version, v.crdt_enabled,
 		(SELECT COUNT(*) FROM devices d WHERE d.vault_id = v.vault_id),
-		(SELECT COUNT(*) FROM devices d WHERE d.vault_id = v.vault_id AND d.revoked_at IS NULL),
+		(SELECT COUNT(*) FROM devices d WHERE d.vault_id = v.vault_id AND d.revoked_at IS NULL AND d.disabled_at IS NULL),
 		(SELECT COUNT(*) FROM pairing_codes p WHERE p.vault_id = v.vault_id AND p.used_at IS NULL AND p.expires_at > ?)
 		FROM vaults v ORDER BY v.created_at, v.vault_id`, nowMs)
 	if err != nil {
@@ -393,7 +502,7 @@ func (s *Store) ListPairingCodes(vaultID string) ([]PairingCode, error) {
 
 // ListDevices 列出设备；vaultID 为空串表示全部 vault。
 func (s *Store) ListDevices(vaultID string) ([]Device, error) {
-	rows, err := s.db.Query(`SELECT device_id, vault_id, token_hash, name, created_at, last_seen_at, revoked_at, expires_at
+	rows, err := s.db.Query(`SELECT device_id, vault_id, token_hash, name, created_at, last_seen_at, revoked_at, expires_at, disabled_at
 		FROM devices WHERE (? = '' OR vault_id = ?) ORDER BY created_at, device_id`, vaultID, vaultID)
 	if err != nil {
 		return nil, fmt.Errorf("list devices: %w", err)
@@ -402,7 +511,7 @@ func (s *Store) ListDevices(vaultID string) ([]Device, error) {
 	var out []Device
 	for rows.Next() {
 		var d Device
-		if err := rows.Scan(&d.DeviceID, &d.VaultID, &d.TokenHash, &d.Name, &d.CreatedAt, &d.LastSeenAt, &d.RevokedAt, &d.ExpiresAt); err != nil {
+		if err := rows.Scan(&d.DeviceID, &d.VaultID, &d.TokenHash, &d.Name, &d.CreatedAt, &d.LastSeenAt, &d.RevokedAt, &d.ExpiresAt, &d.DisabledAt); err != nil {
 			return nil, fmt.Errorf("scan device: %w", err)
 		}
 		out = append(out, d)

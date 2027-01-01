@@ -153,7 +153,10 @@ function errorText(code) {
     csrf_required: '请求被拒绝（缺少校验头），请刷新页面重试',
     unauthorized: '会话已过期，请重新登录',
     vault_not_found: 'vault 不存在',
-    device_not_found: '设备不存在或已吊销',
+    device_not_found: '设备不存在',
+    device_revoked: '设备已被吊销',
+    device_disabled: '设备已被禁用',
+    invalid_state: '设备当前状态不允许该操作，请刷新后重试',
     confirm_mismatch: '确认内容与 vault id 不一致',
     invalid_backup: '备份包无效或不兼容（详情见 Hub 日志）',
     backup_exists: '已存在同名备份，请改名后再上传',
@@ -556,16 +559,23 @@ function renderDevices() {
   table.hidden = empty;
   $('#devices-empty').hidden = !empty;
 
+  const statusClass = { active: 'ok', disabled: 'warn', expired: 'warn', revoked: 'muted' };
+  const statusText = { active: '正常', disabled: '已禁用', expired: '已过期', revoked: '已吊销' };
   for (const d of state.devices) {
-    const active = d.status === 'active';
-    const revoked = d.status === 'revoked';
     const ops = h('td', { class: 'ops' });
-    if (!revoked) {
+    if (d.status === 'active') {
+      ops.append(h('button', { type: 'button', onclick: () => confirmDisableDevice(d) }, '禁用'));
+    }
+    if (d.status === 'disabled') {
+      ops.append(h('button', { type: 'button', onclick: () => confirmEnableDevice(d) }, '启用'));
+    }
+    if (d.status === 'active' || d.status === 'disabled' || d.status === 'expired') {
       ops.append(h('button', { type: 'button', onclick: () => confirmRenewDevice(d) }, '续期'));
     }
-    if (!revoked) {
+    if (d.status === 'active' || d.status === 'disabled') {
       ops.append(h('button', { type: 'button', class: 'danger', onclick: () => confirmRevokeDevice(d) }, '吊销'));
     }
+    ops.append(h('button', { type: 'button', class: 'danger', onclick: () => confirmDeleteDevice(d) }, '删除'));
     tbody.append(h('tr', {},
       h('td', {},
         d.name ? h('div', { class: 'vault-name', text: d.name }) : null,
@@ -580,10 +590,98 @@ function renderDevices() {
       h('td', {}, syncBadge(d), h('div', { class: 'cell-sub', text: `cursor ${d.cursorSeq ?? 0}` })),
       h('td', { text: d.lastSeenAt ? fmtTime(d.lastSeenAt) : '—' }),
       h('td', { text: d.expiresAt ? fmtTime(d.expiresAt) : '永不过期' }),
-      h('td', {}, h('span', { class: 'badge ' + (active ? 'ok' : 'warn') }, d.status)),
+      h('td', {},
+        h('span', { class: 'badge ' + (statusClass[d.status] || 'warn') }, statusText[d.status] || d.status),
+        d.disabledAt ? h('div', { class: 'cell-sub', text: fmtTime(d.disabledAt) }) : null,
+      ),
       ops,
     ));
   }
+}
+
+function deviceLabel(device) {
+  return device.name ? `${device.name}（${shortId(device.deviceId)}）` : shortId(device.deviceId);
+}
+
+function deviceActionModal(device, opts) {
+  const run = h('button', {
+    type: 'button', class: opts.confirmClass || 'primary',
+    onclick: async () => {
+      try {
+        await api('POST', '/devices/' + encodeURIComponent(device.deviceId) + '/' + opts.action);
+        closeModal();
+        toast(opts.done);
+        await loadStatus();
+        await loadDevices();
+      } catch (err) { handleError(err); }
+    },
+  }, opts.confirmText);
+  openModal(opts.title, [
+    h('p', {}, opts.desc),
+    h('p', { class: 'mono break' }, deviceLabel(device)),
+  ], [
+    h('button', { type: 'button', onclick: closeModal }, '取消'),
+    run,
+  ]);
+}
+
+function confirmDisableDevice(device) {
+  deviceActionModal(device, {
+    title: '禁用设备', action: 'disable', confirmText: '确认禁用', confirmClass: 'danger',
+    desc: '禁用后该设备令牌立即失效、在线连接断开；之后可以重新启用，无需重新配对。',
+    done: '设备已禁用',
+  });
+}
+
+function confirmEnableDevice(device) {
+  deviceActionModal(device, {
+    title: '启用设备', action: 'enable', confirmText: '确认启用',
+    desc: '启用后该设备令牌恢复可用（到期时间不变）。',
+    done: '设备已启用',
+  });
+}
+
+function confirmDeleteDevice(device) {
+  const run = h('button', {
+    type: 'button', class: 'danger',
+    onclick: async () => {
+      try {
+        await api('DELETE', '/devices/' + encodeURIComponent(device.deviceId));
+        closeModal();
+        toast('设备已删除');
+        await loadStatus();
+        await loadDevices();
+      } catch (err) { handleError(err); }
+    },
+  }, '确认删除');
+  openModal('删除设备', [
+    h('p', {}, '删除后该设备记录与同步状态将被永久清除，且不可恢复；如需继续使用须重新配对。'),
+    h('p', { class: 'mono break' }, deviceLabel(device)),
+  ], [
+    h('button', { type: 'button', onclick: closeModal }, '取消'),
+    run,
+  ]);
+}
+
+function confirmPruneDevices() {
+  const run = h('button', {
+    type: 'button', class: 'danger',
+    onclick: async () => {
+      try {
+        const res = await api('POST', '/devices/prune');
+        closeModal();
+        toast('已删除 ' + (res.deleted ?? 0) + ' 台失效设备');
+        await loadStatus();
+        await loadDevices();
+      } catch (err) { handleError(err); }
+    },
+  }, '确认清理');
+  openModal('清理已失效设备', [
+    h('p', {}, '将永久删除所有已吊销与已过期的设备记录（不包含已禁用但未过期的设备）。'),
+  ], [
+    h('button', { type: 'button', onclick: closeModal }, '取消'),
+    run,
+  ]);
 }
 
 function confirmRenewDevice(device) {
@@ -600,6 +698,7 @@ function confirmRenewDevice(device) {
   }, '确认续期');
   openModal('续期设备', [
     h('p', {}, '续期后设备令牌的有效期从当前时间重新计算（Hub 未启用过期时保持永不过期）。'),
+    device.name ? h('p', {}, device.name) : null,
     h('p', { class: 'mono break' }, device.deviceId),
   ], [
     h('button', { type: 'button', onclick: closeModal }, '取消'),
@@ -622,6 +721,7 @@ function confirmRevokeDevice(device) {
   }, '确认吊销');
   openModal('吊销设备', [
     h('p', {}, '吊销后该设备令牌立即失效，需要重新配对才能同步。'),
+    device.name ? h('p', {}, device.name) : null,
     h('p', { class: 'mono break' }, device.deviceId),
   ], [
     h('button', { type: 'button', onclick: closeModal }, '取消'),
@@ -965,6 +1065,7 @@ function bindEvents() {
   $('#btn-upload-backup').addEventListener('click', uploadBackup);
   $('#btn-gc').addEventListener('click', runGC);
   $('#btn-prune-blobs').addEventListener('click', pruneBlobFiles);
+  $('#btn-prune-devices').addEventListener('click', confirmPruneDevices);
   for (const btn of $all('.tabs [role="tab"]')) {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
   }

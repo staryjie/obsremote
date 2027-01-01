@@ -176,8 +176,16 @@ func (d Deps) requireDevice() gin.HandlerFunc {
 			return
 		}
 		dev, err := d.Store.FindDeviceByTokenHash(auth.HashToken(token))
-		if err != nil || dev.RevokedAt.Valid {
+		if err != nil {
 			abortJSON(c, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		if dev.RevokedAt.Valid {
+			abortJSON(c, http.StatusUnauthorized, "device_revoked")
+			return
+		}
+		if dev.DisabledAt.Valid {
+			abortJSON(c, http.StatusUnauthorized, "device_disabled")
 			return
 		}
 		if d.DeviceTokenTTLDays > 0 && dev.ExpiresAt.Valid {

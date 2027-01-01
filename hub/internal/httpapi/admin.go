@@ -181,6 +181,10 @@ func (d Deps) registerAdmin(r *gin.Engine) {
 	adminProtected.GET("/devices", d.handleAdminListDevices)
 	adminProtected.POST("/devices/:device_id/revoke", d.handleAdminRevokeDevice)
 	adminProtected.POST("/devices/:device_id/renew", d.handleAdminRenewDevice)
+	adminProtected.POST("/devices/:device_id/disable", d.handleAdminDisableDevice)
+	adminProtected.POST("/devices/:device_id/enable", d.handleAdminEnableDevice)
+	adminProtected.DELETE("/devices/:device_id", d.handleAdminDeleteDevice)
+	adminProtected.POST("/devices/prune", d.handleAdminPruneDevices)
 	adminProtected.POST("/gc", d.handleAdminGC)
 	adminProtected.POST("/blobs/prune", d.handleAdminPruneBlobs)
 	adminProtected.GET("/backups", d.handleAdminListBackups)
@@ -691,6 +695,7 @@ func (d Deps) handleAdminListDevices(c *gin.Context) {
 			"lastSeenAt":     nullableMillisJSON(it.LastSeenAt.Valid, it.LastSeenAt.Int64),
 			"revokedAt":      nullableMillisJSON(it.RevokedAt.Valid, it.RevokedAt.Int64),
 			"expiresAt":      nullableMillisJSON(it.ExpiresAt.Valid, it.ExpiresAt.Int64),
+			"disabledAt":     nullableMillisJSON(it.DisabledAt.Valid, it.DisabledAt.Int64),
 			"status":         status,
 			"cursorSeq":      st.CursorSeq,
 			"pendingUploads": st.PendingUploads,
@@ -711,7 +716,115 @@ func (d Deps) handleAdminRevokeDevice(c *gin.Context) {
 		return
 	}
 	deviceID := c.Param("device_id")
+	dev, err := d.Store.GetDevice(deviceID)
+	if err != nil {
+		d.deviceAdminError(c, err)
+		return
+	}
+	if dev.RevokedAt.Valid {
+		abortJSON(c, http.StatusConflict, "invalid_state")
+		return
+	}
 	n, err := d.Store.RevokeDevice(deviceID, d.adminNow().UnixMilli())
+	if err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	if n == 0 {
+		abortJSON(c, http.StatusConflict, "invalid_state")
+		return
+	}
+	d.disconnectDevice(dev.VaultID, deviceID)
+	c.JSON(http.StatusOK, gin.H{"revoked": n})
+}
+
+func (d Deps) deviceAdminError(c *gin.Context, err error) {
+	if errors.Is(err, store.ErrNotFound) {
+		abortJSON(c, http.StatusNotFound, "device_not_found")
+		return
+	}
+	c.Error(err)
+	abortJSON(c, http.StatusInternalServerError, "internal")
+}
+
+// disconnectDevice 断开设备的在线连接（禁用、吊销、删除、批量清理后调用）。
+func (d Deps) disconnectDevice(vaultID, deviceID string) {
+	if d.Realtime != nil {
+		d.Realtime.DisconnectDevice(vaultID, deviceID)
+	}
+}
+
+func (d Deps) handleAdminDisableDevice(c *gin.Context) {
+	if d.Store == nil {
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	deviceID := c.Param("device_id")
+	dev, err := d.Store.GetDevice(deviceID)
+	if err != nil {
+		d.deviceAdminError(c, err)
+		return
+	}
+	nowMS := d.adminNow().UnixMilli()
+	if deviceStatusLabel(*dev, nowMS, d.DeviceTokenTTLDays) != "active" {
+		abortJSON(c, http.StatusConflict, "invalid_state")
+		return
+	}
+	n, err := d.Store.DisableDevice(deviceID, nowMS)
+	if err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	if n == 0 {
+		abortJSON(c, http.StatusConflict, "invalid_state")
+		return
+	}
+	d.disconnectDevice(dev.VaultID, deviceID)
+	c.JSON(http.StatusOK, gin.H{"disabled": n, "disabledAt": timeMillisJSON(nowMS)})
+}
+
+func (d Deps) handleAdminEnableDevice(c *gin.Context) {
+	if d.Store == nil {
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	deviceID := c.Param("device_id")
+	dev, err := d.Store.GetDevice(deviceID)
+	if err != nil {
+		d.deviceAdminError(c, err)
+		return
+	}
+	if deviceStatusLabel(*dev, d.adminNow().UnixMilli(), d.DeviceTokenTTLDays) != "disabled" {
+		abortJSON(c, http.StatusConflict, "invalid_state")
+		return
+	}
+	n, err := d.Store.EnableDevice(deviceID)
+	if err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	if n == 0 {
+		abortJSON(c, http.StatusConflict, "invalid_state")
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"enabled": n})
+}
+
+func (d Deps) handleAdminDeleteDevice(c *gin.Context) {
+	if d.Store == nil {
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	deviceID := c.Param("device_id")
+	dev, err := d.Store.GetDevice(deviceID)
+	if err != nil {
+		d.deviceAdminError(c, err)
+		return
+	}
+	n, err := d.Store.DeleteDevice(deviceID)
 	if err != nil {
 		c.Error(err)
 		abortJSON(c, http.StatusInternalServerError, "internal")
@@ -721,7 +834,26 @@ func (d Deps) handleAdminRevokeDevice(c *gin.Context) {
 		abortJSON(c, http.StatusNotFound, "device_not_found")
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"revoked": n})
+	d.disconnectDevice(dev.VaultID, deviceID)
+	c.JSON(http.StatusOK, gin.H{"deleted": n})
+}
+
+// handleAdminPruneDevices 删除全部已吊销与已过期的设备，并断开它们的在线连接。
+func (d Deps) handleAdminPruneDevices(c *gin.Context) {
+	if d.Store == nil {
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	deleted, err := d.Store.DeleteInvalidDevices(d.adminNow().UnixMilli(), d.DeviceTokenTTLDays)
+	if err != nil {
+		c.Error(err)
+		abortJSON(c, http.StatusInternalServerError, "internal")
+		return
+	}
+	for _, dev := range deleted {
+		d.disconnectDevice(dev.VaultID, dev.DeviceID)
+	}
+	c.JSON(http.StatusOK, gin.H{"deleted": len(deleted)})
 }
 
 func (d Deps) handleAdminRenewDevice(c *gin.Context) {

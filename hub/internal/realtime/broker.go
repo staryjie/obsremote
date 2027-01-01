@@ -153,6 +153,45 @@ func (b *Broker) Devices(vaultID string) []string {
 	return deviceListLocked(b.devices[vaultID])
 }
 
+// DisconnectDevice 关闭某设备在 vault 内的全部订阅，用于禁用/吊销/删除设备后立即断开在线连接。
+func (b *Broker) DisconnectDevice(vaultID, deviceID string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
+	set := b.subs[vaultID]
+	if set == nil {
+		return
+	}
+	removed := 0
+	for sub := range set {
+		if sub.deviceID != deviceID || sub.closed {
+			continue
+		}
+		sub.closed = true
+		delete(set, sub)
+		close(sub.Ch)
+		removed++
+	}
+	if removed == 0 {
+		return
+	}
+	if len(set) == 0 {
+		delete(b.subs, vaultID)
+	}
+	if counts := b.devices[vaultID]; counts != nil {
+		delete(counts, deviceID)
+		if len(counts) == 0 {
+			delete(b.devices, vaultID)
+		}
+	}
+	presence := Message{Kind: KindPresence, Devices: deviceListLocked(b.devices[vaultID])}
+	for other := range set {
+		deliver(other, presence)
+	}
+}
+
 // Close 关闭全部订阅通道。
 func (b *Broker) Close() {
 	b.mu.Lock()

@@ -76,7 +76,10 @@
       <section id="tab-devices" class="panel" role="tabpanel" hidden>
         <div class="panel-head">
           <h2>设备</h2>
-          <label class="inline">筛选 <select id="devices-filter"><option value="">全部 vaults</option></select></label>
+          <div class="actions">
+            <label class="inline">筛选 <select id="devices-filter"><option value="">全部 vaults</option></select></label>
+            <button id="btn-prune-devices" type="button">清理已失效设备</button>
+          </div>
         </div>
         <div class="table-wrap">
           <table id="devices-table">

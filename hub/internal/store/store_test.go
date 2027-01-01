@@ -221,6 +221,103 @@ func TestDeviceTokenExpiry(t *testing.T) {
 	}
 }
 
+func TestDeviceDisableEnableDeleteAndPrune(t *testing.T) {
+	st, _ := openTemp(t)
+	defer func() { _ = st.Close() }()
+	now := int64(10_000)
+	if err := st.CreateVault("v1", "", now); err != nil {
+		t.Fatalf("create v1: %v", err)
+	}
+	if err := st.CreateVault("v2", "", now); err != nil {
+		t.Fatalf("create v2: %v", err)
+	}
+	if err := st.CreateDevice("d1", "v1", []byte("th1"), now, sql.NullInt64{}); err != nil {
+		t.Fatalf("create d1: %v", err)
+	}
+	if err := st.CreateDevice("d2", "v1", []byte("th2"), now, sql.NullInt64{Int64: now - 1, Valid: true}); err != nil {
+		t.Fatalf("create d2: %v", err)
+	}
+	if err := st.CreateDevice("d3", "v2", []byte("th3"), now, sql.NullInt64{}); err != nil {
+		t.Fatalf("create d3: %v", err)
+	}
+	if err := st.CreateDevice("d4", "v2", []byte("th4"), now, sql.NullInt64{}); err != nil {
+		t.Fatalf("create d4: %v", err)
+	}
+	if _, err := st.RevokeDevice("d3", now); err != nil {
+		t.Fatalf("revoke d3: %v", err)
+	}
+
+	// 禁用：可逆，禁用后不再计入 active。
+	if n, err := st.DisableDevice("d1", now); err != nil || n != 1 {
+		t.Fatalf("disable d1 = (%d, %v)", n, err)
+	}
+	if n, err := st.DisableDevice("d1", now); err != nil || n != 0 {
+		t.Fatalf("disable d1 again = (%d, %v)", n, err)
+	}
+	d1, err := st.FindDeviceByTokenHash([]byte("th1"))
+	if err != nil || !d1.DisabledAt.Valid || d1.DisabledAt.Int64 != now {
+		t.Fatalf("d1 after disable = (%+v, %v)", d1, err)
+	}
+	sums, err := st.ListVaults(now)
+	if err != nil || len(sums) != 2 {
+		t.Fatalf("list vaults = (%+v, %v)", sums, err)
+	}
+	byID := map[string]VaultSummary{}
+	for _, s := range sums {
+		byID[s.Vault.VaultID] = s
+	}
+	if byID["v1"].ActiveDevices != 1 || byID["v1"].Devices != 2 || byID["v2"].ActiveDevices != 1 || byID["v2"].Devices != 2 {
+		t.Fatalf("vault summary = %+v", byID)
+	}
+	if n, err := st.EnableDevice("d1"); err != nil || n != 1 {
+		t.Fatalf("enable d1 = (%d, %v)", n, err)
+	}
+	if n, err := st.EnableDevice("d1"); err != nil || n != 0 {
+		t.Fatalf("enable d1 again = (%d, %v)", n, err)
+	}
+	d1, _ = st.GetDevice("d1")
+	if d1 == nil || d1.DisabledAt.Valid {
+		t.Fatalf("d1 after enable = %+v", d1)
+	}
+
+	// 清理已吊销（d3）与已过期（d2），不影响活跃设备。
+	deleted, err := st.DeleteInvalidDevices(now, 30)
+	if err != nil || len(deleted) != 2 {
+		t.Fatalf("prune = (%+v, %v)", deleted, err)
+	}
+	for _, d := range deleted {
+		if d.DeviceID != "d2" && d.DeviceID != "d3" {
+			t.Fatalf("unexpected pruned device %q", d.DeviceID)
+		}
+	}
+	if _, err := st.GetDevice("d2"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("d2 still exists: %v", err)
+	}
+	// ttlDays=0 时只清理吊销设备，不按过期判断。
+	if err := st.CreateDevice("d5", "v1", []byte("th5"), now, sql.NullInt64{Int64: now - 1, Valid: true}); err != nil {
+		t.Fatalf("create d5: %v", err)
+	}
+	deleted, err = st.DeleteInvalidDevices(now, 0)
+	if err != nil || len(deleted) != 0 {
+		t.Fatalf("prune with ttl 0 = (%+v, %v)", deleted, err)
+	}
+
+	// 删除设备会一并删除其同步状态行。
+	if err := st.SaveDeviceStatus("v1", "d1", DeviceReport{CursorSeq: 5, PendingUploads: 1}, now); err != nil {
+		t.Fatalf("save device status: %v", err)
+	}
+	if n, err := st.DeleteDevice("d1"); err != nil || n != 1 {
+		t.Fatalf("delete d1 = (%d, %v)", n, err)
+	}
+	if n, err := st.DeleteDevice("d1"); err != nil || n != 0 {
+		t.Fatalf("delete d1 again = (%d, %v)", n, err)
+	}
+	statuses, err := st.ListDeviceStatuses("v1")
+	if err != nil || len(statuses) != 0 {
+		t.Fatalf("device status rows after delete = (%+v, %v)", statuses, err)
+	}
+}
+
 func TestListVaultsAndAdminLists(t *testing.T) {
 	st, _ := openTemp(t)
 	defer func() { _ = st.Close() }()

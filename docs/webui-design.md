@@ -36,6 +36,7 @@
 | A11 | `POST /admin/api/backups/upload` 接收 `multipart/form-data` 的 `file` 字段，只接受校验通过的 `.tar.gz` 备份；同名 409 `backup_exists`，无效包 400 `invalid_backup` 且不落盘；无 CSRF 403。 |
 | A12 | `POST /admin/api/backups/restore` 必须 `{name, confirm}` 与备份名一致且备份存在，返回 202 `{status:"pending",...}` 并写入 `data/restore-request.json`；`DELETE /admin/api/backups/restore` 取消待恢复；Hub 下次启动在打开数据库前执行恢复并写 `data/restore-result.json`，列表中返回 `restore.pending` / `restore.last`。 |
 | A13 | 已登录 `GET /admin/api/events` 返回 `text/event-stream` 并先收到 `event: ready`；任意写请求成功后收到 `event: change`；未登录返回 401。 |
+| A14 | 设备禁用后原 token 访问立即 401 `device_disabled` 且在线 WS 连接断开，重新启用后恢复；吊销返回 `device_revoked`；删除后设备记录与同步状态行消失；`POST /admin/api/devices/prune` 只清理已吊销与已过期设备；状态不允许的操作返回 409 `invalid_state`。 |
 
 ## 3. 路由与静态资源
 
@@ -80,9 +81,13 @@
 | DELETE | `/admin/api/vaults/:vault_id` | `{confirm:"<vaultId>"}` | 200 `{deleted:{devices, pairingCodes, files, revisions, revisionParents, revisionChunks, blobs, events, blobFilesDeleted}}` |
 | POST | `/admin/api/vaults/:vault_id/pairings` | `{ttlSeconds?}` | 201 `{pairingCode, expiresAt}` |
 | GET | `/admin/api/pairings` | query `vault_id`（可空） | `{pairings:[{id, vaultId, createdAt, expiresAt, usedAt, status}]}` |
-| GET | `/admin/api/devices` | query `vault_id`（可空） | `{devices:[{deviceId, name, vaultId, createdAt, lastSeenAt, expiresAt, revokedAt, status, online, cursorSeq, pendingUploads, lag, lastSyncAt, lastError, reportedAt, platform, appVersion}]}` |
+| GET | `/admin/api/devices` | query `vault_id`（可空） | `{devices:[{deviceId, name, vaultId, createdAt, lastSeenAt, expiresAt, revokedAt, disabledAt, status, online, cursorSeq, pendingUploads, lag, lastSyncAt, lastError, reportedAt, platform, appVersion}]}` |
 | POST | `/admin/api/devices/:device_id/revoke` | — | 200 `{revoked:1}` |
 | POST | `/admin/api/devices/:device_id/renew` | — | 200 `{renewed:1, expiresAt}`；未启用过期时 `expiresAt:null` |
+| POST | `/admin/api/devices/:device_id/disable` | — | 200 `{disabled:1, disabledAt}`；设备不存在 404 `device_not_found`；状态不允许（已吊销/已过期/已禁用）409 `invalid_state` |
+| POST | `/admin/api/devices/:device_id/enable` | — | 200 `{enabled:1}`；未禁用 409 `invalid_state` |
+| DELETE | `/admin/api/devices/:device_id` | — | 200 `{deleted:1}`；不存在 404 `device_not_found` |
+| POST | `/admin/api/devices/prune` | — | 200 `{deleted:N}`，删除全部已吊销与已过期设备 |
 | POST | `/admin/api/gc` | — | 200 `{revisions, revisionParents, revisionChunks, blobs, events, blobFilesDeleted, blobFileErrors}` |
 | POST | `/admin/api/blobs/prune` | — | 200 `{blobRows, blobFiles, orphanFiles, deleted, deletedBytes, failed, errors?}` |
 | GET | `/admin/api/backups` | — | `{backups:[{name, sizeBytes, createdAt}], restore:{pending, last}}` |
@@ -96,14 +101,14 @@
 
 - `ttlSeconds`：缺省或 0 = 配置默认 `auth.pairing_ttl_seconds`；范围 60–86400，越界 400 `invalid_request`。新建 vault 与生成配对码都返回**一次性的明文配对码**（与 CLI 行为一致），列表中不再出现明文。
 - `name`：可选的人类识别名称，去首尾空白后最多 64 个字符、禁止控制字符，否则 400 `invalid_request`；空串表示未命名（界面回退显示短 id）。名称只是管理标签：协议、插件与库内引用的仍是 `vault_id`；`PATCH` 可改名或清除名称。
-- 配对码 `id` = SHA-256 摘要前 12 个 hex 字符（与 CLI 输出一致）；`status` 为 `active` / `used` / `expired`。设备 `status` 为 `active` / `expired` / `revoked`（`expiresAt:null` 表示永不过期）。时间统一 RFC3339（UTC）。
+- 配对码 `id` = SHA-256 摘要前 12 个 hex 字符（与 CLI 输出一致）；`status` 为 `active` / `used` / `expired`。设备 `status` 为 `active` / `expired` / `disabled` / `revoked`（优先级 revoked > expired > disabled > active；`expiresAt:null` 表示永不过期；`disabledAt` 非空表示已禁用）。设备鉴权：不存在 401 `unauthorized`，已吊销 401 `device_revoked`，已禁用 401 `device_disabled`，已过期 401 `token_expired`；禁用/吊销/删除/清理会立即关闭该设备的在线 WS 订阅。时间统一 RFC3339（UTC）。
 - 删除 vault：数据库记录用 `store.DeleteVault`，然后 `blob.Store.RemoveVault` 删除密文目录；`confirm` 与路径不一致 → 400 `confirm_mismatch`；vault 不存在 → 404 `vault_not_found`。
 - `GET /admin/api/backups` 与下载/上传/恢复的 `name` 必须匹配 `^[A-Za-z0-9][A-Za-z0-9._-]*\.tar\.gz$` 且不含路径分隔符；否则 400 `invalid_request`。新建备份命名 `backup-<UTC yyyymmdd-hhmmss>.tar.gz`，写入 `data/backups`（已存在同名时加 `-1`、`-2` 后缀）。备份在 Hub 运行时执行是安全的（`backup.Create` 用 SQLite 快照，M6 已验证）。
 - 备份清理：`GET /admin/api/backups` 额外返回 `retention: {keepDays, keepMax}`（来自 `retention.backup_keep_days` / `retention.backup_keep_max`，默认 7 / 5，0 表示不限制）；Hub 启动与每日 GC 调用 `backup.Prune` 清理 `data/backups/` 下旧备份（按名称时间、回退 mtime，从最旧删起，最新一份与待恢复请求引用的备份始终保留）。Backups 页显示策略提示；等价 CLI：`obsremote-hub admin backup prune [-config path] [-dry-run]`。
 - 恢复采用两阶段：`POST /admin/api/backups/restore` 先用 `backup.Validate` 完整校验备份（tar 白名单、manifest sha256/size、SQLite integrity_check、schema 版本一致），通过后原子写入 `data/restore-request.json`；Hub 下次启动时在 `store.Open` 之前调用 `backup.ApplyPendingRestore` 执行 `backup.Restore`，并写 `data/restore-result.json`（成功/失败都记录并移除请求；失败时旧数据保持）。恢复成功或失败后页面 `GET /admin/api/backups` 的 `restore.last` 给出结果要点（`restoredFiles`、`totalBytes`、`schemaVersion`、旧目录路径或错误）。共享的 `ValidBackupName`、请求/结果读写函数在 `internal/backup/pending.go`。
 - 上传备份：`MaxBytesReader` 限制 2 GiB（`too_large` 413），`c.FormFile("file")`，写入 `data/backups/` 前先落临时文件并 `backup.Validate`，校验失败即删除临时文件；`chmod 0644` 后重命名为目标名（不覆盖已有文件）。
 - 残留密文清理：`POST /admin/api/blobs/prune` 调 `admin.PruneBlobFiles(store, blob, false)`，扫描磁盘 blob 文件并删除 `blobs` 表中没有对应行的（含 GC/vault 删除时物理删除失败的残留），不删 DB 行；响应计数中 `orphanFiles` 为发现的孤儿数、`deleted` 为实际删除数、`failed`/`errors` 为失败文件。另有 CLI 等价命令 `obsremote-hub admin blobs prune [-dry-run]`。
-- 其他错误码：`invalid_request`（400）、`vault_not_found` / `device_not_found` / `not_found`（404）、`internal`（500）。
+- 其他错误码：`invalid_request`（400）、`csrf_required`（403）、`vault_not_found` / `device_not_found` / `not_found`（404）、`invalid_state`（409）、`internal`（500）。
 - 实现位置：`internal/httpapi/admin.go`（handler + 会话存储）、`internal/webui`（静态资源）。配对码生成沿用 admin 包同一逻辑（3 次重试 `auth.GenerateCode` + `CreatePairingCode(HashCode(code))`），不复用 admin 包的数据库连接。
 - 设备状态：`online` 由实时 broker 的 WS 订阅推导；`pendingDevices` = 设备状态 active、已上报且（`lag = latestSeq - cursorSeq > 0` 或 `pendingUploads > 0`）的设备数；`lag` 与 `pendingDevices` 由 `latestSeq`、设备上报的 cursor 与待上传数计算；`lastActivityAt` 取该 vault 最近一条活动（events / doc_updates / doc_snapshots / revisions / files / blobs 的 created_at 最大值）。设备无法上报时页面显示“未上报”，不阻塞其他信息。
 - 设备状态上报安全：只接受设备名、游标、待上传数、最近同步时间、最近错误码、平台与 app 版本，不接收或存储任何文件路径、文件名或内容。
@@ -118,7 +123,7 @@
   2. 主视图：顶栏（版本、健康状态、刷新、退出登录）；标签页：
      - **Vaults**：表格（识别名称 + vault 短 id + 复制完整 id、创建时间、密钥是否已设置、设备数/在线数、同步状态（待同步设备数、协同开关、最近活动、密文占用）、待用配对码数）+「新建 vault」弹窗（可选填识别名称，留空即未命名；TTL 预设 10 分钟 / 1 小时 / 24 小时）+ 行内操作：状态（宽弹窗实时显示该 vault 的在线设备、同步统计、设备明细，随 SSE 事件刷新）、生成配对码（弹窗醒目展示 code 与过期时间、一键复制）、改名（留空清除名称）、删除（危险样式；弹窗要求输入完整 vault id 确认）。名称仅用于界面显示，协议与插件只用 `vault_id`。
      - **Pairings**：全部配对码状态表，可按 vault 筛选。
-     - **Devices**：全部设备表（设备名 + 短 id、vault 短 id、平台/版本、在线、同步（已同步 / 落后 N 条 / 待上传 N / 未上报）、最近出现、到期时间、状态），行内「续期」「吊销」（确认弹窗）。
+     - **Devices**：全部设备表（设备名 + 短 id、vault 短 id、平台/版本、在线、同步（已同步 / 落后 N 条 / 待上传 N / 未上报）、最近出现、到期时间、状态），面板顶部「清理已失效设备」按钮（确认弹窗，批量删除已吊销与已过期设备）；行内按状态给出操作（活跃：禁用/续期/吊销/删除；已禁用：启用/续期/吊销/删除；已过期：续期/删除；已吊销：删除），所有操作均经确认弹窗并显示设备名与 ID。
      - **Backups**：备份列表、立即备份按钮、上传备份（`<input type=file accept=".tar.gz">` +「上传备份」按钮，上传后清空选择框并刷新列表）、逐行下载与「恢复」按钮；「恢复」弹窗要求输入完整备份名确认后登记（`POST /admin/api/backups/restore`）；列表下方显示待恢复状态（含「取消待恢复」按钮）与上次恢复结果（成功/失败、文件数/数据量/schema/旧目录或错误）；提示「登记后重启 Hub 生效；Hub 运行期间不执行恢复」。
      - **维护**：GC 按钮 + 结果展示（各计数与 blob 文件删除/失败数）；「清理残留密文」按钮 + 结果展示（blob 行数、磁盘文件数、孤儿文件数、删除数/字节数、失败数）。
 - `fetch` 封装：`credentials: 'same-origin'`、写请求带 `X-Obsremote-Request: 1`、`Content-Type: application/json`；任何 401 自动回到登录视图；错误显示服务器返回的 `error` 码与可读说明。
@@ -170,3 +175,5 @@
 - **追加：备份恢复（0.0.16，`feature/web-backup-restore` 分支）**：`internal/backup/pending.go` 的请求/结果文件与 `ApplyPendingRestore`、`backup.Validate` 抽出；`main.go` 在 `store.Open` 前执行待恢复；`httpapi/admin.go` 上传/登记/取消接口与 GET 列表的 `restore` 字段；WebUI Backups 页上传、恢复弹窗、待恢复/上次结果展示与轮询。`go test ./...`（backup、httpapi 新测试）与 `node --check app.js` 通过；已部署 fnOS 并用管理 API 登录确认 `GET /admin/api/backups` 返回 `restore:{pending,last}`。
 
 - **追加：管理页 SSE 实时刷新（0.0.19，`feature/admin-sse` 分支）**：`internal/httpapi/adminevents.go` 的 `AdminEventBus`、`handleAdminEvents`（`ready`/`change`/`: ping`）与全局写请求成功通知中间件，WS 连接/断开也触发通知；`router.go` 增加 `Deps.AdminEvents` 并在 `registerAdmin` 注册 `GET /admin/api/events`；前端 `app.js` 用 `EventSource` 替换 10 秒轮询，300ms 防抖刷新状态总览、当前页签与已打开的 vault 状态弹窗，断线自动重连并降级 15 秒轮询，`showLogin` 关闭连接；测试 `adminevents_test.go` 覆盖广播器、401 与 SSE `ready`/`change`。`go test ./...` 与 `node --check app.js` 通过。
+
+- **追加：设备禁用/启用/删除/失效清理（`feature/device-management` 分支）**：迁移 `0008_device_disable.sql` 增加 `devices.disabled_at`；`store` 增加 `GetDevice`、`DisableDevice`、`EnableDevice`、`DeleteDevice`、`DeleteInvalidDevices`，`ListVaults` 的活跃设备数排除已禁用设备；`httpapi/router.go` 的 `requireDevice` 区分 `unauthorized` / `device_revoked` / `device_disabled` / `token_expired`；`httpapi/admin.go` 增加 disable/enable/delete/prune 接口，`realtime.Broker.DisconnectDevice` 在禁用、吊销、删除、清理后关闭该设备的在线订阅；CLI 增加 `device disable|enable|delete|prune` 并在 `device list` 显示 `disabled_at` 与 `status=disabled`；WebUI 增加「清理已失效设备」按钮与按状态的设备操作，插件 `HubApiError` 增加 `device_disabled`/`device_revoked` 文案。相关测试：`store_test.go`、`broker_test.go`、`admin_devices_test.go`、`admin_test.go`；`go test ./...`、`go vet ./...`、`npm run typecheck`、`npm test`（32 文件 275 用例）与 `node --check app.js` 通过。

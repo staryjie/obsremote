@@ -9,13 +9,16 @@ import (
 	"obsremote/hub/internal/store"
 )
 
-// deviceStatusLabel 计算设备状态标签：revoked 优先，其次 expired。
+// deviceStatusLabel 计算设备状态标签：revoked 优先，其次 expired、disabled。
 func deviceStatusLabel(it store.Device, nowMS int64, ttlDays int) string {
 	if it.RevokedAt.Valid {
 		return "revoked"
 	}
 	if ttlDays > 0 && it.ExpiresAt.Valid && it.ExpiresAt.Int64 <= nowMS {
 		return "expired"
+	}
+	if it.DisabledAt.Valid {
+		return "disabled"
 	}
 	return "active"
 }

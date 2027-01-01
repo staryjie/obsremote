@@ -492,7 +492,7 @@ func TestRunBackupAndRestore(t *testing.T) {
 	if kv["out"] != backupPath {
 		t.Fatalf("out = %q", kv["out"])
 	}
-	if kv["files"] != "2" || kv["blobs"] != "1" || kv["schema"] != "7" {
+	if kv["files"] != "2" || kv["blobs"] != "1" || kv["schema"] != "8" {
 		t.Fatalf("unexpected backup summary: %v", kv)
 	}
 	if _, err := os.Stat(backupPath); err != nil {
@@ -513,7 +513,7 @@ func TestRunBackupAndRestore(t *testing.T) {
 		t.Fatalf("restore exit = %d stderr = %s", code, errBuf.String())
 	}
 	kv = parseKV(t, out.String())
-	if kv["restored_files"] != "2" || kv["schema"] != "7" || kv["previous_db"] == "-" || !strings.Contains(kv["previous_db"], "db.pre-restore-") {
+	if kv["restored_files"] != "2" || kv["schema"] != "8" || kv["previous_db"] == "-" || !strings.Contains(kv["previous_db"], "db.pre-restore-") {
 		t.Fatalf("unexpected restore summary: %v", kv)
 	}
 	if !strings.Contains(kv["previous_blobs"], "blobs.pre-restore-") {
@@ -615,5 +615,82 @@ func TestRunBackupPrune(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, names[2])); err != nil {
 		t.Fatalf("newest backup should be kept: %v", err)
+	}
+}
+
+func TestRunDeviceDisableEnableDeleteAndPrune(t *testing.T) {
+	cfgPath, dataDir := writeConfig(t)
+	st := openAdminStore(t, dataDir)
+	now := time.Now().UnixMilli()
+	for _, id := range []string{"dev-a", "dev-b", "dev-c"} {
+		if err := st.CreateDevice(id, "vault-1", []byte("th-"+id), now, sql.NullInt64{}); err != nil {
+			t.Fatalf("create %s: %v", id, err)
+		}
+	}
+	var out, errBuf bytes.Buffer
+	if code := Run([]string{"device", "disable", "-config", cfgPath, "-device-id", "dev-a"}, &out, &errBuf); code != 0 {
+		t.Fatalf("disable exit = %d stderr = %s", code, errBuf.String())
+	}
+	if kv := parseKV(t, out.String()); kv["disabled"] != "1" {
+		t.Fatalf("disable output = %v", kv)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"device", "list", "-config", cfgPath, "-vault", "vault-1"}, &out, &errBuf); code != 0 {
+		t.Fatalf("list exit = %d stderr = %s", code, errBuf.String())
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	foundDisabled := false
+	for _, line := range lines {
+		if strings.Contains(line, "device_id=dev-a") {
+			if !strings.Contains(line, "status=disabled") || strings.Contains(line, "disabled_at=-") {
+				t.Fatalf("disabled device line = %q", line)
+			}
+			foundDisabled = true
+		}
+	}
+	if !foundDisabled {
+		t.Fatalf("dev-a not in list: %s", out.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"device", "disable", "-config", cfgPath, "-device-id", "dev-a"}, &out, &errBuf); code != 1 {
+		t.Fatalf("disable again exit = %d", code)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"device", "enable", "-config", cfgPath, "-device-id", "dev-a"}, &out, &errBuf); code != 0 {
+		t.Fatalf("enable exit = %d stderr = %s", code, errBuf.String())
+	}
+	if kv := parseKV(t, out.String()); kv["enabled"] != "1" {
+		t.Fatalf("enable output = %v", kv)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"device", "delete", "-config", cfgPath, "-device-id", "dev-b"}, &out, &errBuf); code != 0 {
+		t.Fatalf("delete exit = %d stderr = %s", code, errBuf.String())
+	}
+	if kv := parseKV(t, out.String()); kv["deleted"] != "1" {
+		t.Fatalf("delete output = %v", kv)
+	}
+	if _, err := st.GetDevice("dev-b"); err == nil {
+		t.Fatal("dev-b still exists after delete")
+	}
+	if _, err := st.RevokeDevice("dev-c", now); err != nil {
+		t.Fatalf("revoke dev-c: %v", err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"device", "prune", "-config", cfgPath}, &out, &errBuf); code != 0 {
+		t.Fatalf("prune exit = %d stderr = %s", code, errBuf.String())
+	}
+	if kv := parseKV(t, out.String()); kv["deleted"] != "1" {
+		t.Fatalf("prune output = %v", kv)
+	}
+	if _, err := st.GetDevice("dev-c"); err == nil {
+		t.Fatal("dev-c still exists after prune")
+	}
+	if _, err := st.GetDevice("dev-a"); err != nil {
+		t.Fatalf("dev-a should survive prune: %v", err)
 	}
 }

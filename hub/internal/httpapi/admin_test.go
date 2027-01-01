@@ -371,9 +371,9 @@ func TestAdminDeleteVaultAndDeviceRevoke(t *testing.T) {
 		t.Fatalf("revoked device access = %d %s", w2.Code, w2.Body.String())
 	}
 
-	// 重复吊销 → 404。
+	// 重复吊销 → 409 invalid_state。
 	w = a.do(http.MethodPost, "/admin/api/devices/"+redeemed.DeviceID+"/revoke", cookie, nil, true)
-	if w.Code != http.StatusNotFound || errorCode(t, w) != "device_not_found" {
+	if w.Code != http.StatusConflict || errorCode(t, w) != "invalid_state" {
 		t.Fatalf("revoke again = %d %s", w.Code, w.Body.String())
 	}
 

@@ -172,7 +172,11 @@ export class HubApiError extends Error {
       message ??
         (code === 'token_expired'
           ? '设备令牌已过期：请在 Hub 管理界面为该设备续期，或解除配对后重新配对'
-          : `Hub 请求失败（${status}${code ? `，${code}` : ''}）`),
+          : code === 'device_revoked'
+            ? '设备已被 Hub 吊销：请解除配对后重新配对'
+            : code === 'device_disabled'
+              ? '设备已被 Hub 禁用：请在 Hub 管理界面启用该设备，或解除配对后重新配对'
+              : `Hub 请求失败（${status}${code ? `，${code}` : ''}）`),
     );
     this.name = 'HubApiError';
   }

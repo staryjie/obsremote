@@ -169,7 +169,8 @@ CREATE TABLE devices (
   last_seen_at   INTEGER,
   revoked_at     INTEGER,
   name           TEXT NOT NULL DEFAULT '',   -- 迁移 0007：设备名（管理标签，可空）
-  expires_at     INTEGER                     -- 迁移 0006：NULL = 永不过期
+  expires_at     INTEGER,                    -- 迁移 0006：NULL = 永不过期
+  disabled_at    INTEGER                     -- 迁移 0008：NULL = 未禁用（禁用可逆）
 );
 
 -- 设备上报的同步状态（迁移 0007）
@@ -271,7 +272,7 @@ CREATE TABLE doc_snapshots (
 - **删除**与**回滚**都是“新修订”：删除 = manifest 内 `deleted:true`；回滚 = 用旧修订内容重新提交新修订（`parents=[当前 head]`）。服务端不理解语义，只存 DAG。
 - 多父节点（`revision_parents` 多行）表示一次合并提交。
 - `seq` 全局单调递增，作为客户端游标与事件顺序。
-- 迁移清单：`0001_init.sql`（上表主体）→ `0002_revision_chunks.sql`（CDC 分块）→ `0003_crdt.sql`（`doc_updates`/`doc_snapshots`/`events.update_id`）→ `0004_vault_name.sql` → `0005_vault_crdt.sql`（`vaults.crdt_enabled`）→ `0006_device_token_expiry.sql`（`devices.expires_at`）→ `0007_device_status.sql`（`devices.name`、`device_status`）；`doc_updates`/`doc_snapshots` 的 blob 计入 `blobs.refcount`，`DeleteVault` 同步清理；GC 按每文件最新快照的 `covered_seq` 与 `retention.doc_grace_hours`（默认 24h）清理已被覆盖且超宽限期的更新与旧快照（见 crdt-design D8）。
+- 迁移清单：`0001_init.sql`（上表主体）→ `0002_revision_chunks.sql`（CDC 分块）→ `0003_crdt.sql`（`doc_updates`/`doc_snapshots`/`events.update_id`）→ `0004_vault_name.sql` → `0005_vault_crdt.sql`（`vaults.crdt_enabled`）→ `0006_device_token_expiry.sql`（`devices.expires_at`）→ `0007_device_status.sql`（`devices.name`、`device_status`）→ `0008_device_disable.sql`（`devices.disabled_at`）；`doc_updates`/`doc_snapshots` 的 blob 计入 `blobs.refcount`，`DeleteVault` 同步清理；GC 按每文件最新快照的 `covered_seq` 与 `retention.doc_grace_hours`（默认 24h）清理已被覆盖且超宽限期的更新与旧快照（见 crdt-design D8）。
 
 ### 4.2 Blob 存储布局
 ```
@@ -460,7 +461,7 @@ obsremote/
 - **HTTP**：Gin；中间件：请求 ID（`X-Request-Id` 透传/生成）、访问日志（zap 结构化：方法、路由模板、状态码、耗时、客户端 IP、请求 ID，**不记录**请求体、`Authorization` 与配对码）、panic 恢复、鉴权（Bearer）、限速、请求体大小上限（blob 上传，如 512 MiB 可配）。
 - **运维探针**：`/healthz` 存活（版本 + 协议版本，不依赖存储）；`/readyz` 就绪（检查 SQLite 连通，失败返回 503）。
 - **SQLite 驱动**：优先 `modernc.org/sqlite`（纯 Go，免 CGO，便于静态构建/Docker 小镜像）；如遇性能问题再评估 `mattn/go-sqlite3`。
-- **迁移**：`migrations/*.sql`，启动时检查版本并执行；`schema_migrations` 记录。当前迁移：`0001_init.sql`、`0002_revision_chunks.sql`、`0003_crdt.sql`、`0004_vault_name.sql`、`0005_vault_crdt.sql`。
+- **迁移**：`migrations/*.sql`，启动时检查版本并执行；`schema_migrations` 记录。当前迁移：`0001_init.sql` … `0007_device_status.sql`、`0008_device_disable.sql`。
 - **管理 CLI**（同一二进制）：
   - `obsremote-hub admin vault create [-ttl 秒] [-name 名称]` → 输出 vault_id + name + 一次性配对码（TTL）
   - `obsremote-hub admin vault list` → 各 vault 的名称/密钥/设备/待用配对码计数
@@ -468,9 +469,13 @@ obsremote/
   - `obsremote-hub admin vault delete -vault <id> -yes` → 删除 vault 及其密钥包裹、设备、配对码与同步记录，并删除该 vault 的密文目录 `data/blobs/<vault_id>`（不带 `-yes` 拒绝执行；密文目录删除失败时数据库记录已删、命令返回 1，残留文件可用 `admin blobs prune` 或管理界面「清理残留密文」清理）
   - `obsremote-hub admin pairing create -vault <id> [-ttl 秒]` → 新配对码
   - `obsremote-hub admin pairing list [-vault <id>]` → 配对码状态（active/used/expired）
-  - `obsremote-hub admin device list [-vault <id>]` → 设备、到期时间与吊销/过期状态
+  - `obsremote-hub admin device list [-vault <id>]` → 设备、到期时间与吊销/过期/禁用状态
   - `obsremote-hub admin device revoke -device-id <id>`
   - `obsremote-hub admin device renew -device-id <id>` → 续期设备令牌（从当前时间重置为完整 TTL）
+  - `obsremote-hub admin device disable -device-id <id>` → 禁用设备（可逆；令牌立即 401 `device_disabled`、在线 WS 连接断开）
+  - `obsremote-hub admin device enable -device-id <id>` → 解除禁用（令牌恢复可用，到期时间不变）
+  - `obsremote-hub admin device delete -device-id <id>` → 永久删除设备及其同步状态
+  - `obsremote-hub admin device prune` → 删除全部已吊销与已过期的设备
   - `obsremote-hub admin gc [-window-days N] [-max-revisions-per-file N] [-events-retention-days N] [-max-events-per-vault N]` → 按保留策略清理历史修订、孤立 blob 元数据与过期事件（各参数 0=用配置文件值，负数=该项不限制）
   - `obsremote-hub admin blobs prune [-config path] [-dry-run]` → 扫描 blob 物理目录，删除找不到 `blobs` 行的残留密文文件（GC 或 vault 删除时 DB 行已删但文件删失败的残留）；输出 `blob_rows`/`blob_files`/`orphan_files`/`deleted`/`deleted_bytes`/`failed`
 - **配置**：YAML（Viper）+ env 覆盖；关键项见 §7.3。
@@ -478,7 +483,7 @@ obsremote/
 
 ### 7.1 认证与接入
 - 配对码：随机 8–10 位 base32（去易混字符），只存哈希，TTL 10 分钟、一次性、失败限速。
-- 设备令牌：32 字节随机，`Authorization: Bearer`，服务端存 SHA-256 哈希，可吊销。默认有效期 `auth.device_token_ttl_days`=30 天（0=永不过期）；过期返回 401 `token_expired`；剩余有效期不足一半时自动滑动续期到完整 TTL；管理员可通过 `device renew` / 管理界面续期。
+- 设备令牌：32 字节随机，`Authorization: Bearer`，服务端存 SHA-256 哈希，可吊销。默认有效期 `auth.device_token_ttl_days`=30 天（0=永不过期）；过期返回 401 `token_expired`；剩余有效期不足一半时自动滑动续期到完整 TTL；管理员可通过 `device renew` / 管理界面续期。设备另有可逆的「禁用」（`devices.disabled_at`）：禁用后令牌访问返回 401 `device_disabled` 并立即断开在线 WS，重新启用后恢复；吊销（不可逆）返回 401 `device_revoked`；设备不存在返回 401 `unauthorized`。已吊销与已过期设备可删除或批量清理（`device prune` / 管理界面「清理已失效设备」）。
 - WS：用一次性 ticket（30s TTL）换连接，避免 token 出现在 URL。
 - 默认仅局域网 HTTP（明文，限可信内网）；可选 Caddy HTTPS（自动签发或内部 CA），见 [docs/deploy.md](./deploy.md) §14。
 
@@ -560,7 +565,7 @@ limits:
 - **M5 历史与回滚（已完成）**：修订列表、只读预览与恢复（以当前全部 heads 为 parents 提交新修订）、已删除文件入口；历史弹窗、命令/右键菜单与设置页入口已实现。详细设计与实施记录见 [docs/m5-design.md](./m5-design.md)。
 - **M6 部署（已完成）**：Docker Compose（默认仅局域网 HTTP，可选 Caddy HTTPS）、绑定目录数据卷与可配端口、`admin backup/restore`、`docs/deploy.md` 运维文档。详细设计与实施记录见 [docs/m6-design.md](./m6-design.md)。
 - **M2 补充：CDC 分块（已完成）**：Gear-CDC 固定参数切块、`revision_chunks` 表、`PUT /revisions` 的 `chunkBlobIds`、插件分块上传与逐块校验下载；详细设计与实施记录见 [docs/cdc-design.md](./cdc-design.md)。
-- **M7 管理 Web 界面（已完成）**：Hub 同一二进制内嵌 `/admin/` 页面，用管理令牌登录后完成 vault 新建/删除、配对码生成、设备续期/吊销、GC、残留密文清理、备份创建/下载/上传等原 CLI 功能；备份恢复采用两阶段（Web 登记并校验，Hub 下次启动、打开数据库前执行 `backup.Restore`，页面显示结果），CLI `admin restore` 仍可用。详细设计与实施记录见 [docs/webui-design.md](./webui-design.md)。
+- **M7 管理 Web 界面（已完成）**：Hub 同一二进制内嵌 `/admin/` 页面，用管理令牌登录后完成 vault 新建/删除、配对码生成、设备续期/吊销/禁用/启用/删除与失效设备批量清理、GC、残留密文清理、备份创建/下载/上传等原 CLI 功能；备份恢复采用两阶段（Web 登记并校验，Hub 下次启动、打开数据库前执行 `backup.Restore`，页面显示结果），CLI `admin restore` 仍可用。详细设计与实施记录见 [docs/webui-design.md](./webui-design.md)。
 - **M8 笔记级 CRDT 协同（已完成）**：vault 级「协同编辑」开关（存 Hub、默认关闭、各设备共享）下对 `.md` 启用 Yjs 文档层（文档级 Y.Text 字符合并、`doc_updates`/`doc_snapshots`、`doc_update` 事件、物化修订快照与历史/恢复联动），Hub 仍零知识。插件端协调器、CM6 编辑器绑定、设置与命令均已实现，真实验收通过；编辑器绑定对 CM6/Obsidian API 做运行时能力检测，缺失或不兼容时自动降级为文件同步并提示。详细设计与决策点见 [docs/crdt-design.md](./crdt-design.md)。
 - **后续**：移动端（iOS/Android）。
 

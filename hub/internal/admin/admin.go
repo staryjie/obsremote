@@ -33,6 +33,10 @@ const usageText = `用法:
   obsremote-hub admin device list    [-config path] [-vault <vault_id>]
   obsremote-hub admin device revoke  [-config path] -device-id <device_id>
   obsremote-hub admin device renew   [-config path] -device-id <device_id>
+  obsremote-hub admin device disable [-config path] -device-id <device_id>
+  obsremote-hub admin device enable  [-config path] -device-id <device_id>
+  obsremote-hub admin device delete  [-config path] -device-id <device_id>
+  obsremote-hub admin device prune   [-config path]
   obsremote-hub admin gc             [-config path] [-window-days N] [-max-revisions-per-file N]
                                      [-events-retention-days N] [-max-events-per-vault N]
   obsremote-hub admin backup         [-config path] -out <file.tar.gz>
@@ -552,6 +556,14 @@ func runDevice(args []string, stdout, stderr io.Writer) int {
 		return runDeviceList(args[1:], stdout, stderr)
 	case "renew":
 		return runDeviceRenew(args[1:], stdout, stderr)
+	case "disable":
+		return runDeviceDisable(args[1:], stdout, stderr)
+	case "enable":
+		return runDeviceEnable(args[1:], stdout, stderr)
+	case "delete":
+		return runDeviceDelete(args[1:], stdout, stderr)
+	case "prune":
+		return runDevicePrune(args[1:], stdout, stderr)
 	default:
 		fmt.Fprint(stderr, usageText)
 		return 2
@@ -614,11 +626,132 @@ func runDeviceList(args []string, stdout, stderr io.Writer) int {
 			status = "revoked"
 		} else if cfg.Auth.DeviceTokenTTLDays > 0 && it.ExpiresAt.Valid && it.ExpiresAt.Int64 <= time.Now().UnixMilli() {
 			status = "expired"
+		} else if it.DisabledAt.Valid {
+			status = "disabled"
 		}
-		fmt.Fprintf(stdout, "device_id=%s vault_id=%s created_at=%s last_seen_at=%s expires_at=%s revoked_at=%s status=%s\n",
+		fmt.Fprintf(stdout, "device_id=%s vault_id=%s created_at=%s last_seen_at=%s expires_at=%s revoked_at=%s disabled_at=%s status=%s\n",
 			it.DeviceID, it.VaultID, formatMillis(it.CreatedAt), formatNullMillis(it.LastSeenAt),
-			formatNullMillis(it.ExpiresAt), formatNullMillis(it.RevokedAt), status)
+			formatNullMillis(it.ExpiresAt), formatNullMillis(it.RevokedAt), formatNullMillis(it.DisabledAt), status)
 	}
+	return 0
+}
+
+// runDeviceDisable 禁用设备（可逆）；已吊销或已禁用的设备不重复处理。
+func runDeviceDisable(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("device disable", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", "", "config yaml path")
+	deviceID := fs.String("device-id", "", "device id")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *deviceID == "" {
+		fmt.Fprintln(stderr, "device disable: -device-id is required")
+		return 2
+	}
+	st, _, err := openStore(*configPath)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	defer func() { _ = st.Close() }()
+	n, err := st.DisableDevice(*deviceID, time.Now().UnixMilli())
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if n == 0 {
+		fmt.Fprintf(stderr, "device not found or already disabled: %s\n", *deviceID)
+		return 1
+	}
+	fmt.Fprintf(stdout, "disabled=%d\n", n)
+	return 0
+}
+
+// runDeviceEnable 解除禁用。
+func runDeviceEnable(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("device enable", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", "", "config yaml path")
+	deviceID := fs.String("device-id", "", "device id")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *deviceID == "" {
+		fmt.Fprintln(stderr, "device enable: -device-id is required")
+		return 2
+	}
+	st, _, err := openStore(*configPath)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	defer func() { _ = st.Close() }()
+	n, err := st.EnableDevice(*deviceID)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if n == 0 {
+		fmt.Fprintf(stderr, "device not found or not disabled: %s\n", *deviceID)
+		return 1
+	}
+	fmt.Fprintf(stdout, "enabled=%d\n", n)
+	return 0
+}
+
+// runDeviceDelete 永久删除设备记录及其同步状态行。
+func runDeviceDelete(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("device delete", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", "", "config yaml path")
+	deviceID := fs.String("device-id", "", "device id")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *deviceID == "" {
+		fmt.Fprintln(stderr, "device delete: -device-id is required")
+		return 2
+	}
+	st, _, err := openStore(*configPath)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	defer func() { _ = st.Close() }()
+	n, err := st.DeleteDevice(*deviceID)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if n == 0 {
+		fmt.Fprintf(stderr, "device not found: %s\n", *deviceID)
+		return 1
+	}
+	fmt.Fprintf(stdout, "deleted=%d\n", n)
+	return 0
+}
+
+// runDevicePrune 删除全部已吊销与已过期的设备。
+func runDevicePrune(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("device prune", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", "", "config yaml path")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	st, cfg, err := openStore(*configPath)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	defer func() { _ = st.Close() }()
+	deleted, err := st.DeleteInvalidDevices(time.Now().UnixMilli(), cfg.Auth.DeviceTokenTTLDays)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "deleted=%d\n", len(deleted))
 	return 0
 }
 
